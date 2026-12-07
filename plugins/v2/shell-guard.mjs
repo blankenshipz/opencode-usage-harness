@@ -256,16 +256,30 @@ export function expansionCommands(text) {
         if (ch === '\\') { j++; continue; }
         if (ch === '(') depth++; else if (ch === ')' && --depth === 0) break;
       }
-      out.push(s.slice(i + 2, j));
+      // 0.4.9 (M4): a `case` pattern's `)` ends the balanced scan early: scan the whole remainder as a command.
+      out.push(/\bcase\b/.test(s.slice(i + 2, j)) ? s.slice(i + 2) : s.slice(i + 2, j));
       i = j;
     } else if (s[i] === '`') {
       let j = i + 1;
       for (; j < s.length && s[j] !== '`'; j++) if (s[j] === '\\') j++;
-      out.push(s.slice(i + 1, j));
+      // 0.4.9 (M4): inside backticks \` and \\ are unescaped first (nested substitutions).
+      out.push(s.slice(i + 1, j).replace(/\\([`\\$])/g, '$1'));
       i = j;
     }
   }
   return out.filter(c => c.trim());
+}
+// 0.4.9 (M4): single-quoted text is literal only outside double quotes (`"it's $(cmd) it's"` expands $(cmd)).
+export function blankSingleQuoted(text) {
+  let out = '', dq = false;
+  for (let i = 0; i < text.length; i++) {
+    const ch = text[i];
+    if (ch === '\\') { out += text.slice(i, i + 2); i++; continue; }
+    if (ch === '"') { dq = !dq; out += ch; continue; }
+    if (ch === "'" && !dq) { const j = text.indexOf("'", i + 1); const end = j < 0 ? text.length : j + 1; out += ' '.repeat(end - i); i = end - 1; continue; }
+    out += ch;
+  }
+  return out;
 }
 // Splits a raw command into segments with their own redirects. Heredoc bodies are
 // excluded from segment text; quoted operators never split or redirect.
@@ -346,7 +360,7 @@ export function scanShell(command) {
       } else if (op === '<<<') {
         current.redirects.push({ op, target: undefined, herestring: true, body: word.value });
         // 0.4.8 (H5): the here-string word is expanded like any word (single-quoted parts stay literal).
-        for (const inner of expansionCommands(command.slice(j, word.end).replace(/'[^']*'/g, m => ' '.repeat(m.length)))) { nested = true; for (const seg of scanShell(inner).segments) segments.push({ ...seg, sub: true }); }
+        for (const inner of expansionCommands(blankSingleQuoted(command.slice(j, word.end)))) { nested = true; for (const seg of scanShell(inner).segments) segments.push({ ...seg, sub: true }); }
       } else if ((op === '>&' || op === '<&') && /^(\d+-?|-)$/.test(word.value)) {
         current.redirects.push({ op, target: undefined, fd: word.value });
       } else {
