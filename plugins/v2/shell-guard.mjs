@@ -57,6 +57,19 @@ export function isEnvTemplatePath(target) {
 // *.key (extension at the end), auth.json, credentials, id_rsa/id_ed25519/..., dotted names
 // containing secret/credentials, anything in a secret*/credentials* directory, and private
 // files under .ssh/.
+const PUBLIC_MATERIAL = /^(cert[^/]*\.pem|[^/]*\.crt|[^/]*[._-](pub|public|cert|crt|chain|fullchain|ca)\.pem|(ca|chain|fullchain|public)\.pem|public[._-]?key(\.pem)?|[^/]*\.pub|[^/]*[._-]public\.key)$/i;
+// 0.4.6 (L3/M4): public material named like a secret: certificates (cert*.pem, *.crt, *.pub.pem), public
+// keys, docs pages (docs/**/*.md) and test fixtures named like credentials (not .env*, *.pem/*.key, id_*,
+// nothing under .ssh). Used only by the full-auto hard-deny classifier; isSecretPath is unchanged.
+export function isPublicMaterialPath(target) {
+  if (typeof target !== 'string' || !target || /[*?[\]{}$`]/.test(target)) return false;
+  const parts = target.replaceAll('\\', '/').split('/').filter(Boolean);
+  const base = parts.at(-1) ?? '', dirs = parts.slice(0, -1).map(part => part.toLowerCase());
+  if (dirs.includes('.ssh') || /^\.env/i.test(base)) return false;
+  if (PUBLIC_MATERIAL.test(base)) return true;
+  if (/\.md$/i.test(base) && dirs.includes('docs') && !dirs.some(part => /secret|credentials/.test(part))) return true;
+  return dirs.includes('fixtures') && dirs.some(part => /^(tests?|__tests__|spec)$/.test(part)) && !/\.(pem|key)$|^id_/i.test(base);
+}
 const SECRET_SCAN_REPORT = /^secrets?[-_](scan|hits|check|audit|grep|report|findings|matches)[A-Za-z0-9_$.-]*\.(txt|out|log|md|csv|tsv|json|lines)$/i;
 export function isSecretPath(target) {
   if (typeof target !== 'string' || !target) return false;
@@ -169,6 +182,25 @@ export function secretWords(words, skip = new Set()) {
 const isSpace = char => char === ' ' || char === '\t';
 const WORD_END = new Set([' ', '\t', '\n', ';', '&', '|', '(', ')', '<', '>', '`']);
 
+// Decodes the body of a bash $'...' string.
+const ANSI_SIMPLE = { n: '\n', t: '\t', r: '\r', a: '\x07', b: '\b', e: '\x1b', E: '\x1b', f: '\f', v: '\v', '\\': '\\', "'": "'", '"': '"', '?': '?' };
+export function decodeAnsiC(raw) {
+  let out = '';
+  for (let k = 0; k < raw.length; k++) {
+    const c = raw[k];
+    if (c !== '\\' || k + 1 >= raw.length) { out += c; continue; }
+    const n = raw[k + 1];
+    let m;
+    if (n in ANSI_SIMPLE) { out += ANSI_SIMPLE[n]; k++; }
+    else if ((m = /^x([0-9a-fA-F]{1,2})/.exec(raw.slice(k + 1)))) { out += String.fromCharCode(parseInt(m[1], 16)); k += m[0].length; }
+    else if ((m = /^u([0-9a-fA-F]{1,4})/.exec(raw.slice(k + 1))) || (m = /^U([0-9a-fA-F]{1,8})/.exec(raw.slice(k + 1)))) { try { out += String.fromCodePoint(parseInt(m[1], 16)); } catch { out += '?'; } k += m[0].length; }
+    else if ((m = /^[0-7]{1,3}/.exec(raw.slice(k + 1)))) { out += String.fromCharCode(parseInt(m[0], 8) & 0xff); k += m[0].length; }
+    else if (n === 'c' && k + 2 < raw.length) { out += String.fromCharCode(raw.charCodeAt(k + 2) & 0x1f); k += 2; }
+    else { out += c + n; k++; }
+  }
+  return out;
+}
+
 // Reads one shell word starting at i; returns { value (unquoted), end, quoted }.
 function readWord(command, i) {
   let value = '', quoted = false;
@@ -181,9 +213,10 @@ function readWord(command, i) {
       value += command.slice(i + 1, stop); i = stop + 1; quoted = true; continue;
     }
     if (char === '$' && command[i + 1] === "'") {
-      let j = i + 2;
-      while (j < command.length && command[j] !== "'") { if (command[j] === '\\') j++; value += command[j] ?? ''; j++; }
-      i = j + 1; quoted = true; continue;
+      // 0.4.6 (H2b): ANSI-C quoting is decoded (\xHH, \NNN, \uHHHH, \n, ...) so the classifier sees the real word.
+      let j = i + 2, raw = '';
+      while (j < command.length && command[j] !== "'") { if (command[j] === '\\') { raw += command[j]; j++; } raw += command[j] ?? ''; j++; }
+      value += decodeAnsiC(raw); i = j + 1; quoted = true; continue;
     }
     if (char === '"') {
       let j = i + 1;

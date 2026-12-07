@@ -73,3 +73,16 @@ test('r40 M4: full-auto external decisions never ask', () => {
   for (const args of [{ action: 'external_directory', resources: [], tool: 'read' }, { action: 'external_directory', resources: ['/etc/hosts'], tool: 'write' }, { action: 'webfetch', resources: ['x'], tool: 'webfetch' }])
     assert.notEqual(decideFullAutoExternal({ ...base, ...args }).decision, 'ask', JSON.stringify(args));
 });
+
+// 0.4.6 (M7, reason only): non-path tools are logged as such; decisions are unchanged (policy question open).
+test('0.4.6: non-path tools log full_auto_non_path_tool, edits keep their reason, decisions unchanged', () => {
+  const base = { project: { roots: ['/workspace/p046'], directory: '/workspace/p046' }, directory: '/workspace/p046', home: '/home/box' };
+  for (const tool of ['websearch', 'question', 'todowrite', 'task', 'skill', 'mcp_x'])
+    assert.deepEqual(decideFullAutoExternal({ ...base, action: tool, resources: ['how do I x'], tool }), { decision: 'allow', reason: 'full_auto_non_path_tool' });
+  assert.equal(decideFullAutoExternal({ ...base, action: 'edit', resources: ['/workspace/p046/a.js'], tool: 'edit' }).reason, 'full_auto_edit_inside_project_or_tmp');
+  // Unchanged false-deny shape (M7 stays open): a query starting with `/` still goes through the path check.
+  assert.equal(decideFullAutoExternal({ ...base, action: 'websearch', resources: ['/usr/bin/env node shebang'], tool: 'websearch' }).decision, 'deny');
+  // H1: the shared credential-directory list reaches the tool-level check.
+  assert.equal(decideFullAutoExternal({ ...base, action: 'read', resources: ['/home/box/.claude/.credentials.json'], tool: 'read' }).reason, 'credential_path');
+  assert.equal(decideFullAutoExternal({ ...base, action: 'read', resources: ['/home/box/.claude/settings.json'], tool: 'read' }).decision, 'allow');
+});

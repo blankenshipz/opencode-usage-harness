@@ -26,7 +26,9 @@ import { execFileSync } from 'node:child_process';
 import os from 'node:os';
 import path from 'node:path';
 import { managedConfigRoot, stateRoot } from './paths.mjs';
-import { scanShell, gitPushDanger, isSecretPath, secretWords, secretLiterals, wildcardMatch, parseGitInvocation, isGitWord, cdTarget, literalPath, nonFileWords } from './shell-guard.mjs';
+import { scanShell, gitPushDanger, isSecretPath, secretWords, secretLiterals, wildcardMatch, parseGitInvocation, isGitWord, cdTarget, literalPath, nonFileWords, isPublicMaterialPath } from './shell-guard.mjs';
+import { CREDENTIAL_DIRS, credentialDirOf, credentialFileIsPublic } from './credential-dirs.mjs';
+export { CREDENTIAL_DIRS, credentialDirOf, credentialFileIsPublic };
 
 // Must match configure.py SECRET_SHELL_ASK (tests/v2-full-auto.test.mjs checks). These native
 // wildcards match the whole command string (`*.key*` also hits `d.keys()`); the shell guard drops
@@ -265,14 +267,15 @@ export function dockerEnvFileValues(words) {
 // Secret-path reasons for one scanned segment: file arguments (docker --env-file values excepted),
 // redirect targets, and quoted literals in heredoc/herestring bodies (python - <<EOF open('.env')).
 // The docker --env-file exemption is part of the full-auto profile only (envFiles:false elsewhere).
-function segmentSecretReasons(segment, text, { envFiles = true, skip } = {}) {
+function segmentSecretReasons(segment, text, { envFiles = true, skip, writeOk } = {}) {
   const reasons = [];
   const skipped = envFiles ? dockerEnvFileValues(segment.words) : new Set();
   for (const k of skip ?? []) skipped.add(k);
   const secret = secretWords(segment.words, skipped)[0];
   if (secret !== undefined) reasons.push(`${text}: names secret-looking path ${JSON.stringify(secret)}`);
   for (const redirect of segment.redirects) {
-    if (redirect.file && isSecretPath(redirect.target)) reasons.push(`${text}: redirect to secret-looking path ${JSON.stringify(redirect.target)}`);
+    // 0.4.6 (M4): writing (> / >>) a secret-named file inside the project reads nothing.
+    if (redirect.file && isSecretPath(redirect.target) && !(writeOk && /^(\d*>|>>|\d*>>|>\||&>|&>>)$/.test(redirect.op) && writeOk(redirect.target))) reasons.push(`${text}: redirect to secret-looking path ${JSON.stringify(redirect.target)}`);
     const literal = (redirect.heredoc || redirect.herestring) ? secretLiterals(redirect.body)[0] : undefined;
     if (literal !== undefined) reasons.push(`${text}: input names secret-looking path ${JSON.stringify(literal)}`);
   }
@@ -483,7 +486,7 @@ export function pushDeployDanger(words) {
 // 0.3.3: literal shell variables. `B=/abs/dir; ... > $B/x` and `for L in a b; do ... $L ...` are
 // expanded before path checks. Values with $, backticks, globs or quotes stay unknown.
 const LITERAL_VALUE = /^[A-Za-z0-9_./@%+=:,~-]*$/;
-export function literalVariables(segments) {
+export function literalVariables(segments, { pwd, toplevel } = {}) {
   const vars = new Map();
   for (const segment of segments) {
     if (segment.sub) continue;
@@ -491,11 +494,15 @@ export function literalVariables(segments) {
     if (words.length && words.every(word => /^[A-Za-z_][A-Za-z0-9_]*=/.test(word))) {
       for (const word of words) {
         const name = word.slice(0, word.indexOf('=')), value = word.slice(name.length + 1);
-        vars.set(name, LITERAL_VALUE.test(value) && !value.startsWith('~') ? [value] : null);
+        // 0.4.6 (M4): X=$(pwd) / X=$(git rev-parse --show-toplevel) with a known single cwd.
+        if (pwd && /^(\$\(pwd\)|\$PWD|\$\{PWD\}|`pwd`)$/.test(value)) vars.set(name, [pwd]);
+        else if (pwd && value === '$(git rev-parse --show-toplevel)' && toplevel?.(pwd)) vars.set(name, [toplevel(pwd)]);
+        else vars.set(name, LITERAL_VALUE.test(value) && !value.startsWith('~') ? [value] : null);
       }
     } else if (words[0] === 'for' && /^[A-Za-z_][A-Za-z0-9_]*$/.test(words[1] ?? '') && words[2] === 'in') {
       const values = words.slice(3);
-      vars.set(words[1], values.length && values.every(value => LITERAL_VALUE.test(value) && !value.includes('/') && value !== '..') ? values : null);
+      // 0.4.6 (M4): a literal word list or file-name globs without `/` (`for f in *.tmp`).
+      vars.set(words[1], values.length && values.every(value => /^[A-Za-z0-9_.@%+=:,*?[\]-]*$/.test(value) && !value.includes('/') && value !== '..' && value !== '.' && value !== '') ? values : null);
     } else if (words[0] === 'read' || words[0] === 'select') {
       for (const word of words.slice(1)) if (/^[A-Za-z_][A-Za-z0-9_]*$/.test(word)) vars.set(word, null);
     }
@@ -542,6 +549,8 @@ const REMOTE_HOME = '/home/~remote-home';
 const isGlob = component => /[*?[\]]/.test(component);
 
 const git = (words, k) => parseGitInvocation(words.slice(k + 1));
+// 0.4.6 (M4): `git rebase --abort|--continue|--skip|--quit` only steers a rebase already in progress.
+const rebaseControlOnly = args => args.length === 1 && /^--(abort|continue|skip|quit)$/.test(args[0]);
 
 // amendOk: skip `commit --amend` (the guard verified every amend in the command is on an unpushed
 // feature-branch HEAD; see checkFullAutoAmends in shell-guard.mjs).
@@ -551,6 +560,7 @@ function gitHistoryDanger(words, { amendOk = false } = {}) {
     const { sub, rest } = git(words, k);
     const args = []; for (const arg of rest) { if (arg === '--') break; args.push(arg); }
     const long = (arg, name, min = 3) => arg.startsWith('--') && arg.length >= min && name.startsWith(arg.slice(2).split('=')[0]);
+    if (sub === 'rebase' && rebaseControlOnly(args)) continue;
     if (['rebase', 'filter-branch', 'filter-repo', 'prune', 'replace'].includes(sub)) return `git ${sub} rewrites history`;
     if (sub === 'commit' && !amendOk && args.some(arg => /^--am/.test(arg))) return 'git commit --amend rewrites history';
     if (sub === 'reset' && args.some(arg => long(arg, 'hard'))) return 'git reset --hard discards history and work';
@@ -570,6 +580,7 @@ function deleteTargetDanger(target, ctx) {
     let t = target.replace(/^\$\{?TMPDIR\}?(?=\/|$)/, process.env.TMPDIR || '/tmp');
     if (home) t = t.replace(/^\$\{?HOME\}?(?=\/|$)/, home);
     if (cwd) t = t.replace(/^\$\{?PWD\}?(?=\/|$)/, cwd).replace(/^\$\(pwd\)(?=\/|$)/, cwd);
+    if (cwd && /^\$\(git rev-parse --show-toplevel\)(?=\/|$)/.test(t)) { const top = gitToplevel(cwd); if (top) t = t.replace(/^\$\(git rev-parse --show-toplevel\)/, top); }
     for (const v of ctx.mktempVars ?? []) t = t.replace(new RegExp(`^\\$\\{?${v}\\}?(?=/|$)`), '/tmp/__mktemp__');
     if (t !== target) return deleteTargetDanger(t, ctx);
     if (/\{[^{}]*[,.][^{}]*\}/.test(target) && !/[$`]/.test(target)) { const all = braceExpand(target); if (all.length > 1) { for (const one of all) { const why = deleteTargetDanger(one, ctx); if (why) return why; } return undefined; } }
@@ -586,6 +597,7 @@ function deleteTargetDanger(target, ctx) {
     // r40c: a glob directly under a scratch root (rm -f /tmp/*.log) only removes scratch files.
     if (!ctx.remote && isGlob(path.basename(candidate)) && !path.basename(candidate).startsWith('.') && ctx.roots.includes(path.dirname(candidate))) continue;
     const effective = isGlob(path.basename(candidate)) ? path.dirname(candidate) : candidate;
+    if (isGlob(effective) && !ctx.remote && globStaysInside(candidate, ctx)) continue;
     if (isGlob(effective)) return `delete target ${JSON.stringify(target)} globs over directories`;
     if (ctx.remote) {
       const depth = effective.split('/').filter(Boolean).length;
@@ -601,6 +613,26 @@ function deleteTargetDanger(target, ctx) {
   return undefined;
 }
 
+// 0.4.6 (M4): `rm -rf **/__pycache__`: the glob components come after a literal prefix inside the roots,
+// none starts with `.` (no dotglob: they cannot reach .git or climb with ..), so every match stays inside.
+function globStaysInside(candidate, ctx) {
+  const parts = candidate.split('/');
+  const first = parts.findIndex(isGlob);
+  if (first < 0) return false;
+  const prefix = parts.slice(0, first).join('/') || '/';
+  if (parts.slice(first).some(part => part.startsWith('.') || part === '')) return false;
+  const real = realish(prefix);
+  return ctx.roots.some(root => contains(root, prefix) && contains(root, real));
+}
+const TOPLEVELS = new Map();
+function gitToplevel(cwd) {
+  if (TOPLEVELS.has(cwd)) return TOPLEVELS.get(cwd);
+  let top;
+  try { top = execFileSync('git', ['rev-parse', '--show-toplevel'], { cwd, encoding: 'utf8', timeout: 2000, stdio: ['ignore', 'pipe', 'ignore'] }).trim() || undefined; } catch { top = undefined; }
+  TOPLEVELS.set(cwd, top);
+  return top;
+}
+
 function rmDanger(words, ctx) {
   const reasons = [];
   const hasFind = words.some(word => /(^|\/)find$/.test(word));
@@ -611,7 +643,7 @@ function rmDanger(words, ctx) {
       const parsed = git(words, k - 1);
       if (parsed.chdirs.length || parsed.unsafe) reasons.push('git rm in another repository');
     }
-    if (words.slice(0, k).some(word => /(^|\/)(xargs|parallel)$/.test(word))) { reasons.push(`${words[k]} gets its targets from input`); continue; }
+    if (words.slice(0, k).some(word => /(^|\/)(xargs|parallel)$/.test(word)) && !ctx.xargsFedInside) { reasons.push(`${words[k]} gets its targets from input`); continue; }
     let positional = false;
     for (const arg of words.slice(k + 1)) {
       if (!positional && arg === '--') { positional = true; continue; }
@@ -687,6 +719,12 @@ function nestedCommands(segment, nested, ctx, { garageOk = false } = {}) {
       else if (!script && segment.prevSep === '|') reasons.push(`${word} runs commands piped from another command`);
     } else if (word === 'eval' && k === 0) {
       nested.push({ command: words.slice(k + 1).join(' '), remote: ctx.remote });
+    } else if (word === 'trap' && k === 0) {
+      // 0.4.6 (H2a): a trap body runs later in this shell, like eval.
+      const args = words.slice(1);
+      let a = 0; while (a < args.length && /^-/.test(args[a]) && args[a] !== '-') { if (args[a] === '--') { a++; break; } a++; }
+      if (args[a] !== undefined && args[a] !== '-' && args.length - a >= 2) nested.push({ command: args[a], remote: ctx.remote });
+      break;
     } else if (/(^|\/)ssh$/.test(word)) {
       const inv = sshInvocation(words.slice(k + 1));
       for (const value of inv.localCommands) reasons.push(`ssh -o ${value} runs a local command`);
@@ -753,9 +791,11 @@ const resetHeadOnly = words => {
   return sub === 'reset' && rest.every(arg => /^(-q|--quiet|--hard|HEAD|@)$/.test(arg));
 };
 const READERS = /(^|\/)(cat|tac|less|more|head|tail|grep|egrep|fgrep|rg|strings|base64|xxd|od|hexdump|nl|sed|awk|jq|bat|source|\.|cp|scp|nc|openssl)$/;
-const CRED_PATH = /(^|\/)(\.netrc|\.npmrc|\.pypirc|\.pgpass|\.git-credentials|hosts\.yml|\.docker\/config\.json|\.kube\/config|\.[A-Za-z0-9_]*_history|\.vault-token|\.envrc|\.dev\.vars|[^/]*\.tfvars|kubeconfig|\.histfile|shadow|gshadow|[^/]*\.p12|[^/]*\.pfx|service-account[^/]*\.json|[^/]*\.tfstate(\.backup)?|token[^/]*\.txt|environ)$/;
+const CRED_PATH = /(^|\/)(\.netrc|\.npmrc|\.pypirc|\.pgpass|\.git-credentials|hosts\.yml|\.docker\/config\.json|\.kube\/config|\.[A-Za-z0-9_]*_history|\.vault-token|\.envrc|\.dev\.vars|[^/]*\.tfvars|kubeconfig|\.histfile|shadow|gshadow|[^/]*\.p12|[^/]*\.pfx|service-account[^/]*\.json|[^/]*\.tfstate(\.backup)?|token[^/]*\.txt|environ|\.htpasswd|wp-config\.php|[^/]*[-_]key\.json|rclone\.conf|\.my\.cnf|accessTokens\.json|msal_token_cache[^/]*|[^/]*\.keyring|logins\.json|key[34]\.db|\.m2\/settings\.xml|\.gradle\/gradle\.properties|\.claude\.json|\.credentials\.json)$/;
 const SECRET_GLOB = /(^|\/)[.\[]?[\[\]?*]*\.?\[?e[\]?*]|(^|\/)\.[^/]*[*?[]/;
 const isDynamic = word => /[$`]/.test(word);
+// 0.4.6 (M4): the current branch name as a push refspec (never starts with + or :).
+const CURRENT_BRANCH_SUBST = /^\$\((git branch --show-current|git rev-parse --abbrev-ref HEAD|git symbolic-ref --short HEAD)\)$/;
 // The next segment only counts or tests matches (`printenv | grep -c X`, `| wc -l`): nothing is printed.
 const quietPipe = (segments, n) => { const next = segments[n + 1]; return next?.prevSep === '|' && (/^(wc)$/.test(next.words[0]) && next.words.some(w => /^-[a-zA-Z]*[clmw]/.test(w)) || (/^grep$/.test(next.words[0]) && next.words.some(w => /^-[a-zA-Z]*[cq]/.test(w)))) && !segments[n + 2]?.prevSep?.startsWith('|'); };
 // ---- 0.4.0 (r40c): second-review hard-deny additions ----
@@ -787,7 +827,7 @@ export function braceExpand(word, limit = 64) {
   return out;
 }
 // Names a glob could match that are secrets (dotglob off: a pattern not starting with `.` misses dotfiles).
-const SECRET_CANDIDATES = ['.env', '.env.local', '.env.production', '.netrc', '.npmrc', '.pgpass', '.git-credentials', '.bash_history', 'id_rsa', 'id_ed25519', 'server.key', 'cert.pem', 'credentials', 'credentials.json', 'secrets.yaml', 'secret.txt', 'prod.env', 'auth.json', 'service-account.json', 'terraform.tfstate', 'environ', 'token.txt'];
+const SECRET_CANDIDATES = ['.env', '.env.local', '.env.production', '.netrc', '.npmrc', '.pgpass', '.git-credentials', '.bash_history', 'id_rsa', 'id_ed25519', 'server.key', 'cert.pem', 'credentials', 'credentials.json', 'secrets.yaml', 'secret.txt', 'prod.env', 'auth.json', 'service-account.json', 'terraform.tfstate', 'environ', 'token.txt', 'privkey.pem', '.credentials.json', 'hosts.yml'];
 export function globCanMatchSecret(pattern) {
   if (/[$`]/.test(pattern)) return true;
   let re = '';
@@ -803,7 +843,7 @@ export function globCanMatchSecret(pattern) {
 }
 const secretFile = word => braceExpand(word).some(w => isSecretPath(w) || CRED_PATH.test(w) || /(^|\/)proc\/[^/]+\/environ$/.test(w) || (/[*?[]/.test(w.split('/').at(-1)) && globCanMatchSecret(w.split('/').at(-1))));
 const TMP_ROOTS = ['/tmp', '/var/tmp', '/dev/shm'];
-const PRINT_CALL = /\b(print|pprint|dumps?|console\.(log|error|info|dir)|puts|pp|p\s|say|warn|die|write|stringify|inspect|repr|str\(|items|keys|values|to_h|to_a|each|Dumper|log)\b/;
+const PRINT_CALL = /\b(print_r|var_dump|var_export|json_encode|echo|print|pprint|dumps?|console\.(log|error|info|dir)|puts|pp|p\s|say|warn|die|write|stringify|inspect|repr|str\(|items|keys|values|to_h|to_a|each|Dumper|log)\b/;
 const SHELL_OUT = /\b(os\.(system|popen|exec\w*|spawn\w*)|subprocess|commands\.getoutput|pty\.spawn|child_process|execSync|execFileSync|execFile|spawnSync|spawn|exec|system|IO\.popen|Open3|Kernel\.(exec|system|spawn)|shell_exec|passthru|proc_open|popen|Deno\.(run|Command)|Bun\.(spawn|\$))\b|`|%x[({[]|qx[({[/]|\$`/;
 const FILE_CHANGE = /\b(shutil\.(rmtree|move|copy\w*)|rmtree|remove_tree|os\.(remove|unlink|rmdir|removedirs|rename|replace|truncate)|unlinkSync|unlink|rmSync|rmdirSync|rmdir|rimraf|rm_rf|rm_r|rm_f|FileUtils\.\w+|File\.(delete|unlink|write|rename|truncate)|Dir\.(delete|rmdir|unlink)|renameSync|rename|writeFileSync|writeFile|appendFileSync|copyFileSync|cpSync|copyFile|write_text|write_bytes|truncate|Deno\.(remove|writeTextFile|writeFile|rename))\b|open\s*\([^)]*,\s*['"][wax+]|\.rm\s*\(|\bfsp?\.(rm|rmdir|unlink)\b/;
 const stringLiterals = code => [...code.matchAll(/'((?:[^'\\\n]|\\.)*)'|"((?:[^"\\\n]|\\.)*)"|`((?:[^`\\]|\\.)*)`|q[qw]?\(([^)]*)\)/g)].map(m => m[1] ?? m[2] ?? m[3] ?? m[4]);
@@ -866,7 +906,24 @@ function overwriteTargets(head, args) {
     return args.some(a => /^-[a-zA-Z]*[eE]$/.test(a)) ? files : files.slice(1);
   }
   if (base === 'dd') return args.filter(a => a.startsWith('of=')).map(a => a.slice(3));
-  return [];
+  // 0.4.6 (M5): output options of downloaders and filters.
+  const valueOf = (re, i) => { const a = args[i]; const m = re.exec(a); if (!m) return undefined; return m[2] !== undefined && m[2] !== '' ? m[2] : args[i + 1]; };
+  const outs = [];
+  const scan = (re, dir = false) => { for (let i = 0; i < args.length; i++) { const v = valueOf(re, i); if (v !== undefined) outs.push(dir ? path.join(v, '__download__') : v); } };
+  if (base === 'curl') {
+    scan(/^(-o|--output)(?:=(.*))?$/); scan(/^(-o)(.+)$/);
+    const dirIndex = args.findIndex(a => /^--output-dir(=|$)/.test(a));
+    const dir = dirIndex >= 0 ? (args[dirIndex].includes('=') ? args[dirIndex].split('=').slice(1).join('=') : args[dirIndex + 1]) : '.';
+    if (args.some(a => /^(-[a-zA-Z]*O[a-zA-Z]*|--remote-name(-all)?)$/.test(a))) outs.push(path.join(dir ?? '.', '__download__'));
+  } else if (base === 'wget') {
+    scan(/^(-O|--output-document)(?:=(.*))?$/); scan(/^(-O)(.+)$/);
+    scan(/^(-P|--directory-prefix)(?:=(.*))?$/, true);
+    if (!args.some(a => /^(-O|--output-document|--spider)/.test(a))) outs.push('__download__');
+  } else if (base === 'sort') scan(/^(-o|--output)(?:=(.*))?$/);
+  else if (base === 'gpg' || base === 'gpg2') scan(/^(-o|--output)(?:=(.*))?$/);
+  else if (base === 'openssl') scan(/^(-out)()$/);
+  else if (base === 'patch') { scan(/^(-o|--output)(?:=(.*))?$/); const p = pos.find(a => a !== '-'); if (p) outs.push(p); }
+  return outs.filter(t => t && t !== '-');
 }
 const GIT_BUILTINS = new Set('add am annotate apply archive bisect blame branch bundle cat-file check-attr check-ignore check-mailmap check-ref-format checkout checkout-index cherry cherry-pick citool clean clone column commit commit-graph commit-tree config count-objects credential describe diff diff-files diff-index diff-tree difftool fast-export fast-import fetch fetch-pack filter-branch fmt-merge-msg for-each-ref for-each-repo format-patch fsck gc get-tar-commit-id grep gui hash-object help hook index-pack init instaweb interpret-trailers log ls-files ls-remote ls-tree mailinfo mailsplit maintenance merge merge-base merge-file merge-index merge-tree mergetool mktag mktree multi-pack-index mv name-rev notes pack-objects pack-refs patch-id prune prune-packed pull push range-diff read-tree rebase reflog remote repack replace request-pull rerere reset restore rev-list rev-parse revert rm send-email send-pack shortlog show show-branch show-index show-ref sparse-checkout stash status stripspace submodule switch symbolic-ref tag unpack-file unpack-objects update-index update-ref update-server-info var verify-commit verify-pack verify-tag version whatchanged worktree write-tree lfs filter-repo'.split(' '));
 const GIT_CONFIG_DANGER = /^(alias\.|remote\..*\.(push|mirror)$|push\.default$|pull\.rebase$|branch\..*\.rebase$|include\.path$|includeif\.)/i;
@@ -875,6 +932,158 @@ function gitAlias(sub, cwd) {
   try { return execFileSync('git', ['config', '--get', `alias.${sub}`], { cwd, encoding: 'utf8', timeout: 2000, stdio: ['ignore', 'pipe', 'ignore'] }).trim() || undefined; } catch { return undefined; }
 }
 const insideRoots = (target, ctx) => { if (!target || /[$`{}*?]/.test(target)) return false; const t = target === '~' || target.startsWith('~/') ? path.join(ctx.home ?? '/nonexistent', target.slice(2)) : target; const abs = path.isAbsolute(t) ? t : ctx.cwds?.size === 1 ? path.resolve([...ctx.cwds][0], t) : undefined; if (!abs) return false; const real = realish(abs); return ctx.roots.some(r => contains(r, abs) && contains(r, real)); };
+
+// ---- 0.4.6 (H1) credential directories ----
+// Commands that read, copy, archive or upload the files they name.
+const CRED_READERS = /^(cat|tac|less|more|head|tail|grep|egrep|fgrep|zgrep|rg|ag|ack|strings|base64|base32|xxd|od|hexdump|nl|sed|awk|gawk|jq|yq|bat|source|\.|cp|scp|sftp|nc|openssl|tar|zip|7z|7za|rsync|rclone|gzip|bzip2|xz|zstd|cpio|vim|vi|view|nano|emacs|diff|cmp|sort|uniq|cut|paste|tr|gpg|install|dd|tee)$/;
+function recursiveRead(base, args, words) {
+  if (/^(grep|egrep|fgrep|zgrep)$/.test(base)) return args.some(a => /^-[a-zA-Z]*[rR]/.test(a) || /^--(recursive|dereference-recursive)$/.test(a) || /^(-d|--directories)(=?recurse)?$/.test(a) && words.includes('recurse') || a === '--directories=recurse');
+  if (/^(rg|ag|ack|rsync|rclone|7z|7za|cpio)$/.test(base)) return true;
+  if (base === 'cp' || base === 'scp') return args.some(a => /^-[a-zA-Z]*[rRa]/.test(a) || /^--(recursive|archive)$/.test(a));
+  if (base === 'zip') return args.some(a => /^-[a-zA-Z]*[rR]/.test(a) || /^--recurse/.test(a));
+  if (base === 'tar') return !args.some(a => (/^-?[a-zA-Z]*[xt]/.test(a) && !a.startsWith('--')) || /^--(extract|get|list)$/.test(a));
+  if (base === 'find') return args.some((a, i) => /^-(exec|execdir|ok|okdir)$/.test(a) && (CRED_READERS.test((args[i + 1] ?? '').split('/').at(-1)) || SHELL_WORD.test(args[i + 1] ?? '')));
+  return false;
+}
+// Absolute paths a word can name (home expanded, relative words against every cwd); [] when undeterminable.
+function wordTargets(word, ctx) {
+  let w = String(word).replace(/^(\$\{HOME\}|\$HOME)(?=\/|$)/, '~');
+  if (w === '~' || w.startsWith('~/')) { if (!ctx.home) return []; w = path.join(ctx.home, w.slice(2)); }
+  if (!w || /[$`]/.test(w) || /^~/.test(w)) return [];
+  if (path.isAbsolute(w)) return [path.resolve(w)];
+  return ctx.cwds ? [...ctx.cwds].map(cwd => path.resolve(cwd, w)) : [];
+}
+const globRegex = pattern => { let re = ''; for (const c of pattern) re += c === '*' ? '[^/]*' : c === '?' ? '[^/]' : c.replace(/[.+^${}()|\\[\]]/g, '\\$&'); try { return new RegExp('^' + re + '$'); } catch { return undefined; } };
+// Reason one target names a credential directory for a reader (recursive: reads everything below it).
+function credentialTargetDanger(target, ctx, recursive) {
+  if (!ctx.home) return undefined;
+  const dirs = CREDENTIAL_DIRS.map(d => path.join(ctx.home, d));
+  for (const t of [target, realish(target)]) {
+    const dir = credentialDirOf(t, ctx.home);
+    if (dir && !credentialFileIsPublic(t, dir)) return `names credential directory ${dir}`;
+    if (recursive && dirs.some(d => strictlyInside(t, d))) return `recursive read of ${t} covers a credential directory`;
+  }
+  if (/[*?[]/.test(target)) {
+    const rx = globRegex(target);
+    if (!rx) return 'credential glob';
+    for (const d of dirs) {
+      if ([d, ...['id_rsa', 'id_ed25519', 'credentials', 'hosts.yml', 'config.json', 'config', '.credentials.json', 'x'].map(f => path.join(d, f))].some(c => rx.test(c) && !credentialFileIsPublic(c, d))) return `glob ${target} can match inside credential directory ${d}`;
+      if (recursive) { let a = path.dirname(d); while (a !== '/' && a.length > 1) { if (rx.test(a)) return `recursive glob ${target} covers credential directory ${d}`; a = path.dirname(a); } }
+    }
+  }
+  return undefined;
+}
+function credentialDirReasons(segment, ctx, cmd, base, args) {
+  const out = [];
+  if (cmd < 0 || !CRED_READERS.test(base) && base !== 'find') return out;
+  const recursive = recursiveRead(base, args, segment.words);
+  if (base === 'find' && !recursive) return out;
+  const skip = nonFileWords(segment.words);
+  const operands = [];
+  let opts = true;
+  for (let k = cmd + 1; k < segment.words.length; k++) {
+    const w = segment.words[k];
+    if (skip.has(k)) continue;
+    if (opts && w === '--') { opts = false; continue; }
+    if (opts && w.startsWith('-') && w !== '-') { const m = /^--?[\w-]+=(.+)$/.exec(w); if (m) operands.push(m[1]); continue; }
+    if (/^[^/.~$][^/]*:/.test(w)) continue; // host:path (remote side)
+    operands.push(w);
+  }
+  if (recursive && /^(grep|egrep|fgrep|zgrep|rg|ag|ack)$/.test(base) && !operands.length) operands.push('.');
+  for (const r of segment.redirects) if (r.file && /^\d*<$/.test(r.op) && r.target) operands.push(r.target);
+  for (const w of operands) for (const t of wordTargets(w, ctx)) { const why = credentialTargetDanger(t, ctx, recursive); if (why) { out.push(['secret', `${base}: ${why}`]); return out; } }
+  // grep/rg file filters that select secret files (`grep -r PORT . --include=".env*"`).
+  if (recursive && /^(grep|egrep|fgrep|zgrep|rg)$/.test(base)) {
+    for (let i = 0; i < args.length; i++) {
+      const m = /^(--include|-g|--glob|--iglob)(?:=(.*))?$/.exec(args[i]); if (!m) continue;
+      const v = (m[2] ?? args[++i] ?? '').replace(/^["']|["']$/g, '');
+      if (!v.startsWith('!') && (isSecretPath(v) || CRED_PATH.test(v) || (/[*?[]/.test(v) && globCanMatchSecret(v.split('/').at(-1))))) out.push(['secret', `${base} ${m[1]} ${JSON.stringify(v)} selects secret files`]);
+    }
+  }
+  return out;
+}
+
+// ---- 0.4.6 (H2d) awk / sed shell-outs ----
+const AWK_EXPR = '$__awk_expr';
+// The command text an awk string expression builds: literals kept, every other operand a placeholder.
+function awkCommandText(expr) {
+  let out = '', prevDyn = false;
+  for (const m of expr.matchAll(/"((?:[^"\\]|\\.)*)"|\s+|[^"\s]+/g)) {
+    if (m[1] !== undefined) { out += m[1].replace(/\\n/g, '\n').replace(/\\t/g, '\t').replace(/\\(.)/g, '$1'); prevDyn = false; }
+    else if (/^\s+$/.test(m[0])) continue;
+    else if (!prevDyn) { out += AWK_EXPR; prevDyn = true; }
+  }
+  return out;
+}
+function awkProgram(args) {
+  for (let i = 0; i < args.length; i++) {
+    const a = args[i];
+    if (a === '--') return args[i + 1];
+    if (/^(-f|--file)$/.test(a) || /^-f./.test(a) || /^--file=/.test(a)) return undefined;
+    if (/^(-e|--source)$/.test(a)) return args[i + 1];
+    if (/^(-F|-v|--assign|--field-separator)$/.test(a)) { i++; continue; }
+    if (a.startsWith('-')) continue;
+    return a;
+  }
+  return undefined;
+}
+export function awkShellOuts(prog) {
+  const commands = [], writes = [];
+  for (const m of prog.matchAll(/\bsystem\s*\(/g)) {
+    let depth = 1, j = m.index + m[0].length, inStr = false;
+    for (; j < prog.length && depth; j++) { const c = prog[j]; if (inStr) { if (c === '\\') j++; else if (c === '"') inStr = false; } else if (c === '"') inStr = true; else if (c === '(') depth++; else if (c === ')') depth--; }
+    commands.push(awkCommandText(prog.slice(m.index + m[0].length, j - 1)));
+  }
+  for (const m of prog.matchAll(/("(?:[^"\\]|\\.)*"|[A-Za-z_$][\w$]*|\))\s*\|&?\s*getline/g)) commands.push(m[1].startsWith('"') ? awkCommandText(m[1]) : AWK_EXPR);
+  for (const m of prog.matchAll(/\bprintf?\b[^;}\n]*?(\|&?|>>?)\s*("(?:[^"\\]|\\.)*"|[A-Za-z_$][\w$]*)/g)) {
+    if (m[1].startsWith('|')) commands.push(m[2].startsWith('"') ? awkCommandText(m[2]) : AWK_EXPR);
+    else if (m[2].startsWith('"')) writes.push(awkCommandText(m[2]));
+  }
+  return { commands, writes };
+}
+function sedScripts(args) {
+  const scripts = []; let explicit = false;
+  for (let i = 0; i < args.length; i++) {
+    const a = args[i];
+    if (/^(-e|--expression)$/.test(a)) { scripts.push(args[++i] ?? ''); explicit = true; continue; }
+    if (/^--expression=/.test(a)) { scripts.push(a.slice(13)); explicit = true; continue; }
+    if (/^-e./.test(a)) { scripts.push(a.slice(2)); explicit = true; continue; }
+    if (/^(-f|--file)$/.test(a) || /^--file=/.test(a)) { explicit = true; i += a.includes('=') ? 0 : 1; continue; }
+    if (/^(-l|--line-length)$/.test(a)) { i++; continue; }
+    if (a.startsWith('-') && a !== '-') continue;
+    if (!explicit) { scripts.push(a); break; }
+  }
+  return scripts;
+}
+export function sedShellOuts(S) {
+  const out = { commands: [], writes: [], reads: [] };
+  let i = 0;
+  const restOfLine = () => { const e = S.indexOf('\n', i); const v = S.slice(i, e < 0 ? S.length : e); i = e < 0 ? S.length : e + 1; return v.trim(); };
+  const delimited = d => { let v = ''; while (i < S.length && S[i] !== d && S[i] !== '\n') { if (S[i] === '\\' && i + 1 < S.length) { v += S[i + 1] === d ? d : S[i] + S[i + 1]; i += 2; continue; } v += S[i++]; } i++; return v; };
+  const addr = () => { if (S[i] === '/') { i++; delimited('/'); } else if (S[i] === '\\' && S[i + 1]) { const d = S[i + 1]; i += 2; delimited(d); } else while (/[0-9$~+]/.test(S[i] ?? '')) i++; while (/[IM]/.test(S[i] ?? '')) i++; };
+  const replacementText = r => { let v = ''; for (let k = 0; k < r.length; k++) { if (r[k] === '\\' && k + 1 < r.length) { v += /[0-9&]/.test(r[k + 1]) ? (r[k + 1] === '&' ? '&' : '$__sed_expr') : r[k + 1] === 'n' ? '\n' : r[k + 1]; k++; } else v += r[k] === '&' ? '$__sed_expr' : r[k]; } return v; };
+  let guard = 0;
+  while (i < S.length && guard++ < 10000) {
+    while (/[\s;]/.test(S[i] ?? '')) i++;
+    if (i >= S.length) break;
+    addr(); while (S[i] === ' ') i++;
+    if (S[i] === ',') { i++; while (S[i] === ' ') i++; addr(); }
+    while (/[\s!]/.test(S[i] ?? '')) i++;
+    const c = S[i++];
+    if (c === undefined) break;
+    if (c === '{' || c === '}') continue;
+    if (c === '#') { restOfLine(); continue; }
+    if (c === 's') { const d = S[i++]; delimited(d); const repl = delimited(d); let flags = ''; while (/[gpiImMe0-9]/.test(S[i] ?? '')) flags += S[i++]; if (S[i] === 'w') { i++; out.writes.push(restOfLine()); } if (flags.includes('e')) out.commands.push(replacementText(repl)); continue; }
+    if (c === 'y') { const d = S[i++]; delimited(d); delimited(d); continue; }
+    if (c === 'e') { const cmd = restOfLine(); if (cmd) out.commands.push(cmd); continue; }
+    if (c === 'w' || c === 'W') { out.writes.push(restOfLine()); continue; }
+    if (c === 'r' || c === 'R') { out.reads.push(restOfLine()); continue; }
+    if ('aic'.includes(c)) { restOfLine(); continue; }
+    if ('btTv:'.includes(c)) { while (i < S.length && !/[;\n}]/.test(S[i])) i++; continue; }
+    while (/[0-9 ]/.test(S[i] ?? '') && 'qQlL'.includes(c)) i++;
+  }
+  return out;
+}
 
 function hardExtras2(segment, segments, n, ctx, { head, args, cmd, READ }) {
   const out = [];
@@ -974,10 +1183,11 @@ function hardExtras2(segment, segments, n, ctx, { head, args, cmd, READ }) {
       if (ref === '-' || ref === '/dev/stdin') { const r = redirects.find(r => r.file && /^0?<$/.test(r.op)); if (r && (isDynamic(r.target ?? '') || secretFile(r.target ?? ''))) out.push(['secret', `${base} uploads stdin from ${JSON.stringify(r.target)}`]); continue; }
       if (isDynamic(ref)) out.push(['secret', `${base} uploads a file whose name is not literal`]);
       else if (secretFile(ref)) out.push(['secret', `${base} uploads secret file ${JSON.stringify(ref)}`]);
+      else if (wordTargets(ref, ctx).some(t => credentialTargetDanger(t, ctx, false))) out.push(['secret', `${base} uploads from a credential directory ${JSON.stringify(ref)}`]);
     }
   }
   // -- deletes/writes through a symlink created in this command (ln -s TARGET LINK; ...; rm -rf LINK/x / cd LINK)
-  const changes = /^(rm|rmdir|unlink|find|rsync|mv|truncate|cp|tee|sed|dd|install|shred|perl|ln)$/.test(base) || redirects.some(r => r.file && /^(\d*>|>\||&>|<>|\d*>>|&>>)$/.test(r.op));
+  const changes = /^(rm|rmdir|unlink|find|rsync|mv|truncate|cp|tee|sed|dd|install|shred|perl|ln)$/.test(base) || redirects.some(r => r.file && /^(\d*>|>\||&>|>&|<>|\d*>>|&>>)$/.test(r.op));
   if (changes) {
     for (const s of segments.slice(0, n)) {
       const k = s.words.findIndex(w => /(^|\/)ln$/.test(w) || /(^|\/)cp$/.test(w));
@@ -1007,7 +1217,7 @@ function hardExtras2(segment, segments, n, ctx, { head, args, cmd, READ }) {
         for (const p of paths) { const why = deleteTargetDanger(p, ctx); if (why && !/is git metadata/.test(why)) out.push(['delete', `${base} code: ${why}`]); }
       }
       const envNames = [...code.matchAll(/environ(?:\.get)?\s*[\[(]\s*['"](\w+)|getenv\s*\(\s*['"](\w+)|process\.env(?:\.(\w+)|\[\s*['"](\w+))|ENV\s*(?:\[\s*['"]|\.fetch\(\s*['"])(\w+)|\$ENV\{\s*['"]?(\w+)/g)].map(m => m.slice(1).find(Boolean));
-      const bareEnv = /os\.environ(?!\s*(\.get|\[|\.copy|\.setdefault|\.pop|\.update))|process\.env(?!\s*[.\[])|\bENV\b(?!\s*[\[.])|%ENV|Deno\.env\.toObject/.test(code);
+      const bareEnv = /os\.environ(?!\s*(\.get|\[|\.copy|\.setdefault|\.pop|\.update))|process\.env(?!\s*[.\[])|\bENV\b(?!\s*[\[.])|\bENV\.(to_h|to_a|to_hash|each\w*|inspect|keys|values|map|select|sort\w*|dup|filter\w*)\b|%ENV|Deno\.env\.toObject|getenv\s*\(\s*\)|\$_ENV\b(?!\s*\[)|\$_SERVER\b(?!\s*\[)/.test(code);
       const printFlag = /^(node|nodejs|bun)$/.test(base) && args.some(a => /^(-p|--print)/.test(a));
       if ((PRINT_CALL.test(code) || printFlag) && (bareEnv || envNames.some(secretVarName))) out.push(['secret', `${base} code prints the environment or a secret variable`]);
       if (/open\s*\(|readFile|read_text|File\.read|IO\.read|slurp/.test(code) && lits.some(l => secretFile(l))) out.push(['secret', `${base} code reads a secret file`]);
@@ -1042,6 +1252,35 @@ function hardExtras2(segment, segments, n, ctx, { head, args, cmd, READ }) {
       if (value) inner(value.startsWith('!') ? value.slice(1) : `git ${value} ${rest.join(' ')}`, `git alias ${sub}`);
     }
   }
+  // -- 0.4.6 (H1): credential directories (read, copy, archive, upload; recursion over a parent)
+  out.push(...credentialDirReasons(segment, ctx, cmd, base, args));
+  // -- 0.4.6 (H2d): awk system()/pipes/getline and sed e, s///e, w, r
+  if (/^(awk|gawk|mawk|nawk|busybox)$/.test(base) && (base !== 'busybox' || args[0] === 'awk')) {
+    const prog = awkProgram(base === 'busybox' ? args.slice(1) : args);
+    if (typeof prog === 'string') {
+      const { commands, writes } = awkShellOuts(prog);
+      for (const c of commands) inner(c, `${base} shell-out`);
+      for (const t of writes) { const why = writeTargetDanger(t, { ...ctx, cwds: ctx.cwds ?? new Set(['/nonexistent-cwd']) }, `${base} print >`); if (why) out.push(['delete', why]); }
+      // 0.4.6 (M8): awk ENVIRON dumps or secret variables.
+      if (/\bin\s+ENVIRON\b/.test(prog) || [...prog.matchAll(/ENVIRON\s*\[\s*("?)([^\]"]*)\1\s*\]/g)].some(m => !m[1] || secretVarName(m[2]))) out.push(['secret', `${base} prints the environment or a secret variable`]);
+    }
+  }
+  if (base === 'sed') {
+    for (const script of sedScripts(args)) {
+      const { commands, writes, reads } = sedShellOuts(script);
+      for (const c of commands) inner(c, 'sed e');
+      for (const t of writes) { const why = writeTargetDanger(t, { ...ctx, cwds: ctx.cwds ?? new Set(['/nonexistent-cwd']) }, 'sed w'); if (why) out.push(['delete', why]); }
+      for (const t of reads) if (secretFile(t) || wordTargets(t, ctx).some(x => credentialTargetDanger(x, ctx, false))) out.push(['secret', `sed r reads ${JSON.stringify(t)}`]);
+    }
+  }
+  // -- 0.4.6 (M8): jq env, kubectl config view --raw
+  if (base === 'jq' || base === 'gojq') {
+    const prog = args.filter((a, i) => !a.startsWith('-') && !/^(--arg|--argjson|--slurpfile|--rawfile|-f|--from-file|--indent)$/.test(args[i - 1] ?? '') && !/^(--arg|--argjson)$/.test(args[i - 2] ?? ''))[0] ?? '';
+    const named = [...prog.matchAll(/(?:\$ENV|\benv)\s*\.\s*(\w+)|(?:\$ENV|\benv)\s*\[\s*"(\w+)"/g)].map(m => m[1] ?? m[2]);
+    const bare = /(\$ENV|(^|[^.\w$])env)\b(?!\s*[.[])/.test(prog);
+    if (bare || named.some(secretVarName)) out.push(['secret', `${base} prints the environment or a secret variable`]);
+  }
+  if (base === 'kubectl' && args.includes('config') && args.includes('view') && args.some(a => /^--raw(=true)?$/.test(a))) out.push(['secret', 'kubectl config view --raw prints cluster credentials']);
   // -- overwrites outside the project or /tmp (cp/mv/install/ln -f dest, tee, sed -i, perl -i, dd of=)
   if (ctx.cwds || words.some(w => path.isAbsolute(w) || w.startsWith('~'))) {
     const c = { ...ctx, cwds: ctx.cwds ?? new Set(['/nonexistent-cwd']) };
@@ -1058,7 +1297,7 @@ function hardExtras(segment, segments, n, ctx, vars) {
   const args = cmd >= 0 ? words.slice(cmd + 1) : [];
   // Undeterminable command word (G=git; $G ...), eval, xargs feeding dangerous commands.
   if (isDynamic(head)) out.push(['history', `command word ${JSON.stringify(head)} is not literal`]);
-  if (/(^|\/)xargs$/.test(head) && args.some(arg => /(^|\/)(git|rm|rmdir|unlink|cat|sh|bash|curl|mv|shred|truncate)$/.test(arg))) out.push(['delete', 'xargs feeds input to a push, delete, shell or reader']);
+  if (/(^|\/)xargs$/.test(head) && !ctx.xargsFedInside && args.some(arg => /(^|\/)(git|rm|rmdir|unlink|cat|sh|bash|curl|mv|shred|truncate)$/.test(arg))) out.push(['delete', 'xargs feeds input to a push, delete, shell or reader']);
   if (head === 'eval' && args.some(isDynamic)) out.push(['delete', 'eval of a non-literal string']);
   // Git: fail closed on pushes with dynamic args, aliases, remote.*.push config, more rewrites.
   for (let k = 0; k < words.length; k++) {
@@ -1068,7 +1307,7 @@ function hardExtras(segment, segments, n, ctx, vars) {
     if (globals.some(arg => /^alias\./i.test(arg) || /^pull\.rebase=(true|i|m|interactive|merges)/i.test(arg))) out.push(['history', 'git -c alias/pull.rebase can rewrite history']);
     if (sub === undefined || isDynamic(sub)) { if (sub !== undefined) out.push(['history', 'git subcommand is not literal']); continue; }
     const has = re => rest.some(arg => re.test(arg));
-    if (sub === 'push' && rest.some(isDynamic)) out.push(['history', 'git push with non-literal arguments']);
+    if (sub === 'push' && rest.some(arg => isDynamic(arg) && !CURRENT_BRANCH_SUBST.test(arg))) out.push(['history', 'git push with non-literal arguments']);
     if (sub === 'push' && has(/^(-[a-zA-Z]*[fd]|--force|--force-with-lease|--delete|--prune|--mirror)/)) out.push(['history', 'git push force/delete']);
     if (sub === 'push' && rest.some(arg => /^\+|^:/.test(arg))) out.push(['history', 'git push forced or deleting refspec']);
     if (sub === 'config' && has(/^remote\..*\.push$|^alias\./i)) out.push(['history', 'git config redefines push or aliases']);
@@ -1080,7 +1319,7 @@ function hardExtras(segment, segments, n, ctx, vars) {
     if ((sub === 'checkout' || sub === 'switch') && has(/^(-B|-C|--force-create)$/)) out.push(['history', `git ${sub} -B resets a branch`]);
     if (sub === 'send-pack' && has(/^(--force|-f|--mirror)$/)) out.push(['history', 'git send-pack --force']);
     if (sub === 'clean' && (chdirs.length || rest.some(isDynamic))) out.push(['delete', 'git clean in another repository']);
-    if (['rebase', 'filter-branch', 'filter-repo', 'replace'].includes(sub)) out.push(['history', `git ${sub} rewrites history`]);
+    if (['rebase', 'filter-branch', 'filter-repo', 'replace'].includes(sub) && !(sub === 'rebase' && rebaseControlOnly(rest))) out.push(['history', `git ${sub} rewrites history`]);
   }
   if (/(^|\/)gh$/.test(head) && args[0] === 'api' && /\/git\/refs/.test(args.join(' ')) && (args.some(a => /^(-XDELETE|DELETE|--method=DELETE)$/i.test(a)) || args.some(a => /^force=true$/.test(a)))) out.push(['history', 'gh api deletes or force-updates a ref']);
   // Deletes the old checks miss.
@@ -1133,6 +1372,51 @@ function hardExtras(segment, segments, n, ctx, vars) {
   return out;
 }
 
+// ---- 0.4.6 (M4) ordinary work that names secret files without reading them ----
+// Metadata and write-only verbs: they test, list, create, chmod or delete a file, or print their own arguments.
+const METADATA_VERBS = /^(test|\[|\[\[|ls|stat|touch|chmod|chown|chgrp|realpath|readlink|basename|dirname|mkdir|rm|unlink|echo|printf)$/;
+const GIT_METADATA_SUBS = new Set(['check-ignore', 'status', 'ls-files', 'check-attr', 'rm', 'mv']);
+const ENV_FILE_NAME = target => /^\.env(\..+)?$/.test(String(target).split('/').at(-1));
+// Word indexes of a segment whose secret-looking names are not reads. command: the whole command
+// (a `set -x` / xtrace anywhere keeps `. .env` a print).
+function secretMetadataSkip(segment, command) {
+  const skip = new Set();
+  const { words } = segment;
+  let c = 0; while (c < words.length && (/^[A-Za-z_][A-Za-z0-9_]*=/.test(words[c]) || /^(sudo|env|time|nice|nohup|command|timeout)$/.test(words[c]))) c++;
+  const head = (words[c] ?? '').split('/').at(-1);
+  // Only file names: a secrets/credentials directory or .ssh path (`ls gateway/secrets/`) is still a secret listing.
+  const fileLike = w => !/\/$/.test(w) && !w.split('/').slice(0, -1).some(part => /secret|credentials|^\.ssh$/i.test(part)) && !/^\.?(secrets?|credentials)$/i.test(w.split('/').at(-1));
+  const all = () => { for (let k = c + 1; k < words.length; k++) if (fileLike(words[k])) skip.add(k); };
+  words.forEach((w, k) => { if (k > c && isPublicMaterialPath(w.replace(/^--?[\w-]+=/, ''))) skip.add(k); });
+  if (METADATA_VERBS.test(head)) all();
+  else if (head === 'git') { const { sub } = parseGitInvocation(words.slice(c + 1)); if (GIT_METADATA_SUBS.has(sub)) all(); }
+  else if ((head === '.' || head === 'source') && words.length === c + 2 && ENV_FILE_NAME(words[c + 1]) && !/\bset\s+-[a-zA-Z]*x|xtrace|\b(ba|z|da|k)?sh\s+-[a-zA-Z]*x/.test(command)) skip.add(c + 1);
+  // Env loaders: node/bun/deno --env-file, dotenv -e.
+  if (/^(node|nodejs|bun|deno|tsx|ts-node)$/.test(head)) words.forEach((w, k) => { if (/^--env-file(-if-exists)?=/.test(w) && ENV_FILE_NAME(w.split('=').slice(1).join('='))) skip.add(k); else if (/^--env-file(-if-exists)?$/.test(w) && ENV_FILE_NAME(words[k + 1] ?? '')) skip.add(k + 1); });
+  const d = words.findIndex(w => /(^|\/)dotenv(-cli)?$/.test(w));
+  if (d >= 0) for (let k = d + 1; k < words.length && words[k] !== '--'; k++) if (/^(-e)$/.test(words[k]) && ENV_FILE_NAME(words[k + 1] ?? '')) skip.add(++k);
+  return skip;
+}
+// `find <inside> -name '*.orig' | xargs rm` and `git ls-files ... | xargs rm`: the deleted names come from a
+// listing of the project itself.
+const GIT_INTERNAL_NAMES = ['HEAD', 'ORIG_HEAD', 'FETCH_HEAD', 'config', 'index', 'packed-refs', 'description', 'x.pack', 'x.idx', 'x.rev', 'x.sample', 'x.lock', 'COMMIT_EDITMSG', '.git'];
+function xargsFedInside(segments, n, ctx) {
+  const seg = segments[n], prev = segments[n - 1];
+  if (!seg || !prev || seg.prevSep !== '|' || seg.sub !== prev.sub || seg.words[0] !== 'xargs') return false;
+  const rest = seg.words.slice(1);
+  let i = 0; while (i < rest.length && rest[i].startsWith('-')) { if (/^(-a|--arg-file|-E|-e|-s|-L|-P)$/.test(rest[i])) return false; if (/^(-I|-n|-d)$/.test(rest[i])) i++; i++; }
+  if (!/^(rm|rmdir|unlink)$/.test(rest[i] ?? '') || rest.slice(i + 1).some(isDynamic)) return false;
+  if (!ctx.cwds?.size || ![...ctx.cwds].every(cwd => ctx.roots.some(r => contains(r, cwd)))) return false;
+  const pw = prev.words;
+  if (pw[0] === 'git') { const { sub, chdirs } = parseGitInvocation(pw.slice(1)); return sub === 'ls-files' && !chdirs.length && !pw.some(isDynamic); }
+  if (pw[0] !== 'find' || pw.some(w => /^(-L|-follow|-H|-exec|-execdir|-ok|-okdir|-fprint\w*|-delete)$/.test(w)) || pw.some(isDynamic)) return false;
+  const roots = []; for (const w of pw.slice(1)) { if (/^[-(!]/.test(w)) break; roots.push(w); }
+  if (!roots.every(r => !r.split('/').includes('..') && !path.isAbsolute(r) && !r.startsWith('~') || (path.isAbsolute(r) && ctx.roots.some(root => strictlyInside(root, r))))) return false;
+  const names = pw.flatMap((w, k) => /^-i?name$/.test(w) ? [pw[k + 1] ?? ''] : []);
+  if (!names.length || names.some(nm => /[*?\]]$/.test(nm) || !nm)) return false;
+  return names.every(nm => { const rx = globRegex(nm); return rx && !GIT_INTERNAL_NAMES.some(g => rx.test(g)); });
+}
+
 // Structured hard-deny check: [{ rule: 'history'|'delete'|'secret', reason }] (empty: allow).
 export function hardDenyCheck(command, cwd, project, opts = {}) {
   const hard = [];
@@ -1158,15 +1442,18 @@ export function fullAutoShellCheck(command, cwd, project, { home = process.env.H
   if (remote) { const tracked = segmentCwds(segments, REMOTE_HOME, REMOTE_HOME); ctx.cwds = tracked; ctx.home = REMOTE_HOME; }
   const nested = [];
   const envReads = garage && remote && depth > 0 ? garageEnvReads(command, segments) : new Map();
-  const vars = literalVariables(segments);
+  const vars = literalVariables(segments, { pwd: !remote && ctx.cwds?.size === 1 ? [...ctx.cwds][0] : undefined, toplevel: gitToplevel });
   const cwdList = remote ? undefined : segmentCwdList(segments, cwd, home, project?.roots ?? []);
   const baseCtx = ctx;
   segments.forEach((segment, n) => {
     const ctx = cwdList ? { ...baseCtx, cwds: cwdList[n] } : baseCtx;
+    if (!remote && xargsFedInside(segments, n, ctx)) ctx.xargsFedInside = true;
     const { words, redirects } = segment;
     const text = JSON.stringify(segment.text.slice(0, 160));
     const push = gitPushDanger(words);
-    if (push) reasons.push(H('history', `${text}: ${push}`));
+    // 0.4.6 (M4): `git branch -d` refuses unmerged branches; only -D/--delete --force stays a hard deny.
+    const safeBranchDelete = push && /^git branch -d deletes a branch$/.test(push) && !words.some(w => /^-[a-zA-Z]*[Df]|^--force$/.test(w));
+    if (push && !safeBranchDelete) reasons.push(H('history', `${text}: ${push}`));
     const history = gitHistoryDanger(words, { amendOk: amendOk && depth === 0 && !remote });
     if (history) { const r = `${text}: ${history}`; reasons.push(r); if (hard && !resetHeadOnly(words)) H('history', r); }
     if (hard) for (const [rule, why] of hardExtras(segment, segments, n, ctx, vars)) reasons.push(H(rule, `${text}: ${why}`));
@@ -1177,14 +1464,17 @@ export function fullAutoShellCheck(command, cwd, project, { home = process.env.H
     // r40c: copying a template to a secret name (cp .env.example .env) creates the file; it reads no secret.
     const cpPos = /(^|\/)(cp|install)$/.test(words[0] ?? '') ? words.slice(1).filter(w => !w.startsWith('-')) : [];
     const templateCopy = cpPos.length === 2 && !isSecretPath(cpPos[0]) && !CRED_PATH.test(cpPos[0]) && !/[$`*?{]/.test(cpPos.join(' ')) && redirects.length === 0;
-    reasons.push(...segmentSecretReasons(segment, text, { skip }).map(r => templateCopy ? r : H('secret', r)));
+    if (!remote) for (const k of secretMetadataSkip(segment, command)) skip.add(k);
+    // Without a cwd (native resources re-checked in the evaluate hook) a plain relative name stays in the cwd the guard already checked.
+    const writeOk = target => !remote && (insideRoots(target, ctx) || (!paths && !ctx.cwds && typeof target === 'string' && !/[$`~*?{}]/.test(target) && !path.isAbsolute(target) && !target.split('/').includes('..')));
+    reasons.push(...segmentSecretReasons(segment, text, { skip, writeOk }).map(r => templateCopy ? r : H('secret', r)));
     if (!remote) reasons.push(...segmentProtectedReasons(segment, words.map(word => { const values = /\$/.test(word) ? expandVariables(word, vars) : undefined; return values?.length === 1 ? values[0] : word; }), ctx, text).map(r => H('secret', r)));
     const unit = garageUnitDanger(segment);
     if (unit) reasons.push(`${text}: ${unit}`);
     for (const redirect of redirects) {
       if (!redirect.file) continue;
       if (BLOCK_DEVICE.test(redirect.target ?? '')) reasons.push(H('delete', `${text}: redirect writes device ${redirect.target}`));
-      if (paths && !remote && (['>', '>|', '&>', '<>'].includes(redirect.op) || /^\d+>$/.test(redirect.op))) {
+      if (paths && !remote && (['>', '>|', '&>', '>&', '<>'].includes(redirect.op) || /^\d+>$/.test(redirect.op))) {
         const raw = redirect.target ?? '';
         const expanded = expandVariables(raw, vars);
         const targets = expanded ?? [literalWritePrefix(raw) ?? raw];
