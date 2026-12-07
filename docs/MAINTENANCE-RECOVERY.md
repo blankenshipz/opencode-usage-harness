@@ -63,20 +63,34 @@ harness-manage deploy 0.4.0 --dry-run --restart     # verify, print the plan, ch
    and verification of the `current` and `previous` releases. If the dry run
    passes, the real deploy cannot fail verification later. `--skip-validate`
    skips this step, and the dry run says so.
-   Since 0.4.4 the preflight also checks the gateway's private directories:
-   `<root>` (the gateway's parent), `<root>/gateway`, `<root>/gateway/issuer` and
-   `<root>/gateway/secrets` (`--root`/`--gateway-dir` move them) must have no
-   group or other bits (0700). The workrelay gateway refuses to start with
-   "private MCP configuration unavailable" otherwise; after the Dec 2 box restore
-   reset them to 0755 it stayed down for days. A wrong mode exits 7, names each
-   directory and prints the fix (`chmod 700 <dir>`). The check only uses `stat`:
-   it never changes a mode and never reads a file. When the gateway is configured
-   (the gateway directory exists or `--gateway-dir` is given), a missing
-   `issuer` or `secrets` directory is also an error; otherwise missing
-   directories are skipped.
+   Since 0.4.4 the preflight also checks the gateway's private paths, and since
+   0.4.5 it mirrors the gateway's own check. Only when the gateway is configured
+   (the gateway directory exists or `--gateway-dir` is given); with no gateway
+   nothing is checked, so a shared `<root>` such as `~/.local/share` at 0755 is
+   fine. When it is configured:
+   - `<root>`, the gateway's parent, `<root>/gateway`, `<root>/gateway/issuer`
+     and `<root>/gateway/secrets` (`--root`/`--gateway-dir` move them) must be
+     directories owned by you with no group or other bits (0700); the gateway
+     directories must not be symlinks. A missing `issuer` or `secrets` is an error.
+     The 0700 rule for `<root>` comes from the local `start-gateway.sh`.
+   - `<root>/gateway/managed` (the managed-control capability) and the bridge
+     `state_dir` (from `workrelay-bridge.json`, default `<root>/workrelay-state`)
+     must be 0700 too, when they exist. At 0755 the gateway reports "Managed
+     control unavailable or denied" (the Dec 2 restore reset them as well).
+   - `<root>/gateway/mcp.json` must be a regular file owned by you with no group
+     or other bits (fix: `chmod 600`).
+   - Ancestors of those paths (as written and resolved) need only be owned by you
+     or root and not group/other-writable (`chmod go-w`); a symlinked ancestor
+     must be owned by root. This is the gateway's own rule, not 0700.
+   The Dec 2 box restore reset these to 0755 and the gateway stayed down for days.
+   A problem exits 7, names each path and prints the fix. The check only uses
+   `stat`/`lstat`: it never changes a mode and never opens a file under these
+   paths (the bridge `state_dir` is read from `workrelay-bridge.json` beforehand).
 
 1. Idle check: no pending permission asks (`opencode api GET /api/permission/request`
-   per project, JSON parsed) and no busy sessions (read-only `session_v2` query on
+   per project, JSON parsed; since 0.4.5 only after `opencode service status`
+   reports the service running, because `opencode api` starts a stopped service.
+   A stopped service counts as having no pending asks) and no busy sessions (read-only `session_v2` query on
    `<root>/xdg/data/opencode/opencode.db`). When busy it exits 3 and names what
    is busy; `--wait SECONDS` polls every 15 s first. `--force` skips the refusal.
    The check is repeated inside the prefix lock right before the switch and
@@ -96,6 +110,13 @@ harness-manage deploy 0.4.0 --dry-run --restart     # verify, print the plan, ch
    Nothing is ever stashed or discarded.
 6. With `--restart`: stops the gateway (`gateway/gateway.pid`), runs
    `opencode service stop` and `start`, and runs `gateway/start-gateway.sh`.
+   Since 0.4.5 each runs under a clean environment: `env -i` with only `HOME`,
+   `USER`, `LOGNAME`, `LANG`, `TERM` and a fixed `PATH` (plus the directory of
+   the `opencode` binary), then `<root>/env.sh` sourced by `bash --noprofile
+   --norc`, cwd `<root>`. The service never inherits the caller's environment or
+   working directory (an auto-started service with a polluted environment and
+   cwd `$HOME` made headerless native requests time out). `opencode api` calls
+   made by deploy use the same clean environment.
    If that fails, `current` is rolled back to the old release (exit 5).
 7. Warms each project's plugins and verifies the release path is loaded. Since
    0.4.3 it first waits for the restarted service: `GET /api/plugin` is retried
@@ -109,6 +130,13 @@ harness-manage deploy 0.4.0 --dry-run --restart     # verify, print the plan, ch
    60 s, but always bounded. (The 0.4.1 deploy exited 4
    because both calls ran before the service was up; a minute later all projects
    had loaded the release.)
+   Since 0.4.5 the `/api/plugin` response is parsed as JSON and every
+   `releases/<name>/plugins` path is counted by exact release name: a project
+   that also loads plugins from any other release is a mixed load and counts as
+   not loaded (exit 4, "mixed load" on stderr). Without `--restart`, deploy first
+   runs `opencode service status`; if the service is not running the warm check
+   is skipped (it would start the service) and deploy exits 4 with a hint to use
+   `--restart`.
 8. Resume hook: by default `python3 -m workrelay.cli --config <bridge>
    resume-interrupted --owner <owner> --restart-id deploy-<stamp>-<release>
    --all-interrupted` (owner: `--resume-owner` or `authorized_owner` in the bridge
@@ -151,10 +179,19 @@ backup, `current`/`previous` swap, `guard_entry`, `configure.py` from the
 previous release, `--restart`, warm check, resume hook). Its exit code is the
 deploy's. Without `--restart` it switches the config and prints restart
 guidance, because a service started before the rollback can still run the old
-release until restarted. Only when there is no bridge config, generated native
+release until restarted (the bridge and gateway pick up `guard_entry` only on
+restart). Exit 4 means the switch happened but not every project loads the
+previous release; nothing is reverted. Only when there is no bridge config, generated native
 config or gateway under `<root>` (a bare install) does it swap the pointers
 alone. Before 0.4.4 `rollback` only swapped the pointers, so `status` reported
 the old release while the service kept loading the new one (Fable review H3).
+
+**`rollback` behaves as the *current* release's version.** The `harness-manage`
+wrapper runs `current/install.py`, so after rolling back to a release older than
+0.4.4, `harness-manage rollback` is that release's pointer-only code: it would
+print "rolled back" and `status` would agree, while the config and `guard_entry`
+still name the other release. When `current` is older than 0.4.4, never use
+`rollback` to go forward; use `harness-manage deploy <release> --restart`.
 
 ## Commit attribution
 

@@ -14,6 +14,7 @@ import importlib.util
 import json
 import os
 import platform
+import pwd
 import re
 import shutil
 import shlex
@@ -543,9 +544,23 @@ class DeployContext:
         self.resume_owner = getattr(args, "resume_owner", None)
         self.backups = Path(args.backup_dir).expanduser() if args.backup_dir else self.root / "backups"
         self.config_files = [self.root / "state/config/opencode.json", self.root / "state/config/configure-choices.json", self.bridge, self.gateway / "mcp.json"]
+        self.bridge_state = self.bridge_state_dir()
         resume = args.resume_command if args.resume_command is not None else os.environ.get("HARNESS_DEPLOY_RESUME_COMMAND")
         self.resume_default = resume is None
         self.resume_command = shlex.split(resume) if resume else []
+
+    def bridge_state_dir(self) -> Path:
+        """The bridge's state_dir (workrelay-bridge.json), else <root>/workrelay-state.
+
+        Read here, once, so the permission preflight itself only calls lstat()."""
+        try:
+            value = json.loads(self.bridge.read_text(encoding="utf-8")).get("state_dir")
+        except (OSError, ValueError, AttributeError):
+            value = None
+        if isinstance(value, str) and value:
+            path = Path(value).expanduser()
+            return path if path.is_absolute() else self.bridge.parent / path
+        return self.root / "workrelay-state"
 
     def configured_projects(self) -> list[str]:
         """full_auto_projects from the persisted configure choices (state/config)."""
@@ -583,10 +598,42 @@ class DeployContext:
             return ["bash", "-c", 'set -a; . "$1" >/dev/null 2>&1; set +a; shift; exec "$@"', "harness-deploy", str(self.env_file), *argv]
         return list(argv)
 
+    def clean_wrapped(self, argv: list[str]) -> list[str]:
+        """Run argv from an empty environment: CLEAN_ENV_KEYS plus whatever env.sh exports.
+
+        0.4.5: `opencode service start` (and anything that may start the service, such as
+        `opencode api`) must not inherit the caller's environment: an auto-started service with a
+        polluted environment and cwd made headerless native requests time out.  Callers run this
+        with cwd=<root>; the bash wrapper also cds there so the started process does too.  --norc: a
+        non-interactive bash whose stdin is a socket otherwise sources ~/.bashrc (remote-shell rule)."""
+        script = 'cd "$1" || exit 125; if [ -f "$2" ]; then set -a; . "$2" >/dev/null 2>&1; set +a; fi; shift 2; exec "$@"'
+        return [ENV_BIN, "-i", *("%s=%s" % item for item in clean_base_env().items()),
+                BASH_BIN, "--noprofile", "--norc", "-c", script, "harness-deploy", str(self.root), str(self.env_file), *argv]
+
+
+CLEAN_ENV_KEYS = ("HOME", "USER", "LOGNAME", "LANG", "TERM", "PATH")
+ENV_BIN = shutil.which("env") or "/usr/bin/env"
+BASH_BIN = shutil.which("bash") or "/bin/bash"
+
+
+def clean_base_env() -> dict[str, str]:
+    """The only caller-derived variables a (re)started service gets, before env.sh."""
+    try:
+        account = pwd.getpwuid(os.getuid())
+        home, user = account.pw_dir, account.pw_name
+    except KeyError:
+        home, user = os.environ.get("HOME", "/"), os.environ.get("USER", "")
+    path = [str(Path(home) / ".local/bin"), "/usr/local/sbin", "/usr/local/bin", "/usr/sbin", "/usr/bin", "/sbin", "/bin"]
+    opencode = shutil.which("opencode")
+    if opencode:  # the caller found opencode; keep only its directory, not the caller's whole PATH
+        path.insert(0, str(Path(opencode).parent))
+    return {"HOME": home, "USER": user, "LOGNAME": user, "LANG": os.environ.get("LANG") or "C.UTF-8",
+            "TERM": os.environ.get("TERM") or "dumb", "PATH": ":".join(dict.fromkeys(path))}
+
 
 def default_runner(argv: list[str], cwd: str | None = None, timeout: float = 60) -> tuple[int, str]:
     try:
-        done = subprocess.run(argv, cwd=cwd, capture_output=True, text=True, timeout=timeout)
+        done = subprocess.run(argv, cwd=cwd, stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=timeout)
         return done.returncode, done.stdout
     except (OSError, subprocess.TimeoutExpired):
         return 124, ""
@@ -621,11 +668,29 @@ def count_pending(out: str) -> int:
     return sum(1 for item in data if isinstance(item, dict) and str(item.get("id", "")).startswith("per_"))
 
 
+NOT_RUNNING_RE = re.compile(r"\b(not running|stopped|inactive|not started|no service)\b", re.I)
+
+
+def service_running(context: DeployContext, runner=default_runner) -> bool:
+    """`opencode service status`, which never starts the service (0.4.5).
+
+    Running means exit 0 and no "not running"/"stopped"/"inactive" in the output; anything
+    else (including a status command that fails) counts as not running."""
+    code, out = runner(context.clean_wrapped(["opencode", "service", "status"]), cwd=str(context.root), timeout=30)
+    return code == 0 and not NOT_RUNNING_RE.search(out or "")
+
+
 def default_probe(context: DeployContext, runner=default_runner) -> dict[str, object]:
-    """Pending permission asks per project (r7-pending.sh) plus busy sessions."""
+    """Pending permission asks per project (r7-pending.sh) plus busy sessions.
+
+    0.4.5: `opencode api` auto-starts a stopped service (with this process's environment), so the
+    service status is checked first; a service that is not running has no pending asks and the
+    API is not called."""
     pending: dict[str, int] = {}
+    if not service_running(context, runner):
+        return {"pending": {}, "busy": count_busy_sessions(context.db), "service": "not running"}
     for project in context.projects:
-        code, out = runner(context.wrapped(["opencode", "api", "GET", "/api/permission/request", "-H", "x-opencode-directory:%s" % project]), cwd=project, timeout=10)
+        code, out = runner(context.clean_wrapped(["opencode", "api", "GET", "/api/permission/request", "-H", "x-opencode-directory:%s" % project]), cwd=project, timeout=10)
         if code != 0:
             raise InstallError("could not query pending asks for %s" % project)
         pending[project] = count_pending(out)
@@ -712,14 +777,15 @@ def restart_services(context: DeployContext, runner, sleep=time.sleep) -> None:
                 sleep(0.5)
         except (ValueError, OSError):
             pass
+    # 0.4.5: clean environment, cwd <root> (clean_wrapped), never the caller's environment.
     for step in (["opencode", "service", "stop"], ["opencode", "service", "start"]):
-        code, _ = runner(context.wrapped(step), cwd=str(context.root), timeout=120)
+        code, _ = runner(context.clean_wrapped(step), cwd=str(context.root), timeout=120)
         if code != 0:
             raise InstallError("%s failed (exit %d)" % (" ".join(step), code))
         sleep(2 if step[-1] == "stop" else 10)
     start = context.gateway / "start-gateway.sh"
     if start.is_file():
-        code, _ = runner(context.wrapped(["bash", str(start)]), cwd=str(context.gateway), timeout=120)
+        code, _ = runner(context.clean_wrapped([BASH_BIN, str(start)]), cwd=str(context.root), timeout=120)
         if code != 0:
             raise InstallError("gateway start failed (exit %d)" % code)
 
@@ -746,12 +812,46 @@ def plugin_response_ok(code: int, out: str) -> bool:
     return True
 
 
+RELEASE_PLUGIN_RE = re.compile(r"releases/([^/\s\"']+)/plugins\b")
+
+
+def release_plugin_counts(out: str) -> dict[str, int]:
+    """Plugin path strings per harness release name in a parsed /api/plugin response (0.4.5, Fable M4).
+
+    Exact release names (not substrings), so releases/0.4.1 never matches a loaded 0.4.10."""
+    counts: dict[str, int] = {}
+    pending = [json.loads(out)]
+    while pending:
+        value = pending.pop()
+        if isinstance(value, dict):
+            pending.extend(value.values())
+        elif isinstance(value, list):
+            pending.extend(value)
+        elif isinstance(value, str):
+            for match in RELEASE_PLUGIN_RE.finditer(value):
+                counts[match.group(1)] = counts.get(match.group(1), 0) + 1
+    return counts
+
+
+def loaded_count(code: int, out: str, release: str) -> tuple[int, list[str]]:
+    """(plugins from `release`, other releases also loaded).  A mixed load counts as not loaded."""
+    if not plugin_response_ok(code, out):
+        return 0, []
+    counts = release_plugin_counts(out)
+    others = sorted(name for name in counts if name != release)
+    return (0 if others else counts.get(release, 0)), others
+
+
 def warm_and_verify(context: DeployContext, release: Path, runner, sleep=time.sleep, clock=time.monotonic,
                     wait: float = WARM_WAIT_SECONDS, interval: float = WARM_POLL_SECONDS,
-                    report_wait: float = WARM_REPORT_SECONDS) -> dict[str, int]:
+                    report_wait: float = WARM_REPORT_SECONDS, check_status: bool = False) -> dict[str, int]:
     loaded: dict[str, int] = {}
-    # Trailing slash: releases/0.4.1 must not match a loaded releases/0.4.10 (rollback to an older name).
-    marker = "releases/%s/" % release.name
+    if check_status and context.projects and not service_running(context, runner):
+        # 0.4.5: without --restart deploy did not start the service, and `opencode api` would
+        # auto-start it with this process's environment.  Report instead of starting it.
+        print("deploy: opencode service is not running; warm check not run (it would start the service). "
+              "Start it with `harness-manage deploy %s --restart`." % release.name, file=sys.stderr)
+        return {project: 0 for project in context.projects}
     deadline = clock() + max(0.0, wait)
 
     def pause(until: float) -> bool:
@@ -762,7 +862,7 @@ def warm_and_verify(context: DeployContext, release: Path, runner, sleep=time.sl
 
     for project in context.projects:
         def call() -> tuple[int, str]:
-            return runner(context.wrapped(["opencode", "api", "GET", "/api/plugin", "-H", "x-opencode-directory:%s" % project]), cwd=project, timeout=30)
+            return runner(context.clean_wrapped(["opencode", "api", "GET", "/api/plugin", "-H", "x-opencode-directory:%s" % project]), cwd=project, timeout=30)
         loaded[project] = 0
         waited = False
         while not plugin_response_ok(*call()):  # the service is not up yet
@@ -780,10 +880,11 @@ def warm_and_verify(context: DeployContext, release: Path, runner, sleep=time.sl
             # and never less than report_wait.
             report_deadline = max(deadline, clock() + max(0.0, report_wait))
             while True:  # the first good call loads plugins, the next one reports them
-                code, out = call()
-                loaded[project] = out.count(marker) if plugin_response_ok(code, out) else 0
+                loaded[project], others = loaded_count(*call(), release.name)
                 if loaded[project] or not pause(report_deadline):
                     break
+            if others:
+                print("deploy: %s also loads plugins from release(s) %s (mixed load)" % (project, ", ".join(others)), file=sys.stderr)
     return loaded
 
 
@@ -835,49 +936,123 @@ def restore_switch(context: DeployContext, prefix: Path, backup: Path, current: 
 
 
 # 0.4.4: the workrelay gateway refuses to start ("private MCP configuration unavailable") unless its
-# parent chain and private directories have no group/other permission bits.  A box restore reset them
-# to 0755 and the gateway stayed down for days.  Deploy (and --dry-run) checks the modes with stat()
-# only: it never changes a mode and never opens a file.
-def gateway_private_dirs(context: DeployContext) -> list[Path]:
-    dirs: list[Path] = []
-    for path in (context.root, context.gateway.parent, context.gateway, context.gateway / "issuer", context.gateway / "secrets"):
-        if path not in dirs:
-            dirs.append(path)
+# private directories have no group/other permission bits.  A box restore reset them to 0755 and the
+# gateway stayed down for days.  0.4.5 (Fable M1/M2, Dec 2 restore): the preflight mirrors the gateway's
+# own private-file check (workrelay mcp.mjs readPrivateIssuerFile) and the local start script:
+#   - <root>, the gateway's parent, gateway, gateway/issuer, gateway/secrets: 0700, owned by you, not
+#     symlinks (issuer/secrets must exist);
+#   - gateway/managed (managed-control capability) and the bridge state_dir (<root>/workrelay-state or
+#     state_dir in workrelay-bridge.json): the same, when they exist; otherwise "Managed control
+#     unavailable or denied";
+#   - gateway/mcp.json: a regular file owned by you, no group/other bits (0600);
+#   - every ancestor of those (lexical and resolved): no group/other write, owned by you or root
+#     (a symlink ancestor must be root-owned).
+# Nothing is checked when no gateway is configured.  Deploy (and --dry-run) only calls lstat()/stat():
+# it never changes a mode and never opens a file.
+ANCESTOR_FLOOR: Path | None = None  # tests: stop the ancestor walk below this directory
+
+
+def gateway_private_dirs(context: DeployContext) -> list[tuple[Path, bool]]:
+    """(directory, required) pairs the gateway needs private (0700)."""
+    dirs: list[tuple[Path, bool]] = []
+    for path, required in ((context.root, True), (context.gateway.parent, True), (context.gateway, True),
+                           (context.gateway / "issuer", True), (context.gateway / "secrets", True),
+                           (context.gateway / "managed", False), (context.bridge_state, False)):
+        if path not in [d for d, _ in dirs]:
+            dirs.append((path, required))
     return dirs
 
 
-def gateway_permission_problems(context: DeployContext) -> list[str]:
-    """One line per directory the gateway would refuse; [] when all are private (0700 or stricter).
+def gateway_configured(context: DeployContext) -> bool:
+    return context.gateway_explicit or os.path.lexists(context.gateway)
 
-    Missing directories are skipped only when the gateway is not configured (no gateway
-    directory and no --gateway-dir)."""
-    configured = context.gateway_explicit or context.gateway.is_dir()
-    problems = []
-    for path in gateway_private_dirs(context):
+
+def ancestor_problems(paths: list[Path], skip: set[Path]) -> list[str]:
+    """Group/other-writable or foreign-owned ancestors (lexical and resolved chains), like mcp.mjs."""
+    uid, seen, problems = os.getuid(), set(), []
+    chains = []
+    for path in paths:
+        for start in (path, Path(os.path.realpath(path))):
+            chains.append([start, *start.parents])
+    for chain in chains:
+        for ancestor in chain:
+            if ANCESTOR_FLOOR is not None and ANCESTOR_FLOOR not in (ancestor, *ancestor.parents):
+                break
+            if ancestor in seen or ancestor in skip:
+                seen.add(ancestor)
+                continue
+            seen.add(ancestor)
+            try:
+                info = os.lstat(ancestor)
+            except OSError:
+                continue  # a missing private directory is reported on its own
+            if stat.S_ISLNK(info.st_mode):
+                if info.st_uid != 0:
+                    problems.append("%s: ancestor is a symlink not owned by root; the gateway refuses it" % ancestor)
+            elif info.st_uid not in (0, uid):
+                problems.append("%s: ancestor owned by uid %d (must be you or root)" % (ancestor, info.st_uid))
+            elif stat.S_IMODE(info.st_mode) & 0o022:
+                problems.append("%s: ancestor mode %04o is group/other-writable (fix: chmod go-w %s)"
+                                % (ancestor, stat.S_IMODE(info.st_mode), shlex.quote(str(ancestor))))
+    return problems
+
+
+def gateway_permission_problems(context: DeployContext) -> list[str]:
+    """One line per path the gateway would refuse; [] when everything is private or no gateway is configured.
+
+    Configured means the gateway directory exists (or is a symlink) or --gateway-dir was given."""
+    if not gateway_configured(context):
+        return []  # Fable M2: no gateway, nothing to protect (and <root> may be a shared ~/.local/share)
+    uid, problems, present = os.getuid(), [], []
+    for path, required in gateway_private_dirs(context):
         quoted = shlex.quote(str(path))
+        follow = path in (context.root, context.gateway.parent)  # the start script stats these through links
         try:
-            info = os.stat(path)
+            info = os.stat(path) if follow else os.lstat(path)
         except FileNotFoundError:
-            if configured:
+            if required:
                 problems.append("%s: missing; the gateway needs it as a private directory (fix: mkdir -m 700 %s)" % (path, quoted))
             continue
         except OSError as error:
             problems.append("%s: cannot stat (%s)" % (path, error.strerror or error))
             continue
+        if stat.S_ISLNK(info.st_mode):
+            problems.append("%s: is a symlink; the gateway requires a real private directory" % path)
+            continue
         if not stat.S_ISDIR(info.st_mode):
             problems.append("%s: not a directory" % path)
             continue
+        present.append(path)
+        if info.st_uid != uid:
+            problems.append("%s: owned by uid %d, must be owned by you (uid %d)" % (path, info.st_uid, uid))
         mode = stat.S_IMODE(info.st_mode)
         if mode & 0o077:
             problems.append("%s: mode %04o has group/other bits, must be 0700 (fix: chmod 700 %s)" % (path, mode, quoted))
+    config = context.gateway / "mcp.json"
+    try:
+        info = os.lstat(config)
+    except FileNotFoundError:
+        problems.append("%s: missing; the gateway reads its private MCP config there" % config)
+    except OSError as error:
+        problems.append("%s: cannot stat (%s)" % (config, error.strerror or error))
+    else:
+        mode = stat.S_IMODE(info.st_mode)
+        if not stat.S_ISREG(info.st_mode):
+            problems.append("%s: not a regular file (symlinks are refused)" % config)
+        elif info.st_uid != uid:
+            problems.append("%s: owned by uid %d, must be owned by you (uid %d)" % (config, info.st_uid, uid))
+        elif mode & 0o077:
+            problems.append("%s: mode %04o has group/other bits, must be 0600 (fix: chmod 600 %s)" % (config, mode, shlex.quote(str(config))))
+    problems += ancestor_problems(present, set(present))
     return problems
 
 
 def gateway_preflight(context: DeployContext) -> bool:
     problems = gateway_permission_problems(context)
     if problems:
-        print("deploy refused: the workrelay gateway would not start (\"private MCP configuration unavailable\"); "
-              "these directories must be mode 0700. Nothing was changed; fix them by hand:", file=sys.stderr)
+        print("deploy refused: the workrelay gateway would not start (\"private MCP configuration unavailable\") "
+              "or managed control would be denied. Private directories must be 0700 and mcp.json 0600, owned by "
+              "you; ancestors must not be group/other-writable. Nothing was changed; fix them by hand:", file=sys.stderr)
         for line in problems:
             print("  %s" % line, file=sys.stderr)
         return False
@@ -906,7 +1081,10 @@ def deploy(prefix: Path, args, probe=None, runner=default_runner, sleep=time.sle
         return DEPLOY_PREFLIGHT_EXIT
     if args.dry_run:
         print("0. preflight: %s" % ("release, current and previous verified against their manifests" if not args.skip_validate else "release verification skipped (--skip-validate)"))
-        print("0. preflight: gateway directories private (0700): %s" % ", ".join(str(p) for p in gateway_private_dirs(context) if p.exists()))
+        if gateway_configured(context):
+            print("0. preflight: gateway directories private (0700): %s" % ", ".join(str(p) for p, _ in gateway_private_dirs(context) if p.exists()))
+        else:
+            print("0. preflight: no gateway configured; gateway permissions not checked")
         for number, step in enumerate(deploy_plan(context, args.release, args), 1):
             print("%d. %s" % (number, step))
         return 0
@@ -963,7 +1141,7 @@ def deploy(prefix: Path, args, probe=None, runner=default_runner, sleep=time.sle
     finally:
         fcntl.flock(lock.fileno(), fcntl.LOCK_UN)
         lock.close()
-    loaded = warm_and_verify(context, release, runner, sleep=sleep, clock=clock)
+    loaded = warm_and_verify(context, release, runner, sleep=sleep, clock=clock, check_status=not args.restart)
     if not context.projects:
         print("deploy: warm check skipped: no projects (--force); plugin loading was not verified", file=sys.stderr)
     missing = [p for p, n in loaded.items() if n == 0]
@@ -1011,14 +1189,17 @@ def rollback(prefix: Path, args, probe=None, runner=default_runner, sleep=time.s
     deploy_args = argparse.Namespace(**{**vars(args), "release": previous.name})
     code = deploy(prefix, deploy_args, probe=probe, runner=runner, sleep=sleep, clock=clock)
     if code != 0 or args.dry_run:
-        if code != 0:
+        if code == 4:  # Fable L1: the switch happened; only the warm check failed
+            print("rollback: switched to %s but it is not loaded in every project (exit 4); not reverted. "
+                  "Restart with `harness-manage deploy %s --restart` while idle." % (previous.name, previous.name), file=sys.stderr)
+        elif code != 0:
             print("rollback: failed (exit %d); see the deploy message above" % code, file=sys.stderr)
         return code
     print("rolled back to %s" % previous.name)
     if not args.restart:
-        print("rollback: services were not restarted; a service started before the rollback may still run %s. "
-              "Restart with `harness-manage deploy %s --restart` (or rerun rollback with --restart while idle)."
-              % (current.name, previous.name))
+        print("rollback: services were not restarted. The OpenCode service loads %s plugins (warm check), but the "
+              "workrelay bridge and gateway pick up guard_entry only on restart. Restart with "
+              "`harness-manage deploy %s --restart` while idle." % (previous.name, previous.name))
     return 0
 
 

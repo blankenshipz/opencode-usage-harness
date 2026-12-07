@@ -30,15 +30,23 @@ class FakeRunner:
     """`plugin_down` scripts the first /api/plugin replies while the service starts (e.g. [(1, ""), (0, "<html>")]);
     `never_up=True` keeps it down for good; `stale_reports` answers JSON without the release path that many times
     (an int counts across all projects, a dict {project: n} counts per project)."""
-    def __init__(self, release="0.4.0", resume_available=False, fail_on=None, plugin_down=(), never_up=False, stale_reports=0):
+    def __init__(self, release="0.4.0", resume_available=False, fail_on=None, plugin_down=(), never_up=False, stale_reports=0,
+                 service_down=False, plugin_body=None):
         self.calls, self.release, self.resume_available, self.fail_on = [], release, resume_available, fail_on
         self.plugin_down, self.never_up, self.stale_reports = list(plugin_down), never_up, stale_reports
-        self.plugin_calls = 0
+        self.service_down, self.plugin_body = service_down, plugin_body
+        self.plugin_calls, self.cwds = 0, []
 
     def __call__(self, argv, cwd=None, timeout=60):
         self.calls.append(list(argv))
+        self.cwds.append(cwd)
         if self.fail_on and self.fail_on in " ".join(argv):
             return 1, ""
+        if argv[-2:] == ["service", "status"]:
+            return (3, "opencode service: not running") if self.service_down else (0, "opencode service: running (pid 42)")
+        if "/api/plugin" in argv and self.plugin_body is not None:
+            self.plugin_calls += 1
+            return 0, self.plugin_body
         if "/api/plugin" in argv:
             self.plugin_calls += 1
             if self.never_up:
@@ -86,6 +94,9 @@ class DeployTests(unittest.TestCase):
         os.chmod(self.bridge, 0o600)
         self.project = str(self.root / "proj")
         os.mkdir(self.project)
+        floor = mock.patch.object(INSTALL, "ANCESTOR_FLOOR", self.root)  # /tmp itself is 1777
+        floor.start()
+        self.addCleanup(floor.stop)
 
     def tearDown(self):
         self.temp.cleanup()
@@ -358,6 +369,8 @@ class DeployTests(unittest.TestCase):
         for part in parts:
             (gateway / part).mkdir(mode=0o700)
             (gateway / part / "key").write_text("do-not-print")
+        (gateway / "mcp.json").write_text('{"secret":"do-not-print"}')
+        os.chmod(gateway / "mcp.json", 0o600)
         os.chmod(gateway, mode)
         return gateway
 
@@ -416,13 +429,121 @@ class DeployTests(unittest.TestCase):
 
     def test_gateway_check_only_stats(self):
         gateway = self.gateway(mode=0o755)
+        (gateway / "managed").mkdir(mode=0o755)
+        os.chmod(gateway / "mcp.json", 0o644)
         context = INSTALL.DeployContext(self.prefix, args(project=[self.project]))
-        with mock.patch("builtins.open", side_effect=AssertionError("opened a file")), \
-                mock.patch("os.open", side_effect=AssertionError("opened a file")), \
-                mock.patch("os.chmod", side_effect=AssertionError("changed a mode")):
+        opened = AssertionError("opened a file")
+        # Fable L3: every way to read a file is blocked, not only builtins.open/os.open.
+        with mock.patch("builtins.open", side_effect=opened), mock.patch("io.open", side_effect=opened), \
+                mock.patch("os.open", side_effect=opened), mock.patch("os.fdopen", side_effect=opened), \
+                mock.patch.object(Path, "open", side_effect=opened), mock.patch.object(Path, "read_text", side_effect=opened), \
+                mock.patch.object(Path, "read_bytes", side_effect=opened), \
+                mock.patch("os.chmod", side_effect=AssertionError("changed a mode")), \
+                mock.patch.object(Path, "chmod", side_effect=AssertionError("changed a mode")):
             problems = INSTALL.gateway_permission_problems(context)
-        self.assertEqual(len(problems), 1)
-        self.assertIn(str(gateway), problems[0])
+        self.assertEqual(len(problems), 3, problems)
+        self.assertIn("%s: mode 0755" % gateway, problems[0])
+        self.assertTrue(any("%s: mode 0755" % (gateway / "managed") in line for line in problems))
+        self.assertTrue(any("%s: mode 0644" % (gateway / "mcp.json") in line and "chmod 600" in line for line in problems))
+        self.assertEqual((gateway / "managed").stat().st_mode & 0o777, 0o755)
+
+    # --- 0.4.5 preflight: managed, bridge state dir, mcp.json, symlinks, ancestors, no gateway ---
+    def test_managed_and_bridge_state_dir_0755_are_refused(self):
+        gateway = self.gateway()
+        (gateway / "managed").mkdir(mode=0o755)
+        (gateway / "managed" / "capability.json").write_text("do-not-print")
+        state = self.root / "workrelay-state"
+        state.mkdir(mode=0o755)
+        for path in (gateway / "managed", state):
+            os.chmod(path, 0o755)
+        for dry in (True, False):
+            code, out, err, runner = self.run_deploy(lambda: {"busy": 0}, dry_run=dry)
+            self.assertEqual(code, INSTALL.DEPLOY_PREFLIGHT_EXIT)
+            for path in (gateway / "managed", state):
+                self.assertIn("%s: mode 0755" % path, err)
+                self.assertIn("chmod 700 %s" % path, err)
+            self.assertIn("managed control would be denied", err)
+            self.assertNotIn("do-not-print", out + err)
+            self.assertEqual(runner.calls, [])
+        self.assertEqual((gateway / "managed").stat().st_mode & 0o777, 0o755)
+        self.assertEqual(Path(os.readlink(self.prefix / "current")).name, "0.3.9")
+        for path in (gateway / "managed", state):
+            os.chmod(path, 0o700)
+        code, out, err, _ = self.run_deploy(lambda: {"busy": 0}, dry_run=True)
+        self.assertEqual(code, 0, err)
+        self.assertIn(str(state), out)
+
+    def test_bridge_state_dir_comes_from_bridge_config(self):
+        self.gateway()
+        custom = self.root / "wr" / "state"
+        custom.mkdir(parents=True, mode=0o700)
+        os.chmod(custom, 0o750)
+        self.bridge.write_text(json.dumps({"guard_entry": "old", "state_dir": str(custom)}))
+        code, out, err, _ = self.run_deploy(lambda: {"busy": 0}, dry_run=True)
+        self.assertEqual(code, INSTALL.DEPLOY_PREFLIGHT_EXIT)
+        self.assertIn("%s: mode 0750" % custom, err)
+        self.bridge.write_text(json.dumps({"guard_entry": "old", "state_dir": "wr/state"}))
+        self.assertEqual(INSTALL.DeployContext(self.prefix, args()).bridge_state, custom)
+
+    def test_no_gateway_skips_check_even_with_shared_root(self):
+        # Fable M2: bridge config but no gateway, <root> 0755 (e.g. ~/.local/share): deploy and rollback proceed.
+        os.chmod(self.root, 0o755)
+        try:
+            code, out, err, _ = self.run_deploy(lambda: {"busy": 0}, dry_run=True)
+            self.assertEqual(code, 0, err)
+            self.assertIn("no gateway configured", out)
+            code, out, err, _ = self.run_deploy(lambda: {"busy": 0})
+            self.assertEqual(code, 0, err)
+            out_io, err_io = io.StringIO(), io.StringIO()
+            with contextlib.redirect_stdout(out_io), contextlib.redirect_stderr(err_io):
+                code = INSTALL.rollback(self.prefix, args(project=[self.project]), probe=lambda: {"busy": 0},
+                                        runner=FakeRunner(release="0.3.9"), sleep=lambda s: None, clock=lambda: 0)
+            self.assertEqual(code, 0, err_io.getvalue())
+        finally:
+            os.chmod(self.root, 0o700)
+
+    def test_symlinked_gateway_and_mcp_json_bits_are_refused(self):
+        real = self.root / "real-gateway"
+        real.mkdir(mode=0o700)
+        for part in ("issuer", "secrets"):
+            (real / part).mkdir(mode=0o700)
+        (real / "mcp.json").write_text("{}")
+        os.chmod(real / "mcp.json", 0o640)
+        os.symlink(real, self.root / "gateway")
+        problems = INSTALL.gateway_permission_problems(INSTALL.DeployContext(self.prefix, args()))
+        self.assertTrue(any("%s: is a symlink" % (self.root / "gateway") in line for line in problems), problems)
+        os.unlink(self.root / "gateway")
+        real.rename(self.root / "gateway")
+        problems = INSTALL.gateway_permission_problems(INSTALL.DeployContext(self.prefix, args()))
+        self.assertEqual(len(problems), 1, problems)
+        self.assertIn("mcp.json: mode 0640", problems[0])
+        self.assertIn("chmod 600", problems[0])
+
+    def test_missing_mcp_json_is_refused(self):
+        gateway = self.gateway()
+        (gateway / "mcp.json").unlink()
+        problems = INSTALL.gateway_permission_problems(INSTALL.DeployContext(self.prefix, args()))
+        self.assertEqual(problems, ["%s: missing; the gateway reads its private MCP config there" % (gateway / "mcp.json")])
+
+    def test_group_writable_ancestor_is_refused(self):
+        # The gateway rejects any group/other-writable ancestor; the 0700 rule is only for <root> and below.
+        shared = self.root / "shared"
+        root = shared / "box"
+        (root / "gateway").mkdir(parents=True, mode=0o700)
+        for part in ("issuer", "secrets"):
+            (root / "gateway" / part).mkdir(mode=0o700)
+        (root / "gateway" / "mcp.json").write_text("{}")
+        os.chmod(root / "gateway" / "mcp.json", 0o600)
+        os.chmod(root, 0o700)
+        os.chmod(shared, 0o755)  # readable ancestor: fine
+        context = INSTALL.DeployContext(self.prefix, args(root=str(root)))
+        self.assertEqual(INSTALL.gateway_permission_problems(context), [])
+        os.chmod(shared, 0o775)
+        try:
+            problems = INSTALL.gateway_permission_problems(context)
+        finally:
+            os.chmod(shared, 0o755)
+        self.assertEqual(problems, ["%s: ancestor mode 0775 is group/other-writable (fix: chmod go-w %s)" % (shared, shared)])
 
     # --- 0.4.4 warm check ---------------------------------------------------
     def test_warm_check_release_name_is_not_a_prefix_match(self):
@@ -443,6 +564,101 @@ class DeployTests(unittest.TestCase):
         self.assertEqual(code, 4)
         self.assertIn("not loaded in: %s" % other, err.getvalue())
         self.assertNotIn("deployed 0.4.0", out.getvalue())
+
+    def test_warm_check_mixed_load_exits_4(self):
+        # Fable M4: one plugin from the target release and three from another is a half-switched load.
+        body = json.dumps([{"path": "/p/releases/0.4.0/plugins/v2/a/index.mjs"}] +
+                          [{"path": "/p/releases/0.3.9/plugins/v2/%s/index.mjs" % n} for n in "bcd"])
+        code, out, err, _ = self.run_deploy(lambda: {"busy": 0}, runner=FakeRunner(plugin_body=body))
+        self.assertEqual(code, 4)
+        self.assertIn("also loads plugins from release(s) 0.3.9 (mixed load)", err)
+        self.assertIn("not loaded in: %s" % self.project, err)
+        clean = json.dumps([{"path": "/p/releases/0.4.0/plugins/v2/%s/index.mjs" % n} for n in "abcd"])
+        code, out, err, _ = self.run_deploy(lambda: {"busy": 0}, runner=FakeRunner(plugin_body=clean))
+        self.assertEqual(code, 0, err)
+        self.assertIn("4 plugin(s) from 0.4.0", out)
+
+    def test_release_plugin_counts_exact_names(self):
+        body = json.dumps({"data": [{"path": "file:///x/releases/0.4.10/plugins/v2/a"}, {"id": "releases/0.4.1/plugins"}]})
+        self.assertEqual(INSTALL.release_plugin_counts(body), {"0.4.10": 1, "0.4.1": 1})
+
+    # --- 0.4.5 clean service environment ----------------------------------
+    def test_restart_runs_service_and_gateway_in_clean_env_from_root(self):
+        gateway = self.gateway()
+        (gateway / "start-gateway.sh").write_text("exit 0\n")
+        (self.root / "env.sh").write_text("export FROM_ENV_SH=1\n")
+        runner = FakeRunner()
+        with mock.patch.dict(os.environ, {"POLLUTED_CALLER_VAR": "1", "HOME": "/elsewhere"}):
+            code, out, err, _ = self.run_deploy(lambda: {"busy": 0}, restart=True, runner=runner)
+        self.assertEqual(code, 0, err)
+        starts = [(c, cwd) for c, cwd in zip(runner.calls, runner.cwds)
+                  if c[-3:] in (["opencode", "service", "start"], ["opencode", "service", "stop"]) or c[-1].endswith("start-gateway.sh")]
+        self.assertEqual(len(starts), 3)
+        for argv, cwd in starts:
+            self.assertEqual(Path(argv[0]).name, "env")
+            self.assertEqual(argv[1], "-i")
+            names = []
+            for a in argv[2:]:
+                if Path(a).name == "bash":
+                    break
+                names.append(a.split("=", 1)[0])
+            self.assertEqual(sorted(names), sorted(INSTALL.CLEAN_ENV_KEYS))
+            self.assertNotIn("POLLUTED_CALLER_VAR", " ".join(argv))
+            self.assertNotIn("HOME=/elsewhere", argv)
+            self.assertEqual(cwd, str(self.root))
+            self.assertIn(str(self.root), argv)  # the wrapper cds to <root>
+            self.assertIn(str(self.root / "env.sh"), argv)
+
+    def test_clean_wrapper_really_drops_caller_env(self):
+        (self.root / "env.sh").write_text("export FROM_ENV_SH=yes\n")
+        context = INSTALL.DeployContext(self.prefix, args())
+        argv = context.clean_wrapped(["/bin/sh", "-c", 'pwd; env'])
+        env = {**os.environ, "POLLUTED_CALLER_VAR": "1"}
+        done = subprocess.run(argv, cwd="/", env=env, capture_output=True, text=True, timeout=30)
+        self.assertEqual(done.returncode, 0, done.stderr)
+        lines = done.stdout.splitlines()
+        self.assertEqual(lines[0], str(self.root))
+        names = {line.split("=", 1)[0] for line in lines[1:] if "=" in line}
+        self.assertIn("FROM_ENV_SH", names)
+        self.assertNotIn("POLLUTED_CALLER_VAR", names)
+        self.assertLessEqual(names, set(INSTALL.CLEAN_ENV_KEYS) | {"FROM_ENV_SH", "PWD", "SHLVL", "_", "OLDPWD"})
+
+    # --- 0.4.5 probes never start the service -------------------------------
+    def test_probe_checks_status_and_skips_api_when_not_running(self):
+        (self.root / "xdg/data/opencode").mkdir(parents=True)
+        import sqlite3
+        db = sqlite3.connect(self.root / "xdg/data/opencode/opencode.db")
+        db.execute("create table session_v2 (time_archived, time_idle, time_updated)")
+        db.commit()
+        db.close()
+        context = INSTALL.DeployContext(self.prefix, args(project=[self.project]))
+        runner = FakeRunner(service_down=True)
+        probe = INSTALL.default_probe(context, runner)
+        self.assertEqual(probe["pending"], {})
+        self.assertEqual(probe["service"], "not running")
+        self.assertEqual(len(runner.calls), 1)
+        self.assertEqual(runner.calls[0][-3:], ["opencode", "service", "status"])
+        self.assertEqual(runner.calls[0][1], "-i")
+        self.assertFalse(any("api" in c for c in runner.calls))
+        runner = FakeRunner(plugin_body="[]")
+        with mock.patch.object(FakeRunner, "__call__", lambda self, argv, cwd=None, timeout=60: (
+                self.calls.append(list(argv)) or ((0, "running") if argv[-1] == "status" else (0, "[]")))):
+            probe = INSTALL.default_probe(context, runner)
+        self.assertEqual(probe["pending"], {self.project: 0})
+        self.assertEqual([c[-3:] for c in runner.calls][0], ["opencode", "service", "status"])
+        self.assertIn("/api/permission/request", runner.calls[1])
+
+    def test_warm_check_without_restart_does_not_start_a_stopped_service(self):
+        runner = FakeRunner(service_down=True)
+        code, out, err, _ = self.run_deploy(lambda: {"busy": 0}, runner=runner)
+        self.assertEqual(code, 4)
+        self.assertIn("service is not running; warm check not run", err)
+        self.assertFalse(any("api" in c for c in runner.calls))
+        self.assertTrue(any(c[-1] == "status" for c in runner.calls))
+        # With --restart the service was just (cleanly) started: no status gate.
+        code, out, err, runner = self.run_deploy(lambda: {"busy": 0}, restart=True)
+        self.assertEqual(code, 0, err)
+        self.assertFalse(any(c[-1] == "status" for c in runner.calls))
 
     def test_main_returns_warm_check_exit_code(self):
         with mock.patch.object(INSTALL, "deploy", return_value=4):
@@ -485,6 +701,9 @@ class RollbackTests(unittest.TestCase):
         self.bridge = self.root / "workrelay-bridge.json"
         self.bridge.write_text(json.dumps({"guard_entry": "x"}))
         os.chmod(self.bridge, 0o600)
+        floor = mock.patch.object(INSTALL, "ANCESTOR_FLOOR", self.root)
+        floor.start()
+        self.addCleanup(floor.stop)
         # 0.3.9 was live, then 0.4.0 was deployed: current=0.4.0, previous=0.3.9, config names 0.4.0.
         os.symlink(self.prefix / "releases/0.3.9", self.prefix / "current")
         code, _, err = self.call(INSTALL.deploy, release="0.4.0", runner=ConfigureRunner(release="0.4.0"))
@@ -583,6 +802,13 @@ class RollbackTests(unittest.TestCase):
         code, out, err = self.call(INSTALL.rollback)
         self.assertEqual(code, 0, err)
         self.assertIn("pointers only", out)
+        self.assertEqual(self.links(), ("0.3.9", "0.4.0"))
+
+    def test_rollback_exit_4_says_switched_not_reverted(self):
+        code, out, err = self.call(INSTALL.rollback, runner=ConfigureRunner(release="nothing"))
+        self.assertEqual(code, 4)
+        self.assertIn("switched to 0.3.9 but it is not loaded in every project (exit 4); not reverted", err)
+        self.assertNotIn("rollback: failed", err)
         self.assertEqual(self.links(), ("0.3.9", "0.4.0"))
 
     def test_rollback_cli_accepts_deploy_options(self):
