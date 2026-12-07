@@ -37,12 +37,15 @@ test('4.4: no reject function means no auto-deny; a failed reject is retried wit
   at += 30_000; await m2.tick(); assert.equal(calls, 2);
   at += 60_000; await m2.tick(); assert.equal(calls, 2, 'second backoff is longer');
   at += 60_000; await m2.tick(); assert.equal(calls, 3);
-  assert.equal(m2.pending().length, 0, 'dropped after the last attempt');
-  for (let i = 0; i < 200; i++) { at += 10_000; await m2.tick(); }
-  assert.equal(calls, 3, 'never retried after giving up');
+  // 0.4.8 (M5): kept (gaveUp) and retried after the 15 min cool-down instead of dropped for good.
+  assert.equal(m2.pending().length, 1, 'kept after the last attempt of a round'); assert.equal(m2.pending()[0].gaveUp, true);
+  for (let i = 0; i < 80; i++) { at += 10_000; await m2.tick(); }
+  assert.equal(calls, 3, 'no retry during the cool-down');
   const failed = logs.filter(l => l.event === 'ask_timeout_reply_failed');
   assert.equal(failed.length, 1, 'one failure line'); assert.equal(failed[0].attempt, 3); assert.equal(failed[0].gaveUp, true);
-  m2.asked({ id: 'per_3', sessionID: 's', since: 0 }); assert.equal(m2.pending().length, 0, 'a given-up ask is not tracked again from a listing');
+  for (let i = 0; i < 12; i++) { at += 10_000; await m2.tick(); }
+  assert.equal(calls, 4, 'a new round after the cool-down');
+  m2.replied('per_3');
   let ok = 0;
   const m3 = createParkMonitor({ now: () => at, askTimeout: 1000, log: r => logs.push(r), reject: async () => { if (++ok === 1) throw new Error('flaky'); } });
   m3.asked({ id: 'per_3b', sessionID: 's', since: 0 }); await m3.tick(); at += 30_000; await m3.tick(); await m3.tick();

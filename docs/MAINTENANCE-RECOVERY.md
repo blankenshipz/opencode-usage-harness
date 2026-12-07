@@ -102,7 +102,9 @@ harness-manage deploy 0.4.0 --dry-run --restart     # verify, print the plan, ch
    124 timeout, 125 `cd` failed, other output) fails closed: deploy refuses with
    exit 3, "idle state unknown ... could not determine opencode service status",
    before switching or restarting. The same applies when pending asks or the
-   session database cannot be read) and no busy sessions (read-only `session_v2` query on
+   session database cannot be read; since 0.4.8 that includes any SQLite or OS error
+   from the database (locked, corrupt, missing table, permission), reported as
+   "could not read the opencode session database (...)") and no busy sessions (read-only `session_v2` query on
    `<root>/xdg/data/opencode/opencode.db`). When busy it exits 3 and names what
    is busy; `--wait SECONDS` polls every 15 s first. `--force` skips the refusal.
    The check is repeated inside the prefix lock right before the switch and

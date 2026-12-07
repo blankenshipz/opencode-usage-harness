@@ -48,7 +48,8 @@ export function askSummary(data = {}) {
   return redacted.length > 160 ? redacted.slice(0, 157) + '...' : redacted;
 }
 // Stable, documented file for other tools (workrelay queued_behind):
-// {schemaVersion:1, updatedAt, heartbeatMs, pid, asks:[{requestID, sessionID, since, summary, stalled, parked}]}
+// {schemaVersion:1, updatedAt, heartbeatMs, pid, asks:[{requestID, sessionID, since, summary, stalled, parked, gaveUp?}]}
+// 0.4.8 (M5): gaveUp:true marks an ask (still pending natively) whose timeout reject failed a full round of attempts; it is retried after a cool-down.
 // 0.4.7 (M2): one writer per process, rewritten on every monitor tick (heartbeat), so updatedAt older
 // than a few heartbeatMs means the writer stopped, not "no asks".
 export function pendingAsksWriter({ file = PENDING_ASKS_FILE, heartbeatMs = PARK_TICK_MS } = {}) {
@@ -57,7 +58,8 @@ export function pendingAsksWriter({ file = PENDING_ASKS_FILE, heartbeatMs = PARK
       fs.mkdirSync(path.dirname(file), { recursive: true, mode: 0o700 });
       const tmp = `${file}.${process.pid}.tmp`;
       fs.writeFileSync(tmp, JSON.stringify({ schemaVersion: 1, updatedAt: new Date().toISOString(), heartbeatMs, pid: process.pid,
-        asks: asks.map(a => ({ requestID: a.requestID, sessionID: a.sessionID, since: new Date(a.since).toISOString(), summary: a.summary, stalled: a.stalled, parked: a.parked })) }), { mode: 0o600 });
+        asks: asks.map(a => ({ requestID: a.requestID, sessionID: a.sessionID, since: new Date(a.since).toISOString(), summary: a.summary, stalled: a.stalled, parked: a.parked,
+          ...(a.gaveUp ? { gaveUp: true } : {}) })) }), { mode: 0o600 });
       fs.renameSync(tmp, file);
     } catch { /* publishing state must not affect permissions */ }
   };
@@ -99,15 +101,37 @@ export function parkLogger({ file = statePath('telemetry', 'permission-park.json
 // session, prunes asks that the permission list no longer returns, and caps reject retries.
 export const REJECT_MAX_ATTEMPTS = 3;
 export const REJECT_BACKOFF_MS = [30_000, 120_000];
+// 0.4.8 (Fable 0.4.7 M5): after REJECT_MAX_ATTEMPTS failed replies the ask is no longer dropped for
+// good. It stays tracked (pending.json gaveUp:true) and a new round of attempts starts after
+// REJECT_COOLDOWN_MS, up to REJECT_MAX_ROUNDS rounds per ask; the give-up is logged once.
+export const REJECT_COOLDOWN_MS = 15 * 60_000;
+export const REJECT_MAX_ROUNDS = 4;
+// 0.4.8 (Fable 0.4.7 M4): every runtime call the monitor awaits (list, reply, session directory,
+// waiter match, parent lookup) is raced against this timeout; a timeout counts as a failure, so one
+// hung project no longer stops the monitor for every project. HARNESS_PARK_CALL_TIMEOUT_MS overrides.
+export const PARK_CALL_TIMEOUT_MS = envMs('HARNESS_PARK_CALL_TIMEOUT_MS', 10_000);
+export class ParkCallTimeout extends Error {}
+export function withTimeout(call, ms, what = 'call') {
+  let promise;
+  try { promise = Promise.resolve(typeof call === 'function' ? call() : call); } catch (error) { return Promise.reject(error); }
+  if (!(ms > 0)) return promise;
+  let handle;
+  const timeout = new Promise((_, rejectTimeout) => {
+    handle = setTimeout(() => rejectTimeout(new ParkCallTimeout(`park monitor: ${what} timed out after ${ms} ms`)), ms);
+    handle?.unref?.();
+  });
+  promise.catch(() => {}); // a late rejection after the timeout is not unhandled
+  return Promise.race([promise, timeout]).finally(() => clearTimeout(handle));
+}
 const UNLISTED_DROP_AFTER = 2; // consecutive successful sweeps that did not list a tracked ask
-const MAX_GAVE_UP = 4096;
 const inside = (dir, root) => dir === root || dir.startsWith(root.endsWith(path.sep) ? root : root + path.sep);
 
 export function createParkMonitor({ now = Date.now, notifyAfter = NOTIFY_AFTER_MS, parkAfter = PARK_AFTER_MS, askTimeout = ASK_TIMEOUT_MS, log = () => {}, publish = () => {}, reject,
-  sessionDirectory, maxRejectAttempts = REJECT_MAX_ATTEMPTS, rejectBackoffMs = REJECT_BACKOFF_MS } = {}) {
+  sessionDirectory, maxRejectAttempts = REJECT_MAX_ATTEMPTS, rejectBackoffMs = REJECT_BACKOFF_MS,
+  rejectCooldownMs = REJECT_COOLDOWN_MS, maxRejectRounds = REJECT_MAX_ROUNDS, callTimeoutMs = PARK_CALL_TIMEOUT_MS, parentSession } = {}) {
   const asks = new Map(); // requestID -> {sessionID, since, action, stalled, parked, ...}
   const waiters = new Set();
-  const gaveUp = { ids: new Set(), order: [] }; // asks whose reject gave up: never tracked again
+  const bounded = (call, what) => withTimeout(call, callTimeoutMs, what);
   const instances = new Map(); // token -> {directory, list, tickMs, setTimer, clearTimer}
   let timer; // {handle, owner, clearTimer}
   let ticking = false, sweeping;
@@ -119,7 +143,7 @@ export function createParkMonitor({ now = Date.now, notifyAfter = NOTIFY_AFTER_M
   // the instance that listed the ask, the default reject, then the most recently attached project.
   const rejectFor = async ask => {
     if (ask.ownerDirectory === undefined && typeof sessionDirectory === 'function') {
-      try { const dir = await sessionDirectory(ask.sessionID); if (typeof dir === 'string' && dir) ask.ownerDirectory = path.resolve(dir); } catch { /* fall back */ }
+      try { const dir = await bounded(() => sessionDirectory(ask.sessionID), 'session directory'); if (typeof dir === 'string' && dir) ask.ownerDirectory = path.resolve(dir); } catch { /* fall back */ }
     }
     if (ask.ownerDirectory) {
       let best;
@@ -131,20 +155,36 @@ export function createParkMonitor({ now = Date.now, notifyAfter = NOTIFY_AFTER_M
     const last = [...rejects].at(-1);
     return last ? { fn: last[1], directory: last[0], via: 'fallback' } : undefined;
   };
+  // 0.4.8 (M5): when the owner is not known from the session directory, a failed reply is retried
+  // through every other attached reject function (in parallel, each bounded) before it counts as a
+  // failed attempt. The reply is always a reject by request ID, never an approval.
+  const otherRejects = primary => {
+    const seen = new Set([primary.fn]), out = [];
+    for (const [directory, fn] of [...rejects].reverse()) if (!seen.has(fn)) { seen.add(fn); out.push({ fn, directory, via: 'other_project' }); }
+    if (typeof reject === 'function' && !seen.has(reject)) out.push({ fn: reject, via: 'default' });
+    return out;
+  };
+  const sendReject = async (target, request) => {
+    try { await bounded(() => target.fn(request), 'reject reply'); return target; } catch { /* try the others */ }
+    if (target.via === 'session_directory') return undefined;
+    const others = otherRejects(target);
+    if (!others.length) return undefined;
+    try { return await Promise.any(others.map(other => bounded(() => other.fn(request), 'reject reply').then(() => other))); } catch { return undefined; }
+  };
+  const parentOf = async sessionID => {
+    if (typeof parentSession !== 'function') return undefined;
+    try { const parent = await bounded(() => parentSession(sessionID), 'parent lookup'); return typeof parent === 'string' && parent && parent !== sessionID ? parent : undefined; } catch { return undefined; }
+  };
   const parkedRecord = (id, ask) => ({ requestID: id, sessionID: ask.sessionID, action: ask.action, ...(ask.summary ? { summary: ask.summary } : {}), pendingMs: now() - ask.since });
   const sync = () => { try { publish([...asks].map(([id, ask]) => ({ requestID: id, ...ask }))); } catch { /* ignore */ } };
   const offer = async record => {
-    for (const waiter of [...waiters]) {
+    // 0.4.8 (M4): matches run in parallel, each bounded, so one hung waiter does not hold the others.
+    await Promise.all([...waiters].map(async waiter => {
       let match = false;
-      try { match = await waiter.match(record.sessionID); } catch { match = false; }
+      try { match = await bounded(() => waiter.match(record.sessionID), 'waiter match'); } catch { match = false; }
       // An ask answered while match() was awaiting is no longer parked: never release on it.
       if (match && asks.get(record.requestID)?.parked && waiters.delete(waiter)) waiter.resolve(record);
-    }
-  };
-  const giveUp = id => {
-    asks.delete(id);
-    gaveUp.ids.add(id); gaveUp.order.push(id);
-    if (gaveUp.order.length > MAX_GAVE_UP) gaveUp.ids.delete(gaveUp.order.shift());
+    }));
   };
   const startTimer = () => {
     if (timer || !instances.size) return;
@@ -155,7 +195,7 @@ export function createParkMonitor({ now = Date.now, notifyAfter = NOTIFY_AFTER_M
   };
   const monitor = {
     asked({ id, sessionID, action, summary, since = now(), directory, callID }) {
-      if (!id || !sessionID || asks.has(id) || gaveUp.ids.has(id)) return;
+      if (!id || !sessionID || asks.has(id)) return;
       if (asks.size >= 4096) asks.delete(asks.keys().next().value);
       asks.set(id, { sessionID, action, ...(summary ? { summary } : {}), ...(directory ? { directory } : {}), ...(callID ? { callID } : {}), since, stalled: false, parked: false });
       sync();
@@ -199,10 +239,13 @@ export function createParkMonitor({ now = Date.now, notifyAfter = NOTIFY_AFTER_M
       const before = new Set(asks.keys()), seen = new Set();
       let ok = 0, failed = 0;
       const sessions = [...new Set(monitor.pending().map(ask => ask.sessionID))];
-      for (const inst of listing) {
+      // 0.4.8 (M4): projects are listed in parallel and every call is bounded; a project whose call
+      // times out is skipped for the rest of this sweep (counted as failed, so nothing is pruned).
+      await Promise.all(listing.map(async inst => {
         for (const query of [{}, ...sessions.map(sessionID => ({ sessionID }))]) {
           let requests;
-          try { requests = listData(await inst.list(query)); ok++; } catch { failed++; continue; }
+          try { requests = listData(await bounded(() => inst.list(query), 'permission list')); ok++; }
+          catch (error) { failed++; if (error instanceof ParkCallTimeout) return; continue; }
           for (const data of requests) {
             if (!data?.id || !data?.sessionID) continue;
             seen.add(data.id);
@@ -211,7 +254,7 @@ export function createParkMonitor({ now = Date.now, notifyAfter = NOTIFY_AFTER_M
               ...(Number.isFinite(created) && created > 0 ? { since: created } : {}) });
           }
         }
-      }
+      }));
       if (!ok || failed) return;
       let changed = false;
       for (const id of before) {
@@ -253,26 +296,43 @@ export function createParkMonitor({ now = Date.now, notifyAfter = NOTIFY_AFTER_M
       }
       // Safety net: deny (never approve) asks pending past askTimeout. Needs a reject function.
       // 0.4.7 (M2): one reject attempt per ask per tick (ticks are not reentrant), a failed attempt is
-      // retried after a backoff, and after maxRejectAttempts the ask is dropped and logged once.
+      // retried after a backoff. 0.4.8 (M5): after maxRejectAttempts the ask stays tracked (gaveUp) and
+      // a new round starts after rejectCooldownMs, at most maxRejectRounds rounds; logged once.
       if (askTimeout > 0) {
         for (const [id, ask] of [...asks]) {
-          if (ask.timedOut || at - ask.since < askTimeout || (ask.retryAt ?? 0) > at) continue;
+          if (ask.timedOut || ask.rejectExhausted || at - ask.since < askTimeout || (ask.retryAt ?? 0) > at) continue;
           const target = await rejectFor(ask);
           if (typeof target?.fn !== 'function') continue;
           if (!asks.has(id)) continue; // answered while the directory was resolved
           const base = parkedRecord(id, ask);
           const message = askTimeoutMessage(base);
           ask.attempts = (ask.attempts ?? 0) + 1;
-          let denied = false;
-          try { await target.fn({ sessionID: ask.sessionID, requestID: id, message }); denied = true; } catch { /* retried after a backoff */ }
+          ask.totalAttempts = (ask.totalAttempts ?? 0) + 1;
+          const via = await sendReject(target, { sessionID: ask.sessionID, requestID: id, message });
+          if (!asks.has(id) && !via) continue; // answered elsewhere while the reply was pending
+          const denied = Boolean(via), used = via ?? target;
           // 0.4.7: workrelay 0.6.0 deny-record fields (denyID, callID, ts) alongside the existing ones.
           const stamp = new Date(at).toISOString();
           const record = { at: stamp, ts: stamp, event: denied ? 'ask_timeout_denied' : 'ask_timeout_reply_failed', outcome: denied ? 'ask_timeout_denied' : 'ask_timeout_reply_failed',
-            ...base, denyID: id, callID: ask.callID ?? null, permissionID: id, rule: 'ask_timeout', ...(ask.attempts > 1 || !denied ? { attempt: ask.attempts } : {}),
-            ...(target.directory ? { replyDirectoryVia: target.via } : {}) };
-          if (denied) { ask.timedOut = true; asks.delete(id); log(record); events.push(record); }
-          else if (ask.attempts >= maxRejectAttempts) { giveUp(id); log({ ...record, gaveUp: true }); events.push(record); }
-          else ask.retryAt = at + (rejectBackoffMs[Math.min(ask.attempts - 1, rejectBackoffMs.length - 1)] ?? 0);
+            ...base, denyID: id, callID: ask.callID ?? null, permissionID: id, rule: 'ask_timeout', ...(ask.totalAttempts > 1 || !denied ? { attempt: ask.totalAttempts } : {}),
+            ...(used.directory || used !== target ? { replyDirectoryVia: used.via } : {}) };
+          if (denied) {
+            ask.timedOut = true; asks.delete(id);
+            const parentSessionID = await parentOf(ask.sessionID);
+            const full = { ...record, ...(parentSessionID ? { parentSessionID } : {}) };
+            log(full); events.push(full);
+          } else if (ask.attempts >= maxRejectAttempts) {
+            ask.rounds = (ask.rounds ?? 0) + 1; ask.attempts = 0;
+            const exhausted = ask.rounds >= maxRejectRounds;
+            if (exhausted) { ask.rejectExhausted = true; delete ask.retryAt; } else ask.retryAt = at + rejectCooldownMs;
+            if (!ask.gaveUp) {
+              ask.gaveUp = true;
+              const parentSessionID = await parentOf(ask.sessionID);
+              const full = { ...record, ...(parentSessionID ? { parentSessionID } : {}), gaveUp: true,
+                ...(exhausted ? { retry: false } : { retry: true, retryAfterMs: rejectCooldownMs, maxRounds: maxRejectRounds }) };
+              log(full); events.push(full);
+            }
+          } else ask.retryAt = at + (rejectBackoffMs[Math.min(ask.attempts - 1, rejectBackoffMs.length - 1)] ?? 0);
         }
       }
       // Heartbeat: publish on every tick so a reader can tell "no asks" from "writer stopped".
@@ -313,8 +373,12 @@ function runtimeSessionDirectory({ load = async () => (await import('./dispatch-
 // One monitor per process, shared by every plugin instance (project), the event subscribers and task
 // dispatch, and across a release reload in the same process. Old and new module instances share this
 // object, so a change to the monitor's shape or behaviour needs a new key (e.g. '.v2').
-export const PARK_MONITOR_KEY = Symbol.for('opencode-usage-harness.park-monitor.v1');
-export const parkMonitor = globalThis[PARK_MONITOR_KEY] ??= createParkMonitor({ log: parkLogger(), publish: pendingAsksWriter(), sessionDirectory: runtimeSessionDirectory() });
+// 0.4.8: '.v2' (bounded calls, cool-down instead of drop). A 0.4.7 monitor left in the process by
+// instances that were not stopped keeps its own '.v1' registry until they stop.
+export const PARK_MONITOR_KEY = Symbol.for('opencode-usage-harness.park-monitor.v2');
+export const parkMonitor = globalThis[PARK_MONITOR_KEY] ??= createParkMonitor({ log: parkLogger(), publish: pendingAsksWriter(), sessionDirectory: runtimeSessionDirectory(),
+  // Low (Fable 0.4.7): timeout deny records carry parentSessionID. Lazy import: deny-records imports this module.
+  parentSession: async sessionID => (await import('./deny-records.mjs')).parentSessionFor(sessionID) });
 
 export function installParkYield(ctx, { monitor = parkMonitor, tickMs = PARK_TICK_MS, setTimer = setInterval, clearTimer = clearInterval } = {}) {
   if (typeof ctx?.event?.subscribe !== 'function') return { stop() {} };

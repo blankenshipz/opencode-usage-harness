@@ -110,3 +110,14 @@ test('parentSessionFor: cached, shared lookup, undefined for unknown sessions', 
   assert.equal(a, 'ses_pr'); assert.equal(b, 'ses_pr'); assert.equal(calls, 1);
   assert.equal(await parentSessionFor('ses_nope', { lookup: async () => [] }), undefined);
 });
+
+test('0.4.8 Low: parentSessionFor has a per-session negative cache; a new session still triggers a listing', async () => {
+  let calls = 0, at = 0;
+  const lookup = async () => { calls++; return at > 0 ? [{ id: 'ses_late', parentID: 'ses_root' }] : []; };
+  const opts = { lookup, clock: () => at };
+  assert.equal(await parentSessionFor('ses_gone', opts), undefined); assert.equal(calls, 1);
+  for (let i = 0; i < 5; i++) assert.equal(await parentSessionFor('ses_gone', opts), undefined);
+  assert.equal(calls, 1, 'no listing per deny for a missing session');
+  at = 1; assert.equal(await parentSessionFor('ses_late', opts), 'ses_root'); assert.equal(calls, 2, 'an unseen session is looked up');
+  at = 60_001; await parentSessionFor('ses_gone', opts); assert.equal(calls, 3, 'looked up again after the TTL');
+});

@@ -13,6 +13,11 @@ const MAX_PARENTS = 8192;
 // sessionID -> parentID (string) or null for a root session.  Process-wide: sessions never change parent.
 const parents = globalThis[Symbol.for('opencode-usage-harness.session-parents')] ??= new Map();
 const pendingLookups = new Map();
+// 0.4.8 (Fable 0.4.7 Low): negative cache.  A session missing from a listing is not looked up again
+// for PARENT_MISS_TTL_MS, so repeated denies in an unlisted session no longer spawn the session reader
+// every time.  Per session: the first deny in a new (not yet seen) session still triggers a listing.
+export const PARENT_MISS_TTL_MS = 60_000;
+const misses = new Map(); // sessionID -> time it was missing from a completed listing
 
 const id = value => typeof value === 'string' && value ? value : undefined;
 
@@ -27,11 +32,12 @@ export const cachedParent = sessionID => parents.get(sessionID) ?? undefined;
 
 // Parent of a child session, or undefined for a root (or when it cannot be found).  Uses the cache first,
 // then one read-only session listing (shared by concurrent callers).
-export async function parentSessionFor(sessionID, { lookup = runtimeSessions } = {}) {
+export async function parentSessionFor(sessionID, { lookup = runtimeSessions, clock = Date.now, missTtlMs = PARENT_MISS_TTL_MS } = {}) {
   if (!id(sessionID)) return undefined;
   if (parents.has(sessionID)) return parents.get(sessionID) ?? undefined;
   if (typeof lookup !== 'function') return undefined;
   let pending = pendingLookups.get(lookup);
+  if (clock() - (misses.get(sessionID) ?? -Infinity) < missTtlMs) return undefined;
   if (!pending) {
     pending = (async () => {
       try {
@@ -42,6 +48,11 @@ export async function parentSessionFor(sessionID, { lookup = runtimeSessions } =
     pendingLookups.set(lookup, pending);
   }
   await pending;
+  if (!parents.has(sessionID)) {
+    misses.delete(sessionID);
+    if (misses.size >= MAX_PARENTS) misses.delete(misses.keys().next().value);
+    misses.set(sessionID, clock());
+  }
   return parents.get(sessionID) ?? undefined;
 }
 

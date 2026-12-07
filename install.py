@@ -1177,10 +1177,15 @@ def deploy(prefix: Path, args, probe=None, runner=default_runner, sleep=time.sle
     def probe_fn() -> dict[str, object]:
         # 0.4.7 (Fable M1): a probe that cannot tell (status, pending asks or session DB unreadable)
         # fails closed: it counts as busy, so deploy refuses (exit 3) unless --force.
+        # 0.4.8 (Fable 0.4.7 M6): a session-DB error (sqlite3.Error: locked, corrupt, schema change) or
+        # an OS error reading it is unknown too, never a traceback mid-deploy.
+        import sqlite3
         try:
             return raw_probe()
         except InstallError as error:
             return {"unknown": str(error)}
+        except (sqlite3.Error, OSError) as error:
+            return {"unknown": "could not read the opencode session database (%s: %s)" % (type(error).__name__, error)}
 
     def still_idle(stage: str) -> bool:
         reasons = busy_reasons(probe_fn())

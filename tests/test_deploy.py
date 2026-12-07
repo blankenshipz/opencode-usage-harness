@@ -472,6 +472,35 @@ class DeployTests(unittest.TestCase):
                                   sleep=lambda s: None, clock=lambda: 0)
         self.assertEqual(code, 0, err.getvalue())
 
+    # --- 0.4.8 Fable 0.4.7 M6: a session-DB error is "unknown" (busy), never a traceback ---
+    def test_session_db_error_fails_closed(self):
+        import sqlite3
+        for error in (sqlite3.OperationalError("database is locked"), sqlite3.DatabaseError("file is not a database"), PermissionError("denied")):
+            def probe(error=error):
+                raise error
+            code, out, err, runner = self.run_deploy(probe)
+            self.assertEqual(code, INSTALL.DEPLOY_BUSY_EXIT, (error, err))
+            self.assertIn("idle state unknown", err)
+            self.assertIn("could not read the opencode session database (%s" % type(error).__name__, err)
+            self.assertNotIn("Traceback", err)
+            self.assertEqual(os.readlink(self.prefix / "current"), str(self.prefix / "releases/0.3.9"))
+        # The "before switch" re-check fails closed too: idle first, then the DB breaks.
+        states = iter([{"pending": {}, "busy": 0}])
+        def flaky():
+            try:
+                return next(states)
+            except StopIteration:
+                raise sqlite3.OperationalError("no such table: session_v2") from None
+        code, out, err, runner = self.run_deploy(flaky)
+        self.assertEqual(code, INSTALL.DEPLOY_BUSY_EXIT, err)
+        self.assertIn("deploy refused before switch", err)
+        self.assertEqual(os.readlink(self.prefix / "current"), str(self.prefix / "releases/0.3.9"))
+        # Real DB without the table: count_busy_sessions raises sqlite3.Error, which the gate maps to unknown.
+        db = self.root / "broken.db"
+        sqlite3.connect(db).close()
+        with self.assertRaises(sqlite3.Error):
+            INSTALL.count_busy_sessions(db)
+
     def test_warm_check_with_unknown_status_does_not_call_api(self):
         runner = FakeRunner(status_reply=(127, ""))
         code, out, err, _ = self.run_deploy(lambda: {"busy": 0}, runner=runner)

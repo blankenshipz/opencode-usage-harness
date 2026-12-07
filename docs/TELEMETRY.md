@@ -315,8 +315,16 @@ When counting it:
   Workrelay reads this file as `session_notify.permission_park_log`.
 - Since 0.4.7 one park monitor runs per process (shared by every project's plugin instance).
   A timeout reject that fails is retried after 30 s and 2 min; after the third failure one
-  `ask_timeout_reply_failed` line (`attempt: 3`, `gaveUp: true`) is written and the ask is
-  dropped. `<state>/asks/pending.json` is rewritten on every monitor tick with `heartbeatMs` and
+  `ask_timeout_reply_failed` line (`attempt: 3`, `gaveUp: true`) is written. Before 0.4.8 the ask
+  was then dropped for good. Since 0.4.8 it stays tracked (`gaveUp: true` in `pending.json`) and a
+  new round of 3 attempts starts after a 15 min cool-down, at most 4 rounds per ask; the line has
+  `retry: true` and `retryAfterMs` and is still written once per ask. When the owning project is
+  not known from the session directory, a failed reply is retried through the other attached
+  projects before it counts as an attempt (`replyDirectoryVia: "other_project"`). Every runtime
+  call of the monitor (permission list, reply, session directory, waiter match, parent lookup) is
+  bounded by `HARNESS_PARK_CALL_TIMEOUT_MS` (default 10 s) and a timeout counts as a failure, so
+  one hung project no longer stalls the monitor for the others. `ask_timeout_denied` and the
+  give-up line carry `parentSessionID` for child sessions. `<state>/asks/pending.json` is rewritten on every monitor tick with `heartbeatMs` and
   `pid` (schemaVersion 1), so an `updatedAt` older than a few ticks means the writer stopped.
 
 ## Phase completion and measurement quality
