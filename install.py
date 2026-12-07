@@ -312,7 +312,7 @@ def atomic_link(link: Path, target: Path) -> None:
     os.replace(temporary, link)
 
 
-def link_target(prefix: Path, name: str, required: bool = False) -> Path | None:
+def link_target(prefix: Path, name: str, required: bool = False, validate: bool = True) -> Path | None:
     link = prefix / name
     if not link.exists() and not link.is_symlink():
         if required:
@@ -332,7 +332,8 @@ def link_target(prefix: Path, name: str, required: bool = False) -> Path | None:
         target.relative_to(releases)
     except ValueError:
         fail("%s does not point inside releases" % name)
-    validate_release(target, legacy_vendor_ok=True)
+    if validate:
+        validate_release(target, legacy_vendor_ok=True)
     return target
 
 
@@ -492,11 +493,12 @@ def status(prefix: Path, state: Path) -> dict[str, object]:
     return {"prefix": str(prefix), "state_dir": str(state), "current": current.name if current else None, "previous": previous.name if previous else None}
 
 
-def rollback(prefix: Path) -> str:
+def swap_pointers(prefix: Path, validate: bool = True) -> str:
+    """Swap the current and previous symlinks only (no config, guard entry or restart)."""
     lock = lock_prefix(prefix)
     try:
-        current = link_target(prefix, "current", required=True)
-        previous = link_target(prefix, "previous", required=True)
+        current = link_target(prefix, "current", required=True, validate=validate)
+        previous = link_target(prefix, "previous", required=True, validate=validate)
         assert current is not None and previous is not None
         # Both targets are validated before either pointer changes.
         atomic_link(prefix / "current", previous)
@@ -518,6 +520,7 @@ def rollback(prefix: Path) -> str:
 DEPLOY_BUSY_EXIT = 3
 DEFAULT_RESUME_COMMAND = "python3 -m workrelay.cli --config <bridge> resume-interrupted --owner <owner> --restart-id <id> --all-interrupted"
 DEPLOY_FAILED_EXIT = 5
+DEPLOY_PREFLIGHT_EXIT = 7
 COMMIT_HOOK_MARKER = "# harness: prepare-commit-msg attribution"
 
 
@@ -528,6 +531,7 @@ class DeployContext:
         self.env_file = Path(args.env_file).expanduser() if args.env_file else self.root / "env.sh"
         self.bridge = Path(args.bridge).expanduser() if args.bridge else self.root / "workrelay-bridge.json"
         self.gateway = Path(args.gateway_dir).expanduser() if args.gateway_dir else self.root / "gateway"
+        self.gateway_explicit = bool(args.gateway_dir)
         self.db = Path(args.opencode_db).expanduser() if args.opencode_db else self.root / "xdg/data/opencode/opencode.db"
         env_projects = [p for p in os.environ.get("HARNESS_DEPLOY_PROJECTS", "").split(":") if p]
         self.models = Path(getattr(args, "models", None) or prefix.parent / "models.json").expanduser()
@@ -686,7 +690,7 @@ def deploy_plan(context: DeployContext, release: str, args) -> list[str]:
     if args.restart:
         plan += ["stop gateway (%s/gateway.pid)" % context.gateway, "opencode service stop; opencode service start", "start gateway (%s/start-gateway.sh)" % context.gateway]
     plan.append("warm plugins and verify releases/%s is loaded in: %s" % (release, ", ".join(context.projects) or "(no projects)"))
-    plan.insert(4, "regenerate native config: %s/configure.py --models %s --state-dir %s --replace" % (release, context.models, context.state_dir))
+    plan.insert(4, "regenerate native config: releases/%s/configure.py --models %s --state-dir %s --replace" % (release, context.models, context.state_dir))
     if context.workrelay_dir and context.workrelay_ref:
         plan.insert(5, "git -C %s fetch origin; merge --ff-only %s" % (context.workrelay_dir, context.workrelay_ref))
     resume = context.default_resume("<restart-id>") if context.resume_default else context.resume_command
@@ -746,7 +750,8 @@ def warm_and_verify(context: DeployContext, release: Path, runner, sleep=time.sl
                     wait: float = WARM_WAIT_SECONDS, interval: float = WARM_POLL_SECONDS,
                     report_wait: float = WARM_REPORT_SECONDS) -> dict[str, int]:
     loaded: dict[str, int] = {}
-    marker = "releases/%s" % release.name
+    # Trailing slash: releases/0.4.1 must not match a loaded releases/0.4.10 (rollback to an older name).
+    marker = "releases/%s/" % release.name
     deadline = clock() + max(0.0, wait)
 
     def pause(until: float) -> bool:
@@ -829,6 +834,56 @@ def restore_switch(context: DeployContext, prefix: Path, backup: Path, current: 
             shutil.copy2(saved, target)
 
 
+# 0.4.4: the workrelay gateway refuses to start ("private MCP configuration unavailable") unless its
+# parent chain and private directories have no group/other permission bits.  A box restore reset them
+# to 0755 and the gateway stayed down for days.  Deploy (and --dry-run) checks the modes with stat()
+# only: it never changes a mode and never opens a file.
+def gateway_private_dirs(context: DeployContext) -> list[Path]:
+    dirs: list[Path] = []
+    for path in (context.root, context.gateway.parent, context.gateway, context.gateway / "issuer", context.gateway / "secrets"):
+        if path not in dirs:
+            dirs.append(path)
+    return dirs
+
+
+def gateway_permission_problems(context: DeployContext) -> list[str]:
+    """One line per directory the gateway would refuse; [] when all are private (0700 or stricter).
+
+    Missing directories are skipped only when the gateway is not configured (no gateway
+    directory and no --gateway-dir)."""
+    configured = context.gateway_explicit or context.gateway.is_dir()
+    problems = []
+    for path in gateway_private_dirs(context):
+        quoted = shlex.quote(str(path))
+        try:
+            info = os.stat(path)
+        except FileNotFoundError:
+            if configured:
+                problems.append("%s: missing; the gateway needs it as a private directory (fix: mkdir -m 700 %s)" % (path, quoted))
+            continue
+        except OSError as error:
+            problems.append("%s: cannot stat (%s)" % (path, error.strerror or error))
+            continue
+        if not stat.S_ISDIR(info.st_mode):
+            problems.append("%s: not a directory" % path)
+            continue
+        mode = stat.S_IMODE(info.st_mode)
+        if mode & 0o077:
+            problems.append("%s: mode %04o has group/other bits, must be 0700 (fix: chmod 700 %s)" % (path, mode, quoted))
+    return problems
+
+
+def gateway_preflight(context: DeployContext) -> bool:
+    problems = gateway_permission_problems(context)
+    if problems:
+        print("deploy refused: the workrelay gateway would not start (\"private MCP configuration unavailable\"); "
+              "these directories must be mode 0700. Nothing was changed; fix them by hand:", file=sys.stderr)
+        for line in problems:
+            print("  %s" % line, file=sys.stderr)
+        return False
+    return True
+
+
 def deploy(prefix: Path, args, probe=None, runner=default_runner, sleep=time.sleep, clock=time.monotonic) -> int:
     if not VERSION_RE.fullmatch(args.release):
         fail("invalid release name")
@@ -847,8 +902,11 @@ def deploy(prefix: Path, args, probe=None, runner=default_runner, sleep=time.sle
         validate_release(release)
         link_target(prefix, "current")
         link_target(prefix, "previous")
+    if not gateway_preflight(context):
+        return DEPLOY_PREFLIGHT_EXIT
     if args.dry_run:
         print("0. preflight: %s" % ("release, current and previous verified against their manifests" if not args.skip_validate else "release verification skipped (--skip-validate)"))
+        print("0. preflight: gateway directories private (0700): %s" % ", ".join(str(p) for p in gateway_private_dirs(context) if p.exists()))
         for number, step in enumerate(deploy_plan(context, args.release, args), 1):
             print("%d. %s" % (number, step))
         return 0
@@ -906,6 +964,8 @@ def deploy(prefix: Path, args, probe=None, runner=default_runner, sleep=time.sle
         fcntl.flock(lock.fileno(), fcntl.LOCK_UN)
         lock.close()
     loaded = warm_and_verify(context, release, runner, sleep=sleep, clock=clock)
+    if not context.projects:
+        print("deploy: warm check skipped: no projects (--force); plugin loading was not verified", file=sys.stderr)
     missing = [p for p, n in loaded.items() if n == 0]
     for project, count in sorted(loaded.items()):
         print("%s: %d plugin(s) from %s" % (project, count, release.name))
@@ -914,6 +974,51 @@ def deploy(prefix: Path, args, probe=None, runner=default_runner, sleep=time.sle
         print("deploy: release not loaded in: %s" % ", ".join(missing), file=sys.stderr)
         return 4
     print("deployed %s" % release.name)
+    return 0
+
+
+def deployment_present(context: DeployContext) -> bool:
+    """Something besides the symlinks names a release: a bridge config, generated native config or gateway."""
+    return (context.bridge.is_file() or (context.state_dir / "config/opencode.json").is_file()
+            or any(path.is_file() for path in context.config_files) or context.gateway_explicit or context.gateway.is_dir())
+
+
+def rollback(prefix: Path, args, probe=None, runner=default_runner, sleep=time.sleep, clock=time.monotonic) -> int:
+    """Switch the live release back to `previous` (Fable H3).
+
+    The service loads plugins and the bridge guard by resolved release path, so swapping the
+    symlinks alone does not change what runs.  When a deployment is present this runs exactly
+    `deploy <previous>` with the same options (idle check, backup, current/previous swap, guard
+    entry, configure.py from the previous release, optional --restart, warm check).  A bare
+    install with no generated config, bridge or gateway only has the pointers to swap."""
+    validate = not getattr(args, "skip_validate", False)
+    current = link_target(prefix, "current", required=True, validate=validate)
+    previous = link_target(prefix, "previous", required=True, validate=validate)
+    assert current is not None and previous is not None
+    if current == previous:
+        fail("current and previous are the same release (%s); nothing to roll back to" % current.name)
+    context = DeployContext(prefix, args)
+    print("rollback: %s -> %s (previous becomes %s)" % (current.name, previous.name, current.name))
+    if not deployment_present(context):
+        if args.dry_run:
+            print("rollback: no bridge, generated config or gateway under %s; would swap current/previous only" % context.root)
+            return 0
+        swap_pointers(prefix, validate=validate)
+        print("rolled back to %s (pointers only: no bridge, generated config or gateway under %s)" % (previous.name, context.root))
+        return 0
+    command = "harness-manage deploy %s%s" % (previous.name, " --restart" if args.restart else "")
+    print("rollback: running the same steps as `%s`%s" % (command, " (dry run)" if args.dry_run else ""))
+    deploy_args = argparse.Namespace(**{**vars(args), "release": previous.name})
+    code = deploy(prefix, deploy_args, probe=probe, runner=runner, sleep=sleep, clock=clock)
+    if code != 0 or args.dry_run:
+        if code != 0:
+            print("rollback: failed (exit %d); see the deploy message above" % code, file=sys.stderr)
+        return code
+    print("rolled back to %s" % previous.name)
+    if not args.restart:
+        print("rollback: services were not restarted; a service started before the rollback may still run %s. "
+              "Restart with `harness-manage deploy %s --restart` (or rerun rollback with --restart while idle)."
+              % (current.name, previous.name))
     return 0
 
 
@@ -982,9 +1087,17 @@ def parser() -> argparse.ArgumentParser:
     command.add_argument("--version", required=True)
     command.add_argument("--provenance", type=Path, required=True)
     sub.add_parser("status")
-    sub.add_parser("rollback")
+    rollback_command = sub.add_parser("rollback", help="deploy the previous release (same steps and options as deploy)")
     command = sub.add_parser("deploy", help="restart-safe switch to a staged release")
     command.add_argument("release", help="staged release name under <prefix>/releases")
+    add_deploy_options(command)
+    add_deploy_options(rollback_command)
+    command = sub.add_parser("install-commit-hook", help="install the prepare-commit-msg attribution hook into a repo")
+    command.add_argument("repo", type=Path)
+    return result
+
+
+def add_deploy_options(command: argparse.ArgumentParser) -> None:
     command.add_argument("--wait", type=float, default=0, metavar="SECONDS", help="poll until idle for up to SECONDS")
     command.add_argument("--restart", action="store_true", help="stop gateway, restart opencode service, start gateway")
     command.add_argument("--dry-run", action="store_true", help="print the plan only")
@@ -1003,9 +1116,6 @@ def parser() -> argparse.ArgumentParser:
     command.add_argument("--workrelay-ref", help="ref to merge --ff-only after git fetch origin, e.g. origin/main")
     command.add_argument("--resume-owner", help="workrelay owner for resume-interrupted (default authorized_owner in the bridge config)")
     command.add_argument("--skip-validate", action="store_true", help="skip manifest validation of the release")
-    command = sub.add_parser("install-commit-hook", help="install the prepare-commit-msg attribution hook into a repo")
-    command.add_argument("repo", type=Path)
-    return result
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -1025,8 +1135,8 @@ def main(argv: list[str] | None = None) -> int:
             return deploy(prefix, args)
         elif args.command == "install-commit-hook":
             print(install_commit_hook(args.repo.expanduser()))
-        else:
-            print("rolled back to %s" % rollback(prefix))
+        elif args.command == "rollback":
+            return rollback(prefix, args)
         return 0
     except InstallError as error:
         print("error: %s" % error, file=sys.stderr)

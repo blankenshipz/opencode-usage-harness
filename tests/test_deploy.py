@@ -9,6 +9,7 @@ import subprocess
 import sys
 import tempfile
 import unittest
+from unittest import mock
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -349,6 +350,246 @@ class DeployTests(unittest.TestCase):
         self.assertEqual(INSTALL.count_pending(''), 0)
         with self.assertRaises(INSTALL.InstallError):
             INSTALL.count_pending("not json")
+
+    # --- 0.4.4 gateway permission preflight ---------------------------------
+    def gateway(self, mode=0o700, parts=("issuer", "secrets")):
+        gateway = self.root / "gateway"
+        gateway.mkdir(mode=0o700)
+        for part in parts:
+            (gateway / part).mkdir(mode=0o700)
+            (gateway / part / "key").write_text("do-not-print")
+        os.chmod(gateway, mode)
+        return gateway
+
+    def test_gateway_dirs_0755_refuse_deploy_and_dry_run_naming_each(self):
+        gateway = self.gateway()
+        for path in (self.root, gateway, gateway / "secrets"):
+            os.chmod(path, 0o755)
+        try:
+            for dry in (True, False):
+                code, out, err, runner = self.run_deploy(lambda: {"busy": 0}, dry_run=dry)
+                self.assertEqual(code, INSTALL.DEPLOY_PREFLIGHT_EXIT)
+                self.assertIn("private MCP configuration unavailable", err)
+                for path in (self.root, gateway, gateway / "secrets"):
+                    self.assertIn("%s: mode 0755" % path, err)
+                    self.assertIn("chmod 700 %s" % path, err)
+                self.assertNotIn("%s: mode" % (gateway / "issuer"), err)
+                self.assertNotIn("do-not-print", out + err)
+                self.assertEqual(runner.calls, [])
+            # Modes are reported, never changed; nothing was switched.
+            for path in (self.root, gateway, gateway / "secrets"):
+                self.assertEqual(path.stat().st_mode & 0o777, 0o755)
+            self.assertEqual(Path(os.readlink(self.prefix / "current")).name, "0.3.9")
+            self.assertEqual(json.loads(self.bridge.read_text())["guard_entry"], "old")
+        finally:
+            os.chmod(self.root, 0o700)
+
+    def test_gateway_group_bit_alone_is_refused(self):
+        gateway = self.gateway()
+        os.chmod(gateway / "issuer", 0o710)
+        code, out, err, _ = self.run_deploy(lambda: {"busy": 0}, dry_run=True)
+        self.assertEqual(code, INSTALL.DEPLOY_PREFLIGHT_EXIT)
+        self.assertIn("%s: mode 0710" % (gateway / "issuer"), err)
+
+    def test_gateway_private_dirs_pass_and_dry_run_reports_them(self):
+        gateway = self.gateway()
+        code, out, err, _ = self.run_deploy(lambda: {"busy": 0}, dry_run=True)
+        self.assertEqual(code, 0, err)
+        self.assertIn("gateway directories private (0700)", out)
+        self.assertIn(str(gateway / "secrets"), out)
+        code, out, err, _ = self.run_deploy(lambda: {"busy": 0})
+        self.assertEqual(code, 0, err)
+
+    def test_configured_gateway_missing_private_dir_is_refused(self):
+        gateway = self.gateway(parts=("issuer",))
+        code, out, err, _ = self.run_deploy(lambda: {"busy": 0}, dry_run=True)
+        self.assertEqual(code, INSTALL.DEPLOY_PREFLIGHT_EXIT)
+        self.assertIn("%s: missing" % (gateway / "secrets"), err)
+
+    def test_unconfigured_gateway_missing_dirs_are_skipped(self):
+        self.assertFalse((self.root / "gateway").exists())
+        context = INSTALL.DeployContext(self.prefix, args(project=[self.project]))
+        self.assertEqual(INSTALL.gateway_permission_problems(context), [])
+        # An explicit --gateway-dir counts as configured.
+        context = INSTALL.DeployContext(self.prefix, args(project=[self.project], gateway_dir=str(self.root / "gw")))
+        self.assertTrue(any("gw: missing" in line for line in INSTALL.gateway_permission_problems(context)))
+
+    def test_gateway_check_only_stats(self):
+        gateway = self.gateway(mode=0o755)
+        context = INSTALL.DeployContext(self.prefix, args(project=[self.project]))
+        with mock.patch("builtins.open", side_effect=AssertionError("opened a file")), \
+                mock.patch("os.open", side_effect=AssertionError("opened a file")), \
+                mock.patch("os.chmod", side_effect=AssertionError("changed a mode")):
+            problems = INSTALL.gateway_permission_problems(context)
+        self.assertEqual(len(problems), 1)
+        self.assertIn(str(gateway), problems[0])
+
+    # --- 0.4.4 warm check ---------------------------------------------------
+    def test_warm_check_release_name_is_not_a_prefix_match(self):
+        # Loaded releases/0.4.0.1/... must not count as releases/0.4.0.
+        code, out, err, _ = self.run_deploy(lambda: {"busy": 0}, runner=FakeRunner(release="0.4.0.1"))
+        self.assertEqual(code, 4)
+        self.assertIn("not loaded in: %s" % self.project, err)
+
+    def test_warm_check_one_missing_project_exits_4(self):
+        other = str(self.root / "proj2")
+        os.mkdir(other)
+        clock = FakeClock()
+        runner = FakeRunner(stale_reports={other: 10 ** 6})
+        out, err = io.StringIO(), io.StringIO()
+        with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
+            code = INSTALL.deploy(self.prefix, args(project=[self.project, other], restart=True), probe=lambda: {"busy": 0},
+                                  runner=runner, sleep=clock.sleep, clock=clock)
+        self.assertEqual(code, 4)
+        self.assertIn("not loaded in: %s" % other, err.getvalue())
+        self.assertNotIn("deployed 0.4.0", out.getvalue())
+
+    def test_main_returns_warm_check_exit_code(self):
+        with mock.patch.object(INSTALL, "deploy", return_value=4):
+            self.assertEqual(INSTALL.main(["--prefix", str(self.prefix), "deploy", "0.4.0"]), 4)
+        with mock.patch.object(INSTALL, "rollback", return_value=4):
+            self.assertEqual(INSTALL.main(["--prefix", str(self.prefix), "rollback", "--restart"]), 4)
+
+
+MODELS = {k: "openai/fixture#medium" for k in ("FAST", "BALANCED", "STRONG", "MAXIMUM")}
+
+
+class ConfigureRunner(FakeRunner):
+    """FakeRunner that runs the release's real configure.py (no env.sh, private temp state dir)."""
+    def __call__(self, argv, cwd=None, timeout=60):
+        if any(str(a).endswith("/configure.py") for a in argv):
+            self.calls.append(list(argv))
+            env = {k: v for k, v in os.environ.items() if not k.startswith("HARNESS_")}
+            done = subprocess.run(argv, cwd=cwd, capture_output=True, text=True, timeout=timeout, env=env)
+            return done.returncode, done.stdout
+        return super().__call__(argv, cwd=cwd, timeout=timeout)
+
+
+class RollbackTests(unittest.TestCase):
+    """Fable H3: rollback must switch what the service loads, not just the symlinks."""
+    PLUGINS = ("subscription-guard", "model-status", "task-outcomes", "large-file-context")
+
+    def setUp(self):
+        self.temp = tempfile.TemporaryDirectory()
+        self.root = Path(self.temp.name)
+        self.prefix = self.root / "harness"
+        for name in ("0.3.9", "0.4.0"):
+            release = self.prefix / "releases" / name
+            for plugin in self.PLUGINS:
+                (release / "plugins/v2" / plugin).mkdir(parents=True)
+            shutil.copy2(ROOT / "configure.py", release / "configure.py")
+            shutil.copytree(ROOT / "config", release / "config")
+        (self.root / "models.json").write_text(json.dumps(MODELS))
+        self.project = str(self.root / "proj")
+        os.mkdir(self.project)
+        self.bridge = self.root / "workrelay-bridge.json"
+        self.bridge.write_text(json.dumps({"guard_entry": "x"}))
+        os.chmod(self.bridge, 0o600)
+        # 0.3.9 was live, then 0.4.0 was deployed: current=0.4.0, previous=0.3.9, config names 0.4.0.
+        os.symlink(self.prefix / "releases/0.3.9", self.prefix / "current")
+        code, _, err = self.call(INSTALL.deploy, release="0.4.0", runner=ConfigureRunner(release="0.4.0"))
+        self.assertEqual(code, 0, err)
+        self.assertIn("releases/0.4.0/", (self.root / "state/config/opencode.json").read_text())
+
+    def tearDown(self):
+        self.temp.cleanup()
+
+    def call(self, function, runner=None, **kw):
+        out, err = io.StringIO(), io.StringIO()
+        clock = FakeClock()
+        with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
+            code = function(self.prefix, args(**{"project": [self.project], **kw}), probe=lambda: {"busy": 0},
+                            runner=runner or ConfigureRunner(release="0.3.9"), sleep=clock.sleep, clock=clock)
+        self.out = out.getvalue()
+        return code, out.getvalue(), err.getvalue()
+
+    def links(self):
+        return Path(os.readlink(self.prefix / "current")).name, Path(os.readlink(self.prefix / "previous")).name
+
+    def plugin_paths(self):
+        return json.loads((self.root / "state/config/opencode.json").read_text())["plugins"]
+
+    def test_rollback_regenerates_config_and_guard_for_previous_and_swaps_links(self):
+        self.assertEqual(self.links(), ("0.4.0", "0.3.9"))
+        runner = ConfigureRunner(release="0.3.9")
+        code, out, err = self.call(INSTALL.rollback, runner=runner, restart=True)
+        self.assertEqual(code, 0, err)
+        self.assertEqual(self.links(), ("0.3.9", "0.4.0"))
+        plugins = self.plugin_paths()
+        self.assertEqual(len(plugins), len(self.PLUGINS))
+        for plugin in plugins:
+            self.assertIn("/releases/0.3.9/plugins/v2/", plugin)
+        self.assertNotIn("releases/0.4.0", (self.root / "state/config/opencode.json").read_text())
+        self.assertEqual(json.loads(self.bridge.read_text())["guard_entry"],
+                         str(self.prefix / "releases/0.3.9/plugins/v2/subscription-guard/index.mjs"))
+        flat = [" ".join(c) for c in runner.calls]
+        self.assertTrue(any(c.endswith("opencode service stop") for c in flat))
+        self.assertTrue(any(c.endswith("opencode service start") for c in flat))
+        self.assertIn(str(self.prefix / "releases/0.3.9/configure.py"), " ".join(flat))
+        self.assertIn("rollback: 0.4.0 -> 0.3.9", out)
+        self.assertIn("rolled back to 0.3.9", out)
+        self.assertNotIn("not restarted", out)
+        # Rolling back again returns to 0.4.0, config included.
+        code, out, err = self.call(INSTALL.rollback, runner=ConfigureRunner(release="0.4.0"), restart=True)
+        self.assertEqual(code, 0, err)
+        self.assertEqual(self.links(), ("0.4.0", "0.3.9"))
+        self.assertTrue(all("/releases/0.4.0/plugins/v2/" in p for p in self.plugin_paths()))
+
+    def test_rollback_dry_run_changes_nothing(self):
+        before = (self.root / "state/config/opencode.json").read_text(), self.bridge.read_text()
+        runner = ConfigureRunner(release="0.3.9")
+        code, out, err = self.call(INSTALL.rollback, runner=runner, dry_run=True, restart=True)
+        self.assertEqual(code, 0, err)
+        self.assertIn("same steps as `harness-manage deploy 0.3.9 --restart` (dry run)", out)
+        self.assertIn("switch current -> releases/0.3.9", out)
+        self.assertIn("releases/0.3.9/configure.py", out)
+        self.assertIn("opencode service stop", out)
+        self.assertEqual(runner.calls, [])
+        self.assertEqual(self.links(), ("0.4.0", "0.3.9"))
+        self.assertEqual(((self.root / "state/config/opencode.json").read_text(), self.bridge.read_text()), before)
+
+    def test_rollback_without_restart_prints_restart_guidance(self):
+        code, out, err = self.call(INSTALL.rollback)
+        self.assertEqual(code, 0, err)
+        self.assertEqual(self.links(), ("0.3.9", "0.4.0"))
+        self.assertIn("not restarted", out)
+        self.assertIn("harness-manage deploy 0.3.9 --restart", out)
+
+    def test_rollback_busy_is_refused_and_changes_nothing(self):
+        out, err = io.StringIO(), io.StringIO()
+        with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
+            code = INSTALL.rollback(self.prefix, args(project=[self.project], restart=True), probe=lambda: {"busy": 1},
+                                    runner=ConfigureRunner(), sleep=lambda s: None, clock=lambda: 0)
+        self.assertEqual(code, INSTALL.DEPLOY_BUSY_EXIT)
+        self.assertIn("rollback: failed (exit 3)", err.getvalue())
+        self.assertEqual(self.links(), ("0.4.0", "0.3.9"))
+        self.assertTrue(all("/releases/0.4.0/" in p for p in self.plugin_paths()))
+
+    def test_rollback_refused_on_gateway_permissions(self):
+        (self.root / "gateway").mkdir(mode=0o755)
+        os.chmod(self.root / "gateway", 0o755)
+        code, out, err = self.call(INSTALL.rollback, restart=True)
+        self.assertEqual(code, INSTALL.DEPLOY_PREFLIGHT_EXIT)
+        self.assertIn("chmod 700 %s" % (self.root / "gateway"), err)
+        self.assertEqual(self.links(), ("0.4.0", "0.3.9"))
+
+    def test_rollback_without_deployment_swaps_pointers_only(self):
+        for path in (self.bridge, self.root / "state/config/opencode.json", self.root / "state/config/configure-choices.json"):
+            path.unlink(missing_ok=True)
+        code, out, err = self.call(INSTALL.rollback, dry_run=True)
+        self.assertEqual(code, 0, err)
+        self.assertIn("would swap current/previous only", out)
+        self.assertEqual(self.links(), ("0.4.0", "0.3.9"))
+        code, out, err = self.call(INSTALL.rollback)
+        self.assertEqual(code, 0, err)
+        self.assertIn("pointers only", out)
+        self.assertEqual(self.links(), ("0.3.9", "0.4.0"))
+
+    def test_rollback_cli_accepts_deploy_options(self):
+        parsed = INSTALL.parser().parse_args(["--prefix", str(self.prefix), "rollback", "--dry-run", "--restart", "--wait", "30",
+                                              "--project", self.project])
+        self.assertEqual((parsed.command, parsed.dry_run, parsed.restart, parsed.wait, parsed.project),
+                         ("rollback", True, True, 30.0, [self.project]))
 
 
 @unittest.skipUnless(shutil.which("git"), "git required")

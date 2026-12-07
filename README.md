@@ -732,7 +732,7 @@ Obtain and review the new release source in a separate checkout/directory. Run t
 ```sh
 harness-manage update --source /absolute/path/to/new-release
 harness-manage status
-# If needed:
+# If needed (bare install, no service config): swaps current/previous
 harness-manage rollback
 ```
 
@@ -744,7 +744,17 @@ harness-manage deploy <version-or-release-name> --dry-run --restart   # verify a
 harness-manage deploy <version-or-release-name> --wait 1800 --restart # switch only when no ask is pending and no session is busy
 ```
 
-`deploy` backs up the profile, bridge config and gateway config, switches `current`, restarts the OpenCode service and gateway (`--restart`), warms plugins (waiting about 60 s for `/api/plugin` to answer after the restart, plus a short per-project report wait), then runs the workrelay resume hook (`resume-interrupted --all-interrupted`, owner from the bridge config or `--resume-owner`; `--resume-command ''` disables it). A failed config regeneration or restart rolls `current` back (exit 5); a project that does not load the new plugins exits 4 and is reported without rolling back. Details, exit codes and recovery: [MAINTENANCE-RECOVERY.md](docs/MAINTENANCE-RECOVERY.md#restart-safe-deploy-harness-manage-deploy).
+`deploy` backs up the profile, bridge config and gateway config, switches `current`, restarts the OpenCode service and gateway (`--restart`), warms plugins (waiting about 60 s for `/api/plugin` to answer after the restart, plus a short per-project report wait), then runs the workrelay resume hook (`resume-interrupted --all-interrupted`, owner from the bridge config or `--resume-owner`; `--resume-command ''` disables it). A failed config regeneration or restart rolls `current` back (exit 5); a project that does not load the new plugins exits 4 and is reported without rolling back. Before anything else (and in `--dry-run`), deploy checks that `<root>`, `<root>/gateway`, `<root>/gateway/issuer` and `<root>/gateway/secrets` are mode 0700: the workrelay gateway refuses to start ("private MCP configuration unavailable") if any has group or other bits. A wrong mode exits 7 and names each directory with the fix (`chmod 700 <dir>`); deploy never changes a mode and never reads files there (0.4.4). Details, exit codes and recovery: [MAINTENANCE-RECOVERY.md](docs/MAINTENANCE-RECOVERY.md#restart-safe-deploy-harness-manage-deploy).
+
+**Live rollback.** The service loads plugins and the bridge guard by resolved release path, so swapping the `current`/`previous` symlinks alone does not change what runs. The supported live rollback is to deploy the previous release:
+
+```sh
+harness-manage status                                   # shows current and previous
+harness-manage deploy <previous-release> --dry-run --restart
+harness-manage deploy <previous-release> --wait 1800 --restart
+```
+
+Since 0.4.4 `harness-manage rollback` does the same: when a bridge config, generated native config or gateway exists under `<root>`, it runs `deploy <previous>` with the options you pass (`--dry-run`, `--restart`, `--wait`, `--project`, ...), so `current`/`previous` swap, `guard_entry` and the native config are regenerated from the previous release, and with `--restart` the services restart and the warm check confirms every project loads it. Without `--restart` it prints restart guidance. Only a bare install with none of those swaps the pointers alone. Before 0.4.4, `rollback` only swapped the pointers: `status` showed the old release while the service kept running the new one.
 
 To carry a built Claude OAuth adapter inside the release, add `--vendor-claude-auth DIR` to `stage`, `install` or `update` (0.4.1; see [CLAUDE-SUBSCRIPTION.md](docs/CLAUDE-SUBSCRIPTION.md#installing-the-artifact-and-generating-the-plugin-entry)). `harness-manage deploy --dry-run` runs the same release verification as a real deploy ([MAINTENANCE-RECOVERY.md](docs/MAINTENANCE-RECOVERY.md#restart-safe-deploy-harness-manage-deploy)).
 

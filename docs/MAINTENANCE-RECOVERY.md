@@ -63,6 +63,17 @@ harness-manage deploy 0.4.0 --dry-run --restart     # verify, print the plan, ch
    and verification of the `current` and `previous` releases. If the dry run
    passes, the real deploy cannot fail verification later. `--skip-validate`
    skips this step, and the dry run says so.
+   Since 0.4.4 the preflight also checks the gateway's private directories:
+   `<root>` (the gateway's parent), `<root>/gateway`, `<root>/gateway/issuer` and
+   `<root>/gateway/secrets` (`--root`/`--gateway-dir` move them) must have no
+   group or other bits (0700). The workrelay gateway refuses to start with
+   "private MCP configuration unavailable" otherwise; after the Dec 2 box restore
+   reset them to 0755 it stayed down for days. A wrong mode exits 7, names each
+   directory and prints the fix (`chmod 700 <dir>`). The check only uses `stat`:
+   it never changes a mode and never reads a file. When the gateway is configured
+   (the gateway directory exists or `--gateway-dir` is given), a missing
+   `issuer` or `secrets` directory is also an error; otherwise missing
+   directories are skipped.
 
 1. Idle check: no pending permission asks (`opencode api GET /api/permission/request`
    per project, JSON parsed) and no busy sessions (read-only `session_v2` query on
@@ -114,7 +125,36 @@ harness-manage deploy 0.4.0 --dry-run --restart     # verify, print the plan, ch
 `<root>` defaults to the parent of the prefix; commands run with `<root>/env.sh`
 sourced and their output is never printed. Projects come from `--project` or
 `$HARNESS_DEPLOY_PROJECTS` (colon separated), else from `full_auto_projects` in
-`<state>/config/configure-choices.json`; with none found it refuses unless `--force`. Roll back with `harness-manage rollback`.
+`<state>/config/configure-choices.json`; with none found it refuses unless `--force`.
+With `--force` and no projects the warm check verifies nothing and says so on stderr.
+
+Exit codes: 0 deployed and loaded in every project; 1 error (bad release,
+verification); 3 busy or no projects; 4 a project does not load the release
+after the warm check (not rolled back); 5 configure or restart failed (switch
+restored); 7 gateway directory permissions (nothing changed).
+
+### Live rollback
+
+The service loads plugins (native config) and the bridge `guard_entry` by
+resolved release path, so swapping `current`/`previous` alone does not change
+what runs. The supported live rollback is:
+
+```
+harness-manage deploy <previous-release> --dry-run --restart
+harness-manage deploy <previous-release> --wait 1800 --restart
+```
+
+Since 0.4.4 `harness-manage rollback [--dry-run] [--restart] [deploy options]`
+does exactly that: it reads `previous`, prints `rollback: <current> -> <previous>`
+and runs `deploy <previous>` with the same options (preflight, idle check,
+backup, `current`/`previous` swap, `guard_entry`, `configure.py` from the
+previous release, `--restart`, warm check, resume hook). Its exit code is the
+deploy's. Without `--restart` it switches the config and prints restart
+guidance, because a service started before the rollback can still run the old
+release until restarted. Only when there is no bridge config, generated native
+config or gateway under `<root>` (a bare install) does it swap the pointers
+alone. Before 0.4.4 `rollback` only swapped the pointers, so `status` reported
+the old release while the service kept loading the new one (Fable review H3).
 
 ## Commit attribution
 
