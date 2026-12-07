@@ -25,22 +25,31 @@ test('4.4: an ask pending past the timeout is rejected once (never approved) and
   at = 2_000_000; await m.tick(); assert.equal(replies.length, 1, 'never replied twice');
 });
 
-test('4.4: no reject function means no auto-deny; failed reject keeps the ask and is retried next tick (r40 M3)', async () => {
+test('4.4: no reject function means no auto-deny; a failed reject is retried with a backoff, capped, logged once (0.4.7 M2)', async () => {
   let at = 0;
   const m = createParkMonitor({ now: () => at, askTimeout: 1000 });
   m.asked({ id: 'per_2', sessionID: 's', since: 0 }); at = 5000; await m.tick(); assert.equal(m.pending().length, 1);
   let calls = 0; const logs = [];
   const m2 = createParkMonitor({ now: () => at, askTimeout: 1000, log: r => logs.push(r), reject: async () => { calls++; throw new Error('gone'); } });
   m2.asked({ id: 'per_3', sessionID: 's', since: 0 }); await m2.tick(); await m2.tick();
-  assert.equal(calls, 2, 'retried on the next tick');
-  assert.equal(logs.filter(l => l.event === 'ask_timeout_reply_failed').length, 1, 'one failure line');
+  assert.equal(calls, 1, 'one attempt, then wait for the backoff');
   assert.equal(m2.pending().length, 1);
+  at += 30_000; await m2.tick(); assert.equal(calls, 2);
+  at += 60_000; await m2.tick(); assert.equal(calls, 2, 'second backoff is longer');
+  at += 60_000; await m2.tick(); assert.equal(calls, 3);
+  assert.equal(m2.pending().length, 0, 'dropped after the last attempt');
+  for (let i = 0; i < 200; i++) { at += 10_000; await m2.tick(); }
+  assert.equal(calls, 3, 'never retried after giving up');
+  const failed = logs.filter(l => l.event === 'ask_timeout_reply_failed');
+  assert.equal(failed.length, 1, 'one failure line'); assert.equal(failed[0].attempt, 3); assert.equal(failed[0].gaveUp, true);
+  m2.asked({ id: 'per_3', sessionID: 's', since: 0 }); assert.equal(m2.pending().length, 0, 'a given-up ask is not tracked again from a listing');
   let ok = 0;
   const m3 = createParkMonitor({ now: () => at, askTimeout: 1000, log: r => logs.push(r), reject: async () => { if (++ok === 1) throw new Error('flaky'); } });
-  m3.asked({ id: 'per_3b', sessionID: 's', since: 0 }); await m3.tick(); await m3.tick(); await m3.tick();
+  m3.asked({ id: 'per_3b', sessionID: 's', since: 0 }); await m3.tick(); at += 30_000; await m3.tick(); await m3.tick();
   assert.equal(ok, 2); assert.equal(m3.pending().length, 0);
   const denied = logs.find(l => l.event === 'ask_timeout_denied' && l.permissionID === 'per_3b');
-  assert.ok(denied); assert.equal(denied.rule, 'ask_timeout'); assert.equal(denied.sessionID, 's'); assert.ok(denied.at);
+  assert.ok(denied); assert.equal(denied.rule, 'ask_timeout'); assert.equal(denied.sessionID, 's'); assert.ok(denied.at); assert.equal(denied.attempt, 2);
+  assert.equal(logs.filter(l => l.permissionID === 'per_3b').length, 1, 'the flaky first attempt is not logged');
 });
 
 test('r40 M3: reject is keyed by project directory; pending asks are listed on startup', async () => {

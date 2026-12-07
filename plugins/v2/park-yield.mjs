@@ -28,6 +28,7 @@ export function askTimeoutMessage({ summary, pendingMs } = {}) {
   return `${ASK_TIMEOUT_PREFIX}: this permission ask (${summary ?? 'unknown action'}) was not answered within ${Math.round((pendingMs ?? 0) / 60_000)} min and was denied. ` +
     'Status: blocked, resumable. Record a resumable blocker carrying the exact command, continue other non-overlapping work, and do NOT retry variants or workarounds of this command.';
 }
+export const PARK_TICK_MS = 10_000;
 export const PENDING_ASKS_FILE = statePath('asks', 'pending.json');
 const REDACTIONS = [
   [/\b([A-Za-z0-9_]*(?:TOKEN|SECRET|PASSWORD|PASSWD|PASS|KEY|AUTH|CREDENTIAL|HMAC|COOKIE)[A-Za-z0-9_]*)=\S+/gi, '$1=[redacted]'],
@@ -47,20 +48,20 @@ export function askSummary(data = {}) {
   return redacted.length > 160 ? redacted.slice(0, 157) + '...' : redacted;
 }
 // Stable, documented file for other tools (workrelay queued_behind):
-// {schemaVersion:1, updatedAt, asks:[{requestID, sessionID, since, summary, stalled, parked}]}
-export function pendingAsksWriter({ file = PENDING_ASKS_FILE } = {}) {
+// {schemaVersion:1, updatedAt, heartbeatMs, pid, asks:[{requestID, sessionID, since, summary, stalled, parked}]}
+// 0.4.7 (M2): one writer per process, rewritten on every monitor tick (heartbeat), so updatedAt older
+// than a few heartbeatMs means the writer stopped, not "no asks".
+export function pendingAsksWriter({ file = PENDING_ASKS_FILE, heartbeatMs = PARK_TICK_MS } = {}) {
   return asks => {
     try {
       fs.mkdirSync(path.dirname(file), { recursive: true, mode: 0o700 });
       const tmp = `${file}.${process.pid}.tmp`;
-      fs.writeFileSync(tmp, JSON.stringify({ schemaVersion: 1, updatedAt: new Date().toISOString(),
+      fs.writeFileSync(tmp, JSON.stringify({ schemaVersion: 1, updatedAt: new Date().toISOString(), heartbeatMs, pid: process.pid,
         asks: asks.map(a => ({ requestID: a.requestID, sessionID: a.sessionID, since: new Date(a.since).toISOString(), summary: a.summary, stalled: a.stalled, parked: a.parked })) }), { mode: 0o600 });
       fs.renameSync(tmp, file);
     } catch { /* publishing state must not affect permissions */ }
   };
 }
-export const PARK_TICK_MS = 10_000;
-
 // 0.4.3: every project's plugin instance in one `opencode serve` process has its own park monitor and
 // sees every permission.asked event, so each ask was logged once per loaded project (2 to 5 copies on the
 // live service). Like execution-timing, keep one process-wide registry of written lines so an ask's
@@ -89,14 +90,47 @@ export function parkLogger({ file = statePath('telemetry', 'permission-park.json
   };
 }
 
-export function createParkMonitor({ now = Date.now, notifyAfter = NOTIFY_AFTER_MS, parkAfter = PARK_AFTER_MS, askTimeout = ASK_TIMEOUT_MS, log = () => {}, publish = () => {}, reject } = {}) {
-  const asks = new Map(); // requestID -> {sessionID, since, action, stalled, parked}
+// 0.4.7 (M2): one park monitor per process. Each project's plugin instance is a separate module
+// instance in one `opencode serve` process, and every instance used to run its own monitor, timer
+// and pending.json writer over the same process-wide event stream: several 15-minute rejects per ask
+// (the first from whichever project ticked first), an unbounded retry for an ask whose reply was
+// missed, and last-writer-wins pending.json. Now the monitor lives in a globalThis registry (see
+// parkMonitor), owns the attached instances and one timer, resolves each ask's directory from its
+// session, prunes asks that the permission list no longer returns, and caps reject retries.
+export const REJECT_MAX_ATTEMPTS = 3;
+export const REJECT_BACKOFF_MS = [30_000, 120_000];
+const UNLISTED_DROP_AFTER = 2; // consecutive successful sweeps that did not list a tracked ask
+const MAX_GAVE_UP = 4096;
+const inside = (dir, root) => dir === root || dir.startsWith(root.endsWith(path.sep) ? root : root + path.sep);
+
+export function createParkMonitor({ now = Date.now, notifyAfter = NOTIFY_AFTER_MS, parkAfter = PARK_AFTER_MS, askTimeout = ASK_TIMEOUT_MS, log = () => {}, publish = () => {}, reject,
+  sessionDirectory, maxRejectAttempts = REJECT_MAX_ATTEMPTS, rejectBackoffMs = REJECT_BACKOFF_MS } = {}) {
+  const asks = new Map(); // requestID -> {sessionID, since, action, stalled, parked, ...}
   const waiters = new Set();
-  let ticking = false;
-  // r40 M3: one reject function per project directory, so the last ctx never answers another
-  // project's asks. `reject` (or setReject without a directory) serves asks with no directory.
+  const gaveUp = { ids: new Set(), order: [] }; // asks whose reject gave up: never tracked again
+  const instances = new Map(); // token -> {directory, list, tickMs, setTimer, clearTimer}
+  let timer; // {handle, owner, clearTimer}
+  let ticking = false, sweeping;
+  // r40 M3: one reject function per project directory, so one project never answers another
+  // project's asks. `reject` (or setReject without a directory) serves asks with no known directory.
   const rejects = new Map();
-  const rejectFor = ask => (ask.directory !== undefined ? rejects.get(ask.directory) : undefined) ?? (ask.directory === undefined || rejects.size === 0 ? reject : undefined);
+  // 0.4.7: the owning directory comes from the ask's session (sessionDirectory), not from the
+  // instance that saw the event (every instance sees every event). Fallbacks keep the safety net:
+  // the instance that listed the ask, the default reject, then the most recently attached project.
+  const rejectFor = async ask => {
+    if (ask.ownerDirectory === undefined && typeof sessionDirectory === 'function') {
+      try { const dir = await sessionDirectory(ask.sessionID); if (typeof dir === 'string' && dir) ask.ownerDirectory = path.resolve(dir); } catch { /* fall back */ }
+    }
+    if (ask.ownerDirectory) {
+      let best;
+      for (const dir of rejects.keys()) if (inside(ask.ownerDirectory, path.resolve(dir)) && (!best || dir.length > best.length)) best = dir;
+      if (best) return { fn: rejects.get(best), directory: best, via: 'session_directory' };
+    }
+    if (ask.directory !== undefined && rejects.has(ask.directory)) return { fn: rejects.get(ask.directory), directory: ask.directory, via: 'listed_by' };
+    if (typeof reject === 'function') return { fn: reject, via: 'default' };
+    const last = [...rejects].at(-1);
+    return last ? { fn: last[1], directory: last[0], via: 'fallback' } : undefined;
+  };
   const parkedRecord = (id, ask) => ({ requestID: id, sessionID: ask.sessionID, action: ask.action, ...(ask.summary ? { summary: ask.summary } : {}), pendingMs: now() - ask.since });
   const sync = () => { try { publish([...asks].map(([id, ask]) => ({ requestID: id, ...ask }))); } catch { /* ignore */ } };
   const offer = async record => {
@@ -107,9 +141,21 @@ export function createParkMonitor({ now = Date.now, notifyAfter = NOTIFY_AFTER_M
       if (match && asks.get(record.requestID)?.parked && waiters.delete(waiter)) waiter.resolve(record);
     }
   };
-  return {
+  const giveUp = id => {
+    asks.delete(id);
+    gaveUp.ids.add(id); gaveUp.order.push(id);
+    if (gaveUp.order.length > MAX_GAVE_UP) gaveUp.ids.delete(gaveUp.order.shift());
+  };
+  const startTimer = () => {
+    if (timer || !instances.size) return;
+    const [owner, inst] = instances.entries().next().value;
+    const handle = inst.setTimer(() => { void monitor.sweep().catch(() => {}); }, inst.tickMs);
+    handle?.unref?.();
+    timer = { handle, owner, clearTimer: inst.clearTimer };
+  };
+  const monitor = {
     asked({ id, sessionID, action, summary, since = now(), directory, callID }) {
-      if (!id || !sessionID || asks.has(id)) return;
+      if (!id || !sessionID || asks.has(id) || gaveUp.ids.has(id)) return;
       if (asks.size >= 4096) asks.delete(asks.keys().next().value);
       asks.set(id, { sessionID, action, ...(summary ? { summary } : {}), ...(directory ? { directory } : {}), ...(callID ? { callID } : {}), since, stalled: false, parked: false });
       sync();
@@ -118,10 +164,77 @@ export function createParkMonitor({ now = Date.now, notifyAfter = NOTIFY_AFTER_M
     setReject(fn, directory) { if (directory) rejects.set(directory, fn); else reject = fn; },
     pending() { return [...asks].map(([id, ask]) => ({ requestID: id, ...ask })); },
     forgetSession(sessionID) { let changed = false; for (const [id, ask] of asks) if (ask.sessionID === sessionID) changed = asks.delete(id) || changed; if (changed) sync(); },
+    // One registration per plugin instance (project). The first attached instance's timer drives the
+    // sweep; stop() of the owner hands the timer over to the next instance.
+    attach({ directory, reply, list, tickMs = PARK_TICK_MS, setTimer = setInterval, clearTimer = clearInterval } = {}) {
+      const token = Symbol('park-instance');
+      const deny = typeof reply === 'function' ? ({ sessionID, requestID, message }) => reply({ sessionID, requestID, decision: 'reject', message }) : undefined;
+      if (deny) monitor.setReject(deny, directory);
+      instances.set(token, { directory, list, deny, tickMs, setTimer, clearTimer });
+      startTimer();
+      return token;
+    },
+    detach(token) {
+      const inst = instances.get(token);
+      if (!inst) return;
+      instances.delete(token);
+      if (inst.deny && inst.directory && rejects.get(inst.directory) === inst.deny) {
+        rejects.delete(inst.directory);
+        // Another live instance of the same project keeps serving its asks.
+        for (const other of instances.values()) if (other.directory === inst.directory && other.deny) rejects.set(inst.directory, other.deny);
+      }
+      if (inst.deny && !inst.directory && reject === inst.deny) reject = undefined;
+      if (timer?.owner === token) { try { timer.clearTimer(timer.handle); } catch { /* ignore */ } timer = undefined; startTimer(); }
+    },
+    instances() { return [...instances.values()].map(({ directory }) => ({ directory })); },
+    timerOwner() { return timer ? instances.get(timer.owner)?.directory ?? null : undefined; },
+    // r40 M3: asks pending across a reload never produce a new permission.asked event; list them
+    // (permission.list for all sessions, then for each tracked session) from every attached instance.
+    // 0.4.7: a tracked ask that UNLISTED_DROP_AFTER consecutive fully successful sweeps did not
+    // return was answered elsewhere (missed permission.replied): drop it.
+    async listPending() {
+      const listing = [...instances.values()].filter(i => typeof i.list === 'function');
+      if (!listing.length) return;
+      const listData = value => Array.isArray(value) ? value : Array.isArray(value?.data) ? value.data : [];
+      const before = new Set(asks.keys()), seen = new Set();
+      let ok = 0, failed = 0;
+      const sessions = [...new Set(monitor.pending().map(ask => ask.sessionID))];
+      for (const inst of listing) {
+        for (const query of [{}, ...sessions.map(sessionID => ({ sessionID }))]) {
+          let requests;
+          try { requests = listData(await inst.list(query)); ok++; } catch { failed++; continue; }
+          for (const data of requests) {
+            if (!data?.id || !data?.sessionID) continue;
+            seen.add(data.id);
+            const created = Number(data.time?.created ?? data.createdAt);
+            monitor.asked({ id: data.id, sessionID: data.sessionID, action: data.action ?? data.permission, summary: askSummary(data), directory: inst.directory, callID: data.source?.id,
+              ...(Number.isFinite(created) && created > 0 ? { since: created } : {}) });
+          }
+        }
+      }
+      if (!ok || failed) return;
+      let changed = false;
+      for (const id of before) {
+        const ask = asks.get(id);
+        if (!ask) continue;
+        if (seen.has(id)) { ask.unlisted = 0; continue; }
+        ask.unlisted = (ask.unlisted ?? 0) + 1;
+        if (ask.unlisted >= UNLISTED_DROP_AFTER) { asks.delete(id); changed = true; }
+      }
+      if (changed) sync();
+    },
+    async sweep() {
+      if (sweeping) return sweeping;
+      sweeping = (async () => {
+        try { await monitor.listPending(); } catch { /* best effort */ }
+        return monitor.tick();
+      })().finally(() => { sweeping = undefined; });
+      return sweeping;
+    },
     async tick() {
       if (ticking) return [];
       ticking = true;
-      try { return await this.tickOnce(); } finally { ticking = false; }
+      try { return await monitor.tickOnce(); } finally { ticking = false; }
     },
     async tickOnce() {
       const at = now(), events = [];
@@ -139,27 +252,31 @@ export function createParkMonitor({ now = Date.now, notifyAfter = NOTIFY_AFTER_M
         }
       }
       // Safety net: deny (never approve) asks pending past askTimeout. Needs a reject function.
-      // r40 M3: timedOut is set only after a successful reject; a failed reply is retried next tick.
+      // 0.4.7 (M2): one reject attempt per ask per tick (ticks are not reentrant), a failed attempt is
+      // retried after a backoff, and after maxRejectAttempts the ask is dropped and logged once.
       if (askTimeout > 0) {
         for (const [id, ask] of [...asks]) {
-          if (ask.timedOut || at - ask.since < askTimeout) continue;
-          const deny = rejectFor(ask);
-          if (typeof deny !== 'function') continue;
+          if (ask.timedOut || at - ask.since < askTimeout || (ask.retryAt ?? 0) > at) continue;
+          const target = await rejectFor(ask);
+          if (typeof target?.fn !== 'function') continue;
+          if (!asks.has(id)) continue; // answered while the directory was resolved
           const base = parkedRecord(id, ask);
           const message = askTimeoutMessage(base);
+          ask.attempts = (ask.attempts ?? 0) + 1;
           let denied = false;
-          try { await deny({ sessionID: ask.sessionID, requestID: id, message }); denied = true; } catch { /* retried on the next tick */ }
+          try { await target.fn({ sessionID: ask.sessionID, requestID: id, message }); denied = true; } catch { /* retried after a backoff */ }
           // 0.4.7: workrelay 0.6.0 deny-record fields (denyID, callID, ts) alongside the existing ones.
           const stamp = new Date(at).toISOString();
           const record = { at: stamp, ts: stamp, event: denied ? 'ask_timeout_denied' : 'ask_timeout_reply_failed', outcome: denied ? 'ask_timeout_denied' : 'ask_timeout_reply_failed',
-            ...base, denyID: id, callID: ask.callID ?? null, permissionID: id, rule: 'ask_timeout', ...(ask.failures ? { attempt: ask.failures + 1 } : {}) };
-          if (denied) { ask.timedOut = true; asks.delete(id); }
-          else ask.failures = (ask.failures ?? 0) + 1;
-          // Log the first failure and the success, not one failure line per tick.
-          if (denied || ask.failures === 1) { log(record); events.push(record); }
+            ...base, denyID: id, callID: ask.callID ?? null, permissionID: id, rule: 'ask_timeout', ...(ask.attempts > 1 || !denied ? { attempt: ask.attempts } : {}),
+            ...(target.directory ? { replyDirectoryVia: target.via } : {}) };
+          if (denied) { ask.timedOut = true; asks.delete(id); log(record); events.push(record); }
+          else if (ask.attempts >= maxRejectAttempts) { giveUp(id); log({ ...record, gaveUp: true }); events.push(record); }
+          else ask.retryAt = at + (rejectBackoffMs[Math.min(ask.attempts - 1, rejectBackoffMs.length - 1)] ?? 0);
         }
       }
-      if (events.length) sync();
+      // Heartbeat: publish on every tick so a reader can tell "no asks" from "writer stopped".
+      sync();
       for (const [id, ask] of asks) if (ask.parked) await offer(parkedRecord(id, ask));
       return events;
     },
@@ -170,51 +287,56 @@ export function createParkMonitor({ now = Date.now, notifyAfter = NOTIFY_AFTER_M
       return { promise, cancel() { waiters.delete(waiter); } };
     },
   };
+  return monitor;
 }
 
-// One monitor per plugin process, shared by the event subscriber and task dispatch.
-export const parkMonitor = createParkMonitor({ log: parkLogger(), publish: pendingAsksWriter() });
+// Session directory from the runtime session listing (read-only), cached; refreshed at most once a minute on a miss.
+function runtimeSessionDirectory({ load = async () => (await import('./dispatch-registry.mjs')).runtimeSessions(), refreshMs = 60_000, clock = Date.now } = {}) {
+  const dirs = new Map();
+  let loadedAt = -Infinity, loading;
+  return async sessionID => {
+    if (dirs.has(sessionID)) return dirs.get(sessionID);
+    if (clock() - loadedAt < refreshMs) return undefined;
+    loadedAt = clock();
+    loading ??= (async () => {
+      try {
+        const sessions = await load();
+        if (dirs.size > 8192) dirs.clear();
+        for (const s of Array.isArray(sessions) ? sessions : []) if (s?.id && typeof s.directory === 'string' && s.directory) dirs.set(s.id, s.directory);
+      } catch { /* unknown directory: the fallbacks apply */ }
+    })().finally(() => { loading = undefined; });
+    await loading;
+    return dirs.get(sessionID);
+  };
+}
+
+// One monitor per process, shared by every plugin instance (project), the event subscribers and task
+// dispatch, and across a release reload in the same process. Old and new module instances share this
+// object, so a change to the monitor's shape or behaviour needs a new key (e.g. '.v2').
+export const PARK_MONITOR_KEY = Symbol.for('opencode-usage-harness.park-monitor.v1');
+export const parkMonitor = globalThis[PARK_MONITOR_KEY] ??= createParkMonitor({ log: parkLogger(), publish: pendingAsksWriter(), sessionDirectory: runtimeSessionDirectory() });
 
 export function installParkYield(ctx, { monitor = parkMonitor, tickMs = PARK_TICK_MS, setTimer = setInterval, clearTimer = clearInterval } = {}) {
   if (typeof ctx?.event?.subscribe !== 'function') return { stop() {} };
-  // The shared monitor is created without a permission client; attach the deny path here.
   const directory = ctx?.location?.directory;
-  if (typeof ctx?.permission?.reply === 'function' && typeof monitor.setReject === 'function')
-    monitor.setReject(({ sessionID, requestID, message }) => ctx.permission.reply({ sessionID, requestID, decision: 'reject', message }), directory);
+  // The shared monitor is created without a permission client; this instance attaches its deny and list paths.
+  const token = monitor.attach({ directory, tickMs, setTimer, clearTimer,
+    reply: typeof ctx?.permission?.reply === 'function' ? request => ctx.permission.reply(request) : undefined,
+    list: typeof ctx?.permission?.list === 'function' ? query => ctx.permission.list(query) : undefined });
   const controller = new AbortController();
-  // r40 M3: asks pending across a reload never produce a new permission.asked event; list them on
-  // startup and on each sweep (permission.list, all sessions, then known sessions) so they time out.
-  const listPending = async () => {
-    if (typeof ctx?.permission?.list !== 'function') return;
-    const listData = value => Array.isArray(value) ? value : Array.isArray(value?.data) ? value.data : [];
-    const queries = [{}, ...new Set(monitor.pending().map(ask => ask.sessionID))].map(q => typeof q === 'string' ? { sessionID: q } : q);
-    for (const query of queries) {
-      let requests;
-      try { requests = listData(await ctx.permission.list(query)); } catch { continue; }
-      for (const data of requests) {
-        if (!data?.id || !data?.sessionID) continue;
-        const created = Number(data.time?.created ?? data.createdAt);
-        monitor.asked({ id: data.id, sessionID: data.sessionID, action: data.action ?? data.permission, summary: askSummary(data), directory, callID: data.source?.id,
-          ...(Number.isFinite(created) && created > 0 ? { since: created } : {}) });
-      }
-    }
-  };
-  const sweep = async () => { try { await listPending(); } catch { /* best effort */ } await monitor.tick(); };
-  void sweep().catch(() => {});
-  const timer = setTimer(() => { void sweep().catch(() => {}); }, tickMs);
-  timer?.unref?.();
+  void monitor.sweep().catch(() => {});
   void (async () => {
     try {
       for await (const event of ctx.event.subscribe({ signal: controller.signal })) {
         const data = event?.data ?? {};
-        if (event?.type === 'permission.asked' && data.id && data.sessionID) { monitor.asked({ id: data.id, sessionID: data.sessionID, action: data.action ?? data.permission, summary: askSummary(data), directory, callID: data.source?.id }); void monitor.tick().catch(() => {}); }
+        if (event?.type === 'permission.asked' && data.id && data.sessionID) { monitor.asked({ id: data.id, sessionID: data.sessionID, action: data.action ?? data.permission, summary: askSummary(data), callID: data.source?.id }); void monitor.tick().catch(() => {}); }
         else if (event?.type === 'permission.replied') monitor.replied(data.requestID ?? data.id);
         // An aborted or deleted session's asks can no longer be answered; never park on them.
         else if (['session.deleted', 'session.execution.interrupted'].includes(event?.type) && (data.sessionID ?? data.id)) monitor.forgetSession(data.sessionID ?? data.id);
       }
     } catch { /* subscription closed */ }
   })();
-  return { stop() { controller.abort(); clearTimer(timer); } };
+  return { stop() { controller.abort(); monitor.detach(token); } };
 }
 
 // The parent-facing result for a parked foreground child. It is never a pass.
