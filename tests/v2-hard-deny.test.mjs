@@ -241,7 +241,8 @@ const cases046 = {
     ["A", "find . -name '*.orig' | xargs rm -f"],
     ["A", "git ls-files -o | xargs rm -f"],
     ["A", "ROOT=$(pwd); rm -rf \"$ROOT/build\""],
-    ["A", "rm -rf **/__pycache__"],
+    // 0.4.7 (M1): this root holds homelink -> /home/box, so `**/__pycache__` can reach outside; the allow case runs in a clean root below.
+    ["D", "rm -rf **/__pycache__"],
     ["A", "rm -rf $(pwd)/build"],
     ["A", "cat cert.pem"],
     ["A", "openssl x509 -in cert.pem -text -noout"],

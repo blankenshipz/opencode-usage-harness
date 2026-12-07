@@ -66,8 +66,9 @@ export function isPublicMaterialPath(target) {
   if (typeof target !== 'string' || !target || /[*?[\]{}$`]/.test(target)) return false;
   const parts = target.replaceAll('\\', '/').split('/').filter(Boolean);
   const base = parts.at(-1) ?? '', dirs = parts.slice(0, -1).map(part => part.toLowerCase());
-  if (dirs.includes('.ssh') || /^\.env/i.test(base)) return false;
-  if (PUBLIC_MATERIAL.test(base)) return true;
+  // 0.4.7 (H4): `..` can leave the fixtures/docs directory; private-key names are never public material.
+  if (parts.includes('..') || dirs.includes('.ssh') || /^\.env/i.test(base)) return false;
+  if (PUBLIC_MATERIAL.test(base)) return !/priv|secret/i.test(base) && !(/key/i.test(base) && !/public[._-]?key|\.pub(\.pem)?$/i.test(base));
   if (/\.md$/i.test(base) && dirs.includes('docs') && !dirs.some(part => /secret|credentials/.test(part))) return true;
   return dirs.includes('fixtures') && dirs.some(part => /^(tests?|__tests__|spec)$/.test(part)) && !/\.(pem|key)$|^id_/i.test(base);
 }
@@ -185,9 +186,11 @@ const WORD_END = new Set([' ', '\t', '\n', ';', '&', '|', '(', ')', '<', '>', '`
 
 // Decodes the body of a bash $'...' string.
 const ANSI_SIMPLE = { n: '\n', t: '\t', r: '\r', a: '\x07', b: '\b', e: '\x1b', E: '\x1b', f: '\f', v: '\v', '\\': '\\', "'": "'", '"': '"', '?': '?' };
+// 0.4.7 (H3): bash truncates a $'...' string at the first NUL (\0, \x00, \u0000, \c@): decoding stops there.
 export function decodeAnsiC(raw) {
   let out = '';
   for (let k = 0; k < raw.length; k++) {
+    if (out.includes('\0')) return out.slice(0, out.indexOf('\0'));
     const c = raw[k];
     if (c !== '\\' || k + 1 >= raw.length) { out += c; continue; }
     const n = raw[k + 1];
@@ -199,7 +202,7 @@ export function decodeAnsiC(raw) {
     else if (n === 'c' && k + 2 < raw.length) { out += String.fromCharCode(raw.charCodeAt(k + 2) & 0x1f); k += 2; }
     else { out += c + n; k++; }
   }
-  return out;
+  return out.includes('\0') ? out.slice(0, out.indexOf('\0')) : out;
 }
 
 // Reads one shell word starting at i; returns { value (unquoted), end, quoted }.
