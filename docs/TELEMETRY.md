@@ -313,6 +313,11 @@ When counting it:
   Deny lines never carry command text. The parent session comes from a read-only session listing
   (`HARNESS_OPENCODE_DB`), cached per process; when it cannot be read the field is omitted.
   Workrelay reads this file as `session_notify.permission_park_log`.
+- Since 0.4.7 one park monitor runs per process (shared by every project's plugin instance).
+  A timeout reject that fails is retried after 30 s and 2 min; after the third failure one
+  `ask_timeout_reply_failed` line (`attempt: 3`, `gaveUp: true`) is written and the ask is
+  dropped. `<state>/asks/pending.json` is rewritten on every monitor tick with `heartbeatMs` and
+  `pid` (schemaVersion 1), so an `updatedAt` older than a few ticks means the writer stopped.
 
 ## Phase completion and measurement quality
 

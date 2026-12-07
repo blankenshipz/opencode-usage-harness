@@ -183,7 +183,14 @@ project does not load the release after the warm check (not rolled back; takes
 precedence over 6); 5 configure or restart failed (switch restored); 6 deployed
 and loaded, but the post-restart resume hook failed or was unavailable (since
 0.4.7; nothing reverted, re-run the printed hook command); 7 gateway
-permissions (nothing changed).
+directory permissions (preflight: `<root>`, `<root>/gateway` and its private
+subdirectories, the bridge state directory or an ancestor have the wrong owner or
+mode; nothing changed, apply the printed `chmod`).
+
+0.4.7 in short: restarts (`--restart`, and the `opencode api` calls deploy makes)
+run under a clean environment (step 6); deploy exit 6 means the resume hook
+failed after a successful deploy (step 8); deploy exit 7 means gateway directory
+permissions (step 0).
 
 ### Live rollback
 
