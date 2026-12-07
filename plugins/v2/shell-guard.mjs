@@ -58,20 +58,6 @@ export function isEnvTemplatePath(target) {
 // *.key (extension at the end), auth.json, credentials, id_rsa/id_ed25519/..., dotted names
 // containing secret/credentials, anything in a secret*/credentials* directory, and private
 // files under .ssh/.
-const PUBLIC_MATERIAL = /^(cert[^/]*\.pem|[^/]*\.crt|[^/]*[._-](pub|public|cert|crt|chain|fullchain|ca)\.pem|(ca|chain|fullchain|public)\.pem|public[._-]?key(\.pem)?|[^/]*\.pub|[^/]*[._-]public\.key)$/i;
-// 0.4.6 (L3/M4): public material named like a secret: certificates (cert*.pem, *.crt, *.pub.pem), public
-// keys, docs pages (docs/**/*.md) and test fixtures named like credentials (not .env*, *.pem/*.key, id_*,
-// nothing under .ssh). Used only by the full-auto hard-deny classifier; isSecretPath is unchanged.
-export function isPublicMaterialPath(target) {
-  if (typeof target !== 'string' || !target || /[*?[\]{}$`]/.test(target)) return false;
-  const parts = target.replaceAll('\\', '/').split('/').filter(Boolean);
-  const base = parts.at(-1) ?? '', dirs = parts.slice(0, -1).map(part => part.toLowerCase());
-  // 0.4.7 (H4): `..` can leave the fixtures/docs directory; private-key names are never public material.
-  if (parts.includes('..') || dirs.includes('.ssh') || /^\.env/i.test(base)) return false;
-  if (PUBLIC_MATERIAL.test(base)) return !/priv|secret/i.test(base) && !(/key/i.test(base) && !/public[._-]?key|\.pub(\.pem)?$/i.test(base));
-  if (/\.md$/i.test(base) && dirs.includes('docs') && !dirs.some(part => /secret|credentials/.test(part))) return true;
-  return dirs.includes('fixtures') && dirs.some(part => /^(tests?|__tests__|spec)$/.test(part)) && !/\.(pem|key)$|^id_/i.test(base);
-}
 const SECRET_SCAN_REPORT = /^secrets?[-_](scan|hits|check|audit|grep|report|findings|matches)[A-Za-z0-9_$.-]*\.(txt|out|log|md|csv|tsv|json|lines)$/i;
 export function isSecretPath(target) {
   if (typeof target !== 'string' || !target) return false;
@@ -184,27 +170,6 @@ export function secretWords(words, skip = new Set()) {
 const isSpace = char => char === ' ' || char === '\t';
 const WORD_END = new Set([' ', '\t', '\n', ';', '&', '|', '(', ')', '<', '>', '`']);
 
-// Decodes the body of a bash $'...' string.
-const ANSI_SIMPLE = { n: '\n', t: '\t', r: '\r', a: '\x07', b: '\b', e: '\x1b', E: '\x1b', f: '\f', v: '\v', '\\': '\\', "'": "'", '"': '"', '?': '?' };
-// 0.4.7 (H3): bash truncates a $'...' string at the first NUL (\0, \x00, \u0000, \c@): decoding stops there.
-export function decodeAnsiC(raw) {
-  let out = '';
-  for (let k = 0; k < raw.length; k++) {
-    if (out.includes('\0')) return out.slice(0, out.indexOf('\0'));
-    const c = raw[k];
-    if (c !== '\\' || k + 1 >= raw.length) { out += c; continue; }
-    const n = raw[k + 1];
-    let m;
-    if (n in ANSI_SIMPLE) { out += ANSI_SIMPLE[n]; k++; }
-    else if ((m = /^x([0-9a-fA-F]{1,2})/.exec(raw.slice(k + 1)))) { out += String.fromCharCode(parseInt(m[1], 16)); k += m[0].length; }
-    else if ((m = /^u([0-9a-fA-F]{1,4})/.exec(raw.slice(k + 1))) || (m = /^U([0-9a-fA-F]{1,8})/.exec(raw.slice(k + 1)))) { try { out += String.fromCodePoint(parseInt(m[1], 16)); } catch { out += '?'; } k += m[0].length; }
-    else if ((m = /^[0-7]{1,3}/.exec(raw.slice(k + 1)))) { out += String.fromCharCode(parseInt(m[0], 8) & 0xff); k += m[0].length; }
-    else if (n === 'c' && k + 2 < raw.length) { out += String.fromCharCode(raw.charCodeAt(k + 2) & 0x1f); k += 2; }
-    else { out += c + n; k++; }
-  }
-  return out.includes('\0') ? out.slice(0, out.indexOf('\0')) : out;
-}
-
 // Reads one shell word starting at i; returns { value (unquoted), end, quoted }.
 function readWord(command, i) {
   let value = '', quoted = false;
@@ -217,10 +182,9 @@ function readWord(command, i) {
       value += command.slice(i + 1, stop); i = stop + 1; quoted = true; continue;
     }
     if (char === '$' && command[i + 1] === "'") {
-      // 0.4.6 (H2b): ANSI-C quoting is decoded (\xHH, \NNN, \uHHHH, \n, ...) so the classifier sees the real word.
-      let j = i + 2, raw = '';
-      while (j < command.length && command[j] !== "'") { if (command[j] === '\\') { raw += command[j]; j++; } raw += command[j] ?? ''; j++; }
-      value += decodeAnsiC(raw); i = j + 1; quoted = true; continue;
+      let j = i + 2;
+      while (j < command.length && command[j] !== "'") { if (command[j] === '\\') j++; value += command[j] ?? ''; j++; }
+      i = j + 1; quoted = true; continue;
     }
     if (char === '"') {
       let j = i + 1;
@@ -239,50 +203,6 @@ function readWord(command, i) {
   return { value, end: i, quoted };
 }
 
-// 0.4.8 (H5): command texts that run when a here-string or an unquoted heredoc body is expanded:
-// $(...) (balanced), backticks and <(...) / >(...). Backslash-escaped openers are literal.
-export function expansionCommands(text) {
-  const out = [];
-  const s = String(text ?? '');
-  for (let i = 0; i < s.length; i++) {
-    let bs = 0; for (let k = i - 1; k >= 0 && s[k] === '\\'; k--) bs++;
-    if (bs % 2) continue;
-    if ((s[i] === '$' || s[i] === '<' || s[i] === '>') && s[i + 1] === '(') {
-      let depth = 0, j = i + 1, quote;
-      for (; j < s.length; j++) {
-        const ch = s[j];
-        if (quote) { if (ch === quote) quote = undefined; else if (ch === '\\' && quote === '"') j++; continue; }
-        if (ch === "'" || ch === '"') { quote = ch; continue; }
-        if (ch === '\\') { j++; continue; }
-        if (ch === '(') depth++; else if (ch === ')' && --depth === 0) break;
-      }
-      // 0.4.9 (M4): a `case` pattern's `)` ends the balanced scan early: scan the whole remainder as a command.
-      out.push(/\bcase\b/.test(s.slice(i + 2, j)) ? s.slice(i + 2) : s.slice(i + 2, j));
-      i = j;
-    } else if (s[i] === '`') {
-      let j = i + 1;
-      for (; j < s.length && s[j] !== '`'; j++) if (s[j] === '\\') j++;
-      // 0.4.9 (M4): inside backticks \` and \\ are unescaped first (nested substitutions).
-      out.push(s.slice(i + 1, j).replace(/\\([`\\$])/g, '$1'));
-      i = j;
-    }
-  }
-  return out.filter(c => c.trim());
-}
-// 0.4.9 (M4): single-quoted text is literal only outside double quotes (`"it's $(cmd) it's"` expands $(cmd)).
-export function blankSingleQuoted(text) {
-  let out = '', dq = false;
-  for (let i = 0; i < text.length; i++) {
-    const ch = text[i];
-    if (ch === '\\') { out += text.slice(i, i + 2); i++; continue; }
-    if (ch === '"') { dq = !dq; out += ch; continue; }
-    // 0.4.10 (Low): $'...' (ANSI-C quoting) ends at the first unescaped quote: \' does not close it.
-    if (ch === '$' && text[i + 1] === "'" && !dq) { let j = i + 2; while (j < text.length && text[j] !== "'") j += text[j] === '\\' ? 2 : 1; const end = Math.min(j + 1, text.length); out += ' '.repeat(end - i); i = end - 1; continue; }
-    if (ch === "'" && !dq) { const j = text.indexOf("'", i + 1); const end = j < 0 ? text.length : j + 1; out += ' '.repeat(end - i); i = end - 1; continue; }
-    out += ch;
-  }
-  return out;
-}
 // Splits a raw command into segments with their own redirects. Heredoc bodies are
 // excluded from segment text; quoted operators never split or redirect.
 export function scanShell(command) {
@@ -313,7 +233,7 @@ export function scanShell(command) {
       i++;
       // Consume pending heredoc bodies after the line that introduced them.
       while (heredocs.length) {
-        const { delimiter, stripTabs, redirect, expands } = heredocs.shift();
+        const { delimiter, stripTabs, redirect } = heredocs.shift();
         const body = [];
         for (;;) {
           if (i >= command.length) break;
@@ -327,8 +247,6 @@ export function scanShell(command) {
         }
         // Kept for checks that must see what a shell or ssh reads from the heredoc (full-auto).
         if (redirect) redirect.body = body.join('\n');
-        // 0.4.8 (H5): an unquoted delimiter expands $(...) and backticks in the body.
-        if (expands) for (const inner of expansionCommands(body.join('\n'))) { nested = true; for (const seg of scanShell(inner).segments) segments.push({ ...seg, sub: true }); }
       }
       open(i); continue;
     }
@@ -357,12 +275,10 @@ export function scanShell(command) {
       current.parts.push(raw);
       if (op === '<<' || op === '<<-') {
         const heredoc = { op, target: undefined, heredoc: true };
-        heredocs.push({ delimiter: word.value, stripTabs: op === '<<-', redirect: heredoc, expands: !word.quoted });
+        heredocs.push({ delimiter: word.value, stripTabs: op === '<<-', redirect: heredoc });
         current.redirects.push(heredoc);
       } else if (op === '<<<') {
         current.redirects.push({ op, target: undefined, herestring: true, body: word.value });
-        // 0.4.8 (H5): the here-string word is expanded like any word (single-quoted parts stay literal).
-        for (const inner of expansionCommands(blankSingleQuoted(command.slice(j, word.end)))) { nested = true; for (const seg of scanShell(inner).segments) segments.push({ ...seg, sub: true }); }
       } else if ((op === '>&' || op === '<&') && /^(\d+-?|-)$/.test(word.value)) {
         current.redirects.push({ op, target: undefined, fd: word.value });
       } else {

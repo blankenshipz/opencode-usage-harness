@@ -1,5 +1,20 @@
 # Changelog
 
+## 0.4.11 — hard-deny decisions reverted to 0.4.3 behavior (2026-12-07)
+
+**Hard-deny decisions are those of 0.4.3 again.** The hard-deny classifier changes of 0.4.6-0.4.10 are withdrawn; hardening is deferred to a separate project. **Policy unchanged**: auto-approve everything except force pushes / history rewrites, deletes outside the project or `/tmp`, and printing or exfiltrating secrets.
+
+- **Classifier restored.** `plugins/v2/full-auto.mjs` is the 0.4.3 file and the classifier code in `plugins/v2/shell-guard.mjs` (`analyzeShellCommand`, `scanShell`, `readWord` and helpers) is 0.4.3's, so `hardDenyCheck`, `fullAutoShellCheck` and `analyzeShellCommand` decide exactly as on 0.4.3. Withdrawn: the credential-directory list (`plugins/v2/credential-dirs.mjs` removed), ANSI-C `$'...'` decoding, `trap` bodies, `>& FILE`, awk/sed program inspection, here-string and heredoc substitution scanning, xargs feeder/wrapper handling, loop-variable and write-loop tracking, `cd`/`pushd`/mount tracking, trace detection, public-material and metadata exemptions, output options, environment prints and the added secret names.
+- **Tool-level credential check restored.** `credentialPath` in `plugins/v2/auto-permission.mjs` and the search-tool directory list are 0.4.3's (the 0.4.6 shared credential list changed read/grep/glob hard denies).
+- **Verification.** A one-off comparison ran 0.4.3 and 0.4.11 over 2,569 distinct commands (every example in the Fable 0.4.5-0.4.9 reviews and every string in the 0.4.6-0.4.10 hard-deny, auto-permission, full-auto and shell-guard tests), each in a git fixture and with no cwd: 5,138 cases through `hardDenyCheck`, `fullAutoShellCheck`, `analyzeShellCommand` and `decideFullAutoExternal`, 0 differences in decisions, rule names or reasons; 708 tool-level path cases, 0 decision differences.
+- **Kept from 0.4.4-0.4.10** (no decision changes):
+  - 0.4.4: `harness-manage rollback` deploys the previous release; gateway 0700 permission preflight (deploy exit 7); warm check requires `releases/<name>/`.
+  - 0.4.5: preflight covers `gateway/managed` and the bridge state directory; no gateway, no gateway check; JSON warm check with mixed-load detection; clean-env (`env -i`) service and gateway restarts; probes never start the service; rollback messages.
+  - 0.4.6: allows for non-path tools are logged as `full_auto_non_path_tool` (reason only).
+  - 0.4.7: idle gate fails closed (exit 3, unknown status is busy); deny records for workrelay 0.6.x (`plugins/v2/deny-records.mjs`: shell-guard, auto-permission and re-evaluate denies, `denyID`/`callID`/`parentSessionID`, no command text); resume hook failure is deploy exit 6; preflight Lows; quota gauge after a weekly reset (`weeklyStatus`); one park monitor per process.
+  - 0.4.8 part B: park monitor bounded calls, retry after give-up with cool-down, idle gate fails closed on session-DB errors, deny-record `parentSessionID` negative cache.
+- Tests: removed `tests/v2-hard-deny-047.test.mjs`, `-048`, `-049`, `-0410`; `tests/v2-hard-deny.test.mjs` is the 0.4.3 file. `npm test` 846/846; Python 263 with the 8 known `test_release_preflight` failures.
+
 ## 0.4.10 — Fable 0.4.9 go/no-go fixes: shell classifier H1-H3, write loops, `$'...'` here-strings (2026-12-07)
 
 Fixes from the Dec 7 Fable go/no-go review of 0.4.9, shell classifier only (`plugins/v2/full-auto.mjs`, `plugins/v2/shell-guard.mjs`). **Policy unchanged**: auto-approve everything except force pushes / history rewrites, deletes outside the project or `/tmp`, and printing or exfiltrating secrets.

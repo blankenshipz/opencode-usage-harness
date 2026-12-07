@@ -11,7 +11,6 @@ import { execFileSync } from 'node:child_process';
 import { isSecretPath, markers, scanShell } from './shell-guard.mjs';
 import { realish, fullAutoProjectFor, fullAutoShellCheck, protectedLocation, containsProtected, toolOutputFileRead, defaultFullAutoProject, hardDenyCheck, hardDenyMessage } from './full-auto.mjs';
 import { statePath } from './paths.mjs';
-import { CREDENTIAL_DIRS, credentialDirOf, credentialFileIsPublic } from './credential-dirs.mjs';
 import { createDenyLogger } from './deny-records.mjs';
 
 export const LISTABLE_DIRS = ['/opt', '/snap/bin', '/bin', '/sbin', '/usr/bin', '/usr/local/bin'];
@@ -33,9 +32,6 @@ const contains = (root, target) => target === root || target.startsWith(root + '
 export function credentialPath(target, home = os.homedir(), { exists } = {}) {
   const creds = ['.ssh', '.aws', '.config', '.gnupg', '.docker', '.kube'].map(d => path.join(home, d));
   if (creds.some(c => contains(c, target))) return true;
-  // 0.4.6 (H1): the shared credential-directory list (also ~/.claude, ~/.password-store, keyrings, ...).
-  const credDir = credentialDirOf(target, home);
-  if (credDir && !credentialFileIsPublic(target, credDir)) return true;
   if (/(^|\/)gateway\/secrets(\/|$)/.test(target)) return true;
   if (protectedLocation(target, exists ? { exists } : {})) return true;
   return isSecretPath(target) || target.split('/').some(part => part && isSecretPath(part));
@@ -94,7 +90,7 @@ export function decideFullAutoExternal({ action, resources, tool, input, project
     if (tool === 'read' && action === 'read' && toolOutputFileRead('read', lexical)) continue;
     for (const candidate of [lexical, realish(lexical, { realpath })]) {
       if (credentialPath(candidate, home)) return deny('credential_path', r);
-      if (SEARCH_TOOLS.has(tool) && (containsProtected(candidate) || ['.ssh', '.aws', '.config', '.gnupg', ...CREDENTIAL_DIRS].some(d => contains(candidate, path.join(home, d)))))
+      if (SEARCH_TOOLS.has(tool) && (containsProtected(candidate) || ['.ssh', '.aws', '.config', '.gnupg'].some(d => contains(candidate, path.join(home, d)))))
         return deny('search_covers_credential_path', r);
       if (editLike && !roots.some(root => contains(root, candidate)) && !(candidate.startsWith('/tmp/')))
         return deny('edit_outside_project', r);
