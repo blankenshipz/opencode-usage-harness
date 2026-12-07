@@ -239,6 +239,34 @@ function readWord(command, i) {
   return { value, end: i, quoted };
 }
 
+// 0.4.8 (H5): command texts that run when a here-string or an unquoted heredoc body is expanded:
+// $(...) (balanced), backticks and <(...) / >(...). Backslash-escaped openers are literal.
+export function expansionCommands(text) {
+  const out = [];
+  const s = String(text ?? '');
+  for (let i = 0; i < s.length; i++) {
+    let bs = 0; for (let k = i - 1; k >= 0 && s[k] === '\\'; k--) bs++;
+    if (bs % 2) continue;
+    if ((s[i] === '$' || s[i] === '<' || s[i] === '>') && s[i + 1] === '(') {
+      let depth = 0, j = i + 1, quote;
+      for (; j < s.length; j++) {
+        const ch = s[j];
+        if (quote) { if (ch === quote) quote = undefined; else if (ch === '\\' && quote === '"') j++; continue; }
+        if (ch === "'" || ch === '"') { quote = ch; continue; }
+        if (ch === '\\') { j++; continue; }
+        if (ch === '(') depth++; else if (ch === ')' && --depth === 0) break;
+      }
+      out.push(s.slice(i + 2, j));
+      i = j;
+    } else if (s[i] === '`') {
+      let j = i + 1;
+      for (; j < s.length && s[j] !== '`'; j++) if (s[j] === '\\') j++;
+      out.push(s.slice(i + 1, j));
+      i = j;
+    }
+  }
+  return out.filter(c => c.trim());
+}
 // Splits a raw command into segments with their own redirects. Heredoc bodies are
 // excluded from segment text; quoted operators never split or redirect.
 export function scanShell(command) {
@@ -269,7 +297,7 @@ export function scanShell(command) {
       i++;
       // Consume pending heredoc bodies after the line that introduced them.
       while (heredocs.length) {
-        const { delimiter, stripTabs, redirect } = heredocs.shift();
+        const { delimiter, stripTabs, redirect, expands } = heredocs.shift();
         const body = [];
         for (;;) {
           if (i >= command.length) break;
@@ -283,6 +311,8 @@ export function scanShell(command) {
         }
         // Kept for checks that must see what a shell or ssh reads from the heredoc (full-auto).
         if (redirect) redirect.body = body.join('\n');
+        // 0.4.8 (H5): an unquoted delimiter expands $(...) and backticks in the body.
+        if (expands) for (const inner of expansionCommands(body.join('\n'))) { nested = true; for (const seg of scanShell(inner).segments) segments.push({ ...seg, sub: true }); }
       }
       open(i); continue;
     }
@@ -311,10 +341,12 @@ export function scanShell(command) {
       current.parts.push(raw);
       if (op === '<<' || op === '<<-') {
         const heredoc = { op, target: undefined, heredoc: true };
-        heredocs.push({ delimiter: word.value, stripTabs: op === '<<-', redirect: heredoc });
+        heredocs.push({ delimiter: word.value, stripTabs: op === '<<-', redirect: heredoc, expands: !word.quoted });
         current.redirects.push(heredoc);
       } else if (op === '<<<') {
         current.redirects.push({ op, target: undefined, herestring: true, body: word.value });
+        // 0.4.8 (H5): the here-string word is expanded like any word (single-quoted parts stay literal).
+        for (const inner of expansionCommands(command.slice(j, word.end).replace(/'[^']*'/g, m => ' '.repeat(m.length)))) { nested = true; for (const seg of scanShell(inner).segments) segments.push({ ...seg, sub: true }); }
       } else if ((op === '>&' || op === '<&') && /^(\d+-?|-)$/.test(word.value)) {
         current.redirects.push({ op, target: undefined, fd: word.value });
       } else {
