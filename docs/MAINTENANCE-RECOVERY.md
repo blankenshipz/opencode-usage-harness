@@ -77,11 +77,17 @@ harness-manage deploy 0.4.0 --dry-run --restart     # verify, print the plan, ch
      `state_dir` (from `workrelay-bridge.json`, default `<root>/workrelay-state`)
      must be 0700 too, when they exist. At 0755 the gateway reports "Managed
      control unavailable or denied" (the Dec 2 restore reset them as well).
+     Since 0.4.7 only an absolute `state_dir` is used (a relative one falls back
+     to `<root>/workrelay-state`), and the capability file named by
+     `managed_supervisor_file` in the bridge config, when present, must be a
+     regular file owned by you with no group/other bits (fix: `chmod 600`).
    - `<root>/gateway/mcp.json` must be a regular file owned by you with no group
      or other bits (fix: `chmod 600`).
    - Ancestors of those paths (as written and resolved) need only be owned by you
      or root and not group/other-writable (`chmod go-w`); a symlinked ancestor
-     must be owned by root. This is the gateway's own rule, not 0700.
+     must be owned by root. This is the gateway's own rule, not 0700. Since
+     0.4.7 `<root>` and the gateway's parent are walked as ancestors too, so a
+     symlinked `<root>` not owned by root is refused, as the gateway does.
    The Dec 2 box restore reset these to 0755 and the gateway stayed down for days.
    A problem exits 7, names each path and prints the fix. The check only uses
    `stat`/`lstat`: it never changes a mode and never opens a file under these
@@ -90,7 +96,13 @@ harness-manage deploy 0.4.0 --dry-run --restart     # verify, print the plan, ch
 1. Idle check: no pending permission asks (`opencode api GET /api/permission/request`
    per project, JSON parsed; since 0.4.5 only after `opencode service status`
    reports the service running, because `opencode api` starts a stopped service.
-   A stopped service counts as having no pending asks) and no busy sessions (read-only `session_v2` query on
+   A stopped service counts as having no pending asks. Since 0.4.7 the status is
+   three-state: exit 0 with `stopped` is stopped, exit 0 with the service URL is
+   running, and anything else (exit 127 when `opencode` is not on the clean `PATH`,
+   124 timeout, 125 `cd` failed, other output) fails closed: deploy refuses with
+   exit 3, "idle state unknown ... could not determine opencode service status",
+   before switching or restarting. The same applies when pending asks or the
+   session database cannot be read) and no busy sessions (read-only `session_v2` query on
    `<root>/xdg/data/opencode/opencode.db`). When busy it exits 3 and names what
    is busy; `--wait SECONDS` polls every 15 s first. `--force` skips the refusal.
    The check is repeated inside the prefix lock right before the switch and
@@ -137,18 +149,27 @@ harness-manage deploy 0.4.0 --dry-run --restart     # verify, print the plan, ch
    runs `opencode service status`; if the service is not running the warm check
    is skipped (it would start the service) and deploy exits 4 with a hint to use
    `--restart`.
-8. Resume hook: by default `python3 -m workrelay.cli --config <bridge>
+8. Resume hook, only after `--restart` (since 0.4.7; without `--restart` nothing
+   was interrupted and it is skipped): by default `python3 -m workrelay.cli --config <bridge>
    resume-interrupted --owner <owner> --restart-id deploy-<stamp>-<release>
    --all-interrupted` (owner: `--resume-owner` or `authorized_owner` in the bridge
-   config; `PYTHONPATH=<workrelay>/src`). It runs only if its `--help` succeeds.
+   config; `PYTHONPATH=<workrelay>/src`; needs workrelay 0.6.0). It runs only if its
+   `--help` succeeds.
    `--resume-command` or `$HARNESS_DEPLOY_RESUME_COMMAND` override it; `""` disables.
-   It runs after step 7, so since 0.4.3, on a successful warm check, the service
-   has answered `/api/plugin` before the hook starts. The hook also runs when
-   step 7 ends in exit 4 (including when the service never answered), as in 0.4.2;
-   in that case re-run it by hand once the service is up. The 0.4.1 hook exit 2 (a workrelay `BridgeError`) was
-   most likely the same "service not up yet" cause. The hook itself is unchanged
-   and is not retried; re-run it by hand with the same `--restart-id` if needed
-   (it is idempotent per root).
+   It runs after step 7, so on a successful warm check the service has answered
+   `/api/plugin` before the hook starts. It also runs when step 7 ends in exit 4.
+   Since 0.4.7 a failure is no longer swallowed: deploy prints the meaning on
+   stderr and exits 6 ("deployed, resume hook failed"; the switch and restart stay
+   in place). workrelay exit codes: 2 error before any root ran, 3 scope denied
+   (`SCOPE_DENIED`: the guarded transport refused the resume scope), 4 service
+   unavailable (`SERVICE_UNAVAILABLE`), 5 partial (some roots not resumed). A
+   `--help` failure (workrelay missing or older than 0.6.0) also exits 6. Only the
+   per-status row counts are printed, never session IDs. Re-run the printed
+   command by hand with the same `--restart-id` (idempotent per root).
+   Correction: the 0.4.1/0.4.3 hook exit 2 was not "service not up yet". Workrelay
+   before 0.6.0 refused the child-list request (`GET /api/session?parentID=...`)
+   in its guarded transport as soon as one owned root existed (Fable dec6 M1);
+   workrelay 0.6.0 allows the scoped resume requests.
 
 `<root>` defaults to the parent of the prefix; commands run with `<root>/env.sh`
 sourced and their output is never printed. Projects come from `--project` or
@@ -157,9 +178,12 @@ sourced and their output is never printed. Projects come from `--project` or
 With `--force` and no projects the warm check verifies nothing and says so on stderr.
 
 Exit codes: 0 deployed and loaded in every project; 1 error (bad release,
-verification); 3 busy or no projects; 4 a project does not load the release
-after the warm check (not rolled back); 5 configure or restart failed (switch
-restored); 7 gateway directory permissions (nothing changed).
+verification); 3 busy, idle state unknown (since 0.4.7) or no projects; 4 a
+project does not load the release after the warm check (not rolled back; takes
+precedence over 6); 5 configure or restart failed (switch restored); 6 deployed
+and loaded, but the post-restart resume hook failed or was unavailable (since
+0.4.7; nothing reverted, re-run the printed hook command); 7 gateway
+permissions (nothing changed).
 
 ### Live rollback
 

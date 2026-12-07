@@ -31,11 +31,12 @@ class FakeRunner:
     `never_up=True` keeps it down for good; `stale_reports` answers JSON without the release path that many times
     (an int counts across all projects, a dict {project: n} counts per project)."""
     def __init__(self, release="0.4.0", resume_available=False, fail_on=None, plugin_down=(), never_up=False, stale_reports=0,
-                 service_down=False, plugin_body=None):
+                 service_down=False, plugin_body=None, status_reply=None, resume_reply=(0, "[]")):
         self.calls, self.release, self.resume_available, self.fail_on = [], release, resume_available, fail_on
         self.plugin_down, self.never_up, self.stale_reports = list(plugin_down), never_up, stale_reports
         self.service_down, self.plugin_body = service_down, plugin_body
         self.plugin_calls, self.cwds = 0, []
+        self.status_reply, self.resume_reply = status_reply, resume_reply
 
     def __call__(self, argv, cwd=None, timeout=60):
         self.calls.append(list(argv))
@@ -43,7 +44,10 @@ class FakeRunner:
         if self.fail_on and self.fail_on in " ".join(argv):
             return 1, ""
         if argv[-2:] == ["service", "status"]:
-            return (3, "opencode service: not running") if self.service_down else (0, "opencode service: running (pid 42)")
+            # Real opencode 2.0.30 output (Fable L1): exit 0 with "stopped" or the service URL.
+            if self.status_reply is not None:
+                return self.status_reply
+            return (0, "stopped\n") if self.service_down else (0, "http://127.0.0.1:4096\n")
         if "/api/plugin" in argv and self.plugin_body is not None:
             self.plugin_calls += 1
             return 0, self.plugin_body
@@ -53,16 +57,20 @@ class FakeRunner:
                 return 1, "connection refused"
             if self.plugin_down:
                 return self.plugin_down.pop(0)
-            stale = self.stale_reports.get(cwd, 0) if isinstance(self.stale_reports, dict) else self.stale_reports
+            # The project comes from the x-opencode-directory header (calls run with cwd=<root>, Fable L5).
+            project = next((a.split(":", 1)[1] for a in argv if a.startswith("x-opencode-directory:")), cwd)
+            stale = self.stale_reports.get(project, 0) if isinstance(self.stale_reports, dict) else self.stale_reports
             if stale:  # up, but still reporting the previous release's plugins
                 if isinstance(self.stale_reports, dict):
-                    self.stale_reports[cwd] -= 1
+                    self.stale_reports[project] -= 1
                 else:
                     self.stale_reports -= 1
                 return 0, '{"id":"x","path":"/p/releases/0.3.9/plugins"}'
             return 0, '{"id":"x","path":"/p/releases/%s/plugins"}' % self.release
         if "--help" in argv:
             return (0 if self.resume_available else 2), ""
+        if "--all-interrupted" in argv or argv[-1:] == ["resume"]:
+            return self.resume_reply
         return 0, ""
 
 
@@ -251,10 +259,66 @@ class DeployTests(unittest.TestCase):
         self.assertTrue(any(c.endswith("wr resume") for c in flat))
         self.assertIn("resume hook exit 0", out)
 
-    def test_resume_hook_absent_is_skipped(self):
-        code, out, err, _ = self.run_deploy(lambda: {"busy": 0}, resume_command="wr resume")
+    def test_resume_hook_skipped_without_restart(self):
+        runner = FakeRunner(resume_available=True)
+        code, out, err, _ = self.run_deploy(lambda: {"busy": 0}, resume_command="wr resume", runner=runner)
         self.assertEqual(code, 0, err)
-        self.assertIn("resume hook unavailable", out)
+        self.assertIn("resume hook skipped: nothing was restarted", out)
+        self.assertFalse(any("wr" in c for c in runner.calls))
+
+    # --- 0.4.7 resume hook result (Fable dec6 M1) ----------------------------------------
+    def test_resume_hook_absent_after_restart_exits_6(self):
+        code, out, err, _ = self.run_deploy(lambda: {"busy": 0}, resume_command="wr resume", restart=True)
+        self.assertEqual(code, INSTALL.DEPLOY_RESUME_FAILED_EXIT)
+        self.assertEqual(code, 6)
+        self.assertIn("resume hook unavailable", err)
+        self.assertNotIn("\ndeployed 0.4.0\n", "\n" + out)
+        self.assertIn("deployed 0.4.0, but the resume hook failed (exit 6)", err)
+        self.assertEqual(os.readlink(self.prefix / "current"), str(self.prefix / "releases/0.4.0"), "not rolled back")
+
+    def test_resume_hook_exit_codes_are_explained_and_fail_the_deploy(self):
+        rows = json.dumps([{"session": "ses_secret_a", "kind": "managed", "status": "resumed"},
+                           {"session": "ses_secret_b", "kind": "legacy", "status": "scope_denied", "denial_code": "x"}])
+        for exit_code, meaning in ((2, "error before any root ran"), (3, "scope denied"), (4, "service unavailable"), (5, "partial")):
+            runner = FakeRunner(resume_available=True, resume_reply=(exit_code, rows))
+            code, out, err, _ = self.run_deploy(lambda: {"busy": 0}, restart=True, runner=runner, resume_command="wr resume")
+            self.assertEqual(code, 6, (exit_code, err))
+            self.assertIn("resume hook failed: exit %d = %s" % (exit_code, meaning), err)
+            self.assertIn("1 resumed, 1 scope_denied", err)
+            self.assertIn("Re-run with the same restart id", err)
+            self.assertNotIn("ses_secret", out + err)
+
+    def test_resume_hook_success_after_restart_exits_0_and_warm_failure_wins(self):
+        rows = json.dumps([{"session": "s", "kind": "managed", "status": "no_interrupted_children"}])
+        runner = FakeRunner(resume_available=True, resume_reply=(0, rows))
+        code, out, err, _ = self.run_deploy(lambda: {"busy": 0}, restart=True, runner=runner, resume_command="wr resume")
+        self.assertEqual(code, 0, err)
+        self.assertIn("resume hook exit 0 (1 no_interrupted_children)", out)
+        # A release that is not loaded (exit 4) is reported before a failed hook.
+        runner = FakeRunner(resume_available=True, resume_reply=(4, "[]"), never_up=True)
+        code, out, err, _ = self.run_deploy(lambda: {"busy": 0}, restart=True, runner=runner, resume_command="wr resume")
+        self.assertEqual(code, 4)
+        self.assertIn("resume hook failed: exit 4 = service unavailable", err)
+
+    def test_resume_hook_disabled_or_no_owner_does_not_fail(self):
+        code, out, err, _ = self.run_deploy(lambda: {"busy": 0}, restart=True, resume_command="")
+        self.assertEqual(code, 0, err)
+        self.assertIn("resume hook disabled", out)
+        code, out, err, _ = self.run_deploy(lambda: {"busy": 0}, restart=True, resume_command=None)
+        self.assertEqual(code, 0, err)
+        self.assertIn("no workrelay owner", out)
+
+    def test_rollback_reports_resume_failure(self):
+        os.symlink(self.prefix / "releases/0.3.9", self.prefix / "previous")
+        os.unlink(self.prefix / "current")
+        os.symlink(self.prefix / "releases/0.4.0", self.prefix / "current")
+        out, err = io.StringIO(), io.StringIO()
+        runner = FakeRunner(release="0.3.9", resume_available=True, resume_reply=(3, "[]"))
+        with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
+            code = INSTALL.rollback(self.prefix, args(project=[self.project], restart=True, resume_command="wr resume"),
+                                    probe=lambda: {"busy": 0}, runner=runner, sleep=lambda s: None, clock=lambda: 0)
+        self.assertEqual(code, 6, err.getvalue())
+        self.assertIn("resume hook failed (exit 6)", err.getvalue())
 
     def test_dry_run_changes_nothing(self):
         code, out, err, _ = self.run_deploy(lambda: self.fail("probe must not run"), dry_run=True, restart=True)
@@ -333,7 +397,7 @@ class DeployTests(unittest.TestCase):
         (self.root / "workrelay/src/workrelay").mkdir(parents=True)
         self.bridge.write_text(json.dumps({"guard_entry": "old", "authorized_owner": "owner1"}))
         runner = FakeRunner(resume_available=True)
-        code, out, err, _ = self.run_deploy(lambda: {"busy": 0}, resume_command=None, runner=runner)
+        code, out, err, _ = self.run_deploy(lambda: {"busy": 0}, resume_command=None, runner=runner, restart=True)
         self.assertEqual(code, 0, err)
         flat = self.flat(runner)
         self.assertTrue(any(c.endswith("workrelay.cli --config %s resume-interrupted --help" % self.bridge) for c in flat))
@@ -373,6 +437,109 @@ class DeployTests(unittest.TestCase):
         os.chmod(gateway / "mcp.json", 0o600)
         os.chmod(gateway, mode)
         return gateway
+
+    # --- 0.4.7 Fable 0.4.5 review: idle gate fails closed (M1), preflight Lows (L2, L3, L6) ---
+    def test_failing_service_status_refuses_deploy(self):
+        (self.root / "xdg/data/opencode").mkdir(parents=True)
+        import sqlite3
+        db = sqlite3.connect(self.root / "xdg/data/opencode/opencode.db")
+        db.execute("create table session_v2 (time_archived, time_idle, time_updated)")
+        db.commit()
+        db.close()
+        for reply in ((127, ""), (124, ""), (125, ""), (1, "error"), (0, "something else\n"), (0, "")):
+            runner = FakeRunner(status_reply=reply)
+            out, err = io.StringIO(), io.StringIO()
+            with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
+                code = INSTALL.deploy(self.prefix, args(project=[self.project], restart=True), runner=runner,
+                                      sleep=lambda s: None, clock=lambda: 0)
+            self.assertEqual(code, INSTALL.DEPLOY_BUSY_EXIT, (reply, err.getvalue()))
+            self.assertIn("idle state unknown", err.getvalue())
+            self.assertIn("could not determine opencode service status", err.getvalue())
+            self.assertIn("exit %d" % reply[0], err.getvalue())
+            self.assertFalse(any("api" in c or c[-1] in ("stop", "start") for c in runner.calls), reply)
+            self.assertEqual(os.readlink(self.prefix / "current"), str(self.prefix / "releases/0.3.9"))
+        # Real 2.0.30 output: "stopped" is idle (no pending asks, API not called), a URL is running.
+        context = INSTALL.DeployContext(self.prefix, args(project=[self.project]))
+        self.assertEqual(INSTALL.service_status(context, FakeRunner(status_reply=(0, "stopped\n"))), "stopped")
+        self.assertEqual(INSTALL.service_status(context, FakeRunner(status_reply=(0, "http://127.0.0.1:4096\n"))), "running")
+        with self.assertRaises(INSTALL.InstallError):
+            INSTALL.default_probe(context, FakeRunner(status_reply=(127, "")))
+        # --force still overrides, as for any busy result.
+        out, err = io.StringIO(), io.StringIO()
+        with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
+            code = INSTALL.deploy(self.prefix, args(project=[self.project], force=True), runner=FakeRunner(status_reply=(0, "http://x")),
+                                  probe=lambda: (_ for _ in ()).throw(INSTALL.InstallError("could not determine opencode service status (exit 127)")),
+                                  sleep=lambda s: None, clock=lambda: 0)
+        self.assertEqual(code, 0, err.getvalue())
+
+    def test_warm_check_with_unknown_status_does_not_call_api(self):
+        runner = FakeRunner(status_reply=(127, ""))
+        code, out, err, _ = self.run_deploy(lambda: {"busy": 0}, runner=runner)
+        self.assertEqual(code, 4)
+        self.assertIn("could not determine opencode service status", err)
+        self.assertFalse(any("api" in c for c in runner.calls))
+
+    def test_api_calls_run_from_root(self):
+        runner = FakeRunner()
+        code, out, err, _ = self.run_deploy(lambda: {"busy": 0}, runner=runner)
+        self.assertEqual(code, 0, err)
+        api = [cwd for c, cwd in zip(runner.calls, runner.cwds) if "api" in c]
+        self.assertTrue(api)
+        self.assertEqual(set(api), {str(self.root)})
+
+    def test_symlinked_root_owned_by_user_is_refused(self):
+        real = self.root / "real-root"
+        real.mkdir(mode=0o700)
+        os.symlink(real, self.root / "link-root")
+        (real / "gateway").mkdir(mode=0o700)
+        for part in ("issuer", "secrets"):
+            (real / "gateway" / part).mkdir(mode=0o700)
+        (real / "gateway/mcp.json").write_text("{}")
+        os.chmod(real / "gateway/mcp.json", 0o600)
+        context = INSTALL.DeployContext(self.prefix, args(project=[self.project], root=str(self.root / "link-root")))
+        problems = INSTALL.gateway_permission_problems(context)
+        self.assertTrue(any("link-root: ancestor is a symlink not owned by root" in line for line in problems), problems)
+
+    def test_managed_capability_file_mode_is_checked(self):
+        gateway = self.gateway()
+        (gateway / "managed").mkdir(mode=0o700)
+        capability = gateway / "managed" / "capability.json"
+        capability.write_text("do-not-print")
+        os.chmod(capability, 0o644)
+        self.bridge.write_text(json.dumps({"guard_entry": "old", "managed_supervisor_file": str(capability)}))
+        code, out, err, runner = self.run_deploy(lambda: {"busy": 0}, dry_run=True)
+        self.assertEqual(code, INSTALL.DEPLOY_PREFLIGHT_EXIT)
+        self.assertIn("%s: mode 0644" % capability, err)
+        self.assertIn("chmod 600 %s" % capability, err)
+        self.assertNotIn("do-not-print", out + err)
+        self.assertEqual(capability.stat().st_mode & 0o777, 0o644)
+        os.chmod(capability, 0o600)
+        code, out, err, _ = self.run_deploy(lambda: {"busy": 0}, dry_run=True)
+        self.assertEqual(code, 0, err)
+        capability.unlink()  # optional: a missing capability is the gateway's own report
+        code, out, err, _ = self.run_deploy(lambda: {"busy": 0}, dry_run=True)
+        self.assertEqual(code, 0, err)
+
+    def test_ancestor_walk_reaches_filesystem_root_without_floor(self):
+        gateway = self.gateway()
+        context = INSTALL.DeployContext(self.prefix, args(project=[self.project]))
+        real_lstat, seen = os.lstat, []
+        outside = {"mode": 0o40755}
+
+        def fake_lstat(path):
+            path = Path(path)
+            seen.append(path)
+            if path == self.root or self.root in path.parents:
+                return real_lstat(path)
+            return os.stat_result((outside["mode"], 0, 0, 1, 0, 0, 0, 0, 0, 0))
+
+        with mock.patch.object(INSTALL, "ANCESTOR_FLOOR", None), mock.patch("os.lstat", side_effect=fake_lstat):
+            self.assertEqual(INSTALL.gateway_permission_problems(context), [])
+            self.assertIn(Path("/"), seen)
+            outside["mode"] = 0o40777
+            problems = INSTALL.gateway_permission_problems(context)
+        self.assertTrue(any(line.startswith("/: ancestor mode 0777") for line in problems), problems)
+        self.assertTrue(any(line.startswith("%s: ancestor mode 0777" % self.root.parent) for line in problems), problems)
 
     def test_gateway_dirs_0755_refuse_deploy_and_dry_run_naming_each(self):
         gateway = self.gateway()
@@ -482,8 +649,9 @@ class DeployTests(unittest.TestCase):
         code, out, err, _ = self.run_deploy(lambda: {"busy": 0}, dry_run=True)
         self.assertEqual(code, INSTALL.DEPLOY_PREFLIGHT_EXIT)
         self.assertIn("%s: mode 0750" % custom, err)
+        # Fable L4: a relative state_dir is ambiguous (workrelay resolves it against its cwd): default used.
         self.bridge.write_text(json.dumps({"guard_entry": "old", "state_dir": "wr/state"}))
-        self.assertEqual(INSTALL.DeployContext(self.prefix, args()).bridge_state, custom)
+        self.assertEqual(INSTALL.DeployContext(self.prefix, args()).bridge_state, self.root / "workrelay-state")
 
     def test_no_gateway_skips_check_even_with_shared_root(self):
         # Fable M2: bridge config but no gateway, <root> 0755 (e.g. ~/.local/share): deploy and rollback proceed.
@@ -642,7 +810,7 @@ class DeployTests(unittest.TestCase):
         self.assertFalse(any("api" in c for c in runner.calls))
         runner = FakeRunner(plugin_body="[]")
         with mock.patch.object(FakeRunner, "__call__", lambda self, argv, cwd=None, timeout=60: (
-                self.calls.append(list(argv)) or ((0, "running") if argv[-1] == "status" else (0, "[]")))):
+                self.calls.append(list(argv)) or ((0, "http://127.0.0.1:4096") if argv[-1] == "status" else (0, "[]")))):
             probe = INSTALL.default_probe(context, runner)
         self.assertEqual(probe["pending"], {self.project: 0})
         self.assertEqual([c[-3:] for c in runner.calls][0], ["opencode", "service", "status"])

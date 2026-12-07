@@ -302,6 +302,17 @@ When counting it:
   writes each outcome once per process.
 - `ask_hard_denied` lines from the auto-permission hook carry `permissionID: null` (the hook
   runs before a permission ID exists) and are told apart by `callID`.
+- Since 0.4.7 every hard deny writes one line in the workrelay 0.6.0 deny-record shape:
+  `event` (`ask_hard_denied` or `ask_timeout_denied`), `denyID`, `callID`, `permissionID`,
+  `sessionID`, `parentSessionID` (child sessions only), `rule`, `action`, `ts` (ISO-8601, same
+  value as `at`) and `source` (`shell_guard`, `auto_permission`, `permission_reevaluate`).
+  `denyID` is the tool `callID` when there is one (so workrelay reports the deny once), else the
+  permission ID, else a stable hash. Shell-guard denies in `execute.before` (force push, outside
+  delete, secret print, and the guard's other refusals) were not logged before 0.4.7 (Fable dec6
+  M3); they now appear with `source: "shell_guard"`, `action: "shell"` and `permissionID: null`.
+  Deny lines never carry command text. The parent session comes from a read-only session listing
+  (`HARNESS_OPENCODE_DB`), cached per process; when it cannot be read the field is omitted.
+  Workrelay reads this file as `session_notify.permission_park_log`.
 
 ## Phase completion and measurement quality
 

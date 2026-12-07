@@ -50,6 +50,8 @@ class Runner:
     def __call__(self, argv, cwd=None, timeout=60):
         if "/api/plugin" in argv:
             return 0, '{"path":"/p/releases/%s/plugins"}' % self.release
+        if argv[-2:] == ["service", "status"]:
+            return 0, "http://127.0.0.1:4096\n"  # real opencode output; anything else fails closed (0.4.7)
         return 0, ""
 
 

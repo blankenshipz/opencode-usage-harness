@@ -12,7 +12,7 @@ import { isSecretPath, markers, scanShell } from './shell-guard.mjs';
 import { realish, fullAutoProjectFor, fullAutoShellCheck, protectedLocation, containsProtected, toolOutputFileRead, defaultFullAutoProject, hardDenyCheck, hardDenyMessage } from './full-auto.mjs';
 import { statePath } from './paths.mjs';
 import { CREDENTIAL_DIRS, credentialDirOf, credentialFileIsPublic } from './credential-dirs.mjs';
-import { parkLogger } from './park-yield.mjs';
+import { createDenyLogger } from './deny-records.mjs';
 
 export const LISTABLE_DIRS = ['/opt', '/snap/bin', '/bin', '/sbin', '/usr/bin', '/usr/local/bin'];
 // 0.3.3: a real background job only (`cmd &`, nohup/setsid/disown, `$!`); `&&` and `2>&1` are not.
@@ -178,7 +178,7 @@ export function autoPermissionLogger({ file = statePath('telemetry', 'auto-permi
   };
 }
 
-export async function installAutoPermission(ctx, { log = autoPermissionLogger(), now = () => Date.now(), home = os.homedir(), realpath = fs.realpathSync, fullAutoProjects, defaultFullAuto = true, hardDenyLog = ctx?.location?.directory ? parkLogger() : () => {} } = {}) {
+export async function installAutoPermission(ctx, { log = autoPermissionLogger(), now = () => Date.now(), home = os.homedir(), realpath = fs.realpathSync, fullAutoProjects, defaultFullAuto = true, hardDenyLog = ctx?.location?.directory ? createDenyLogger() : () => {} } = {}) {
   const permission = ctx?.permission;
   if (typeof permission?.hook !== 'function') return { stop() {} };
   const calls = new Map(); // `${sessionID}\0${callID}` -> {tool, input}
@@ -207,7 +207,8 @@ export async function installAutoPermission(ctx, { log = autoPermissionLogger(),
       // r40 M4: full-auto hard deny, immediately and without a pending ask.
       event.effect = 'deny';
       if (verdict.message) event.message = verdict.message;
-      hardDenyLog({ at: new Date(now()).toISOString(), event: 'ask_hard_denied', sessionID: event.sessionID, permissionID: event.id ?? null, callID: event.source?.id ?? null, rule: verdict.reason, action: event.action, source: 'auto_permission' });
+      // 0.4.7: denyID = the tool callID (workrelay 0.6.0 deny record); permissionID unchanged.
+      try { void Promise.resolve(hardDenyLog({ ts: now(), event: 'ask_hard_denied', sessionID: event.sessionID, permissionID: event.id ?? null, callID: event.source?.id ?? null, rule: verdict.reason, action: event.action, source: 'auto_permission' })).catch(() => {}); } catch { /* logging never affects the deny */ }
     }
   });
   return { stop() { calls.clear(); } };

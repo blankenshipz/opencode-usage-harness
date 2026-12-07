@@ -16,6 +16,7 @@
 
 import { execFile } from 'node:child_process';
 import { recordGuardDecision } from './permission-reevaluate.mjs'; // runtime-only use; safe ESM cycle
+import { createDenyLogger } from './deny-records.mjs';
 import os from 'node:os';
 import path from 'node:path';
 import { fullAutoProjectFor, defaultFullAutoProject, fullAutoShellCheck, rememberFullAuto, downgradeFullAutoShell, pathResourcesInside, PATH_ACTIONS, realish, shellSecretReasons, hardDenyReasons, hardDenyCheck, hardDenyMessage } from './full-auto.mjs';
@@ -771,8 +772,14 @@ export const downgradeVerifiedCommit = downgradeVerifiedShell;
 
 const listData = value => Array.isArray(value) ? value : Array.isArray(value?.data) ? value.data : [];
 
-export async function installShellGuard(ctx, { tools = ['shell', 'bash'], fullAutoProjects, defaultFullAuto = true, ...options } = {}) {
+export async function installShellGuard(ctx, { tools = ['shell', 'bash'], fullAutoProjects, defaultFullAuto = true, denyLog = ctx?.location?.directory ? createDenyLogger() : () => {}, ...options } = {}) {
   if (typeof ctx?.tool?.hook !== 'function') return;
+  // 0.4.7 (Fable dec6 M3): every guard deny writes one ask_hard_denied park-log record (denyID = the
+  // tool callID, parentSessionID for child sessions, no command text), then throws as before.
+  const deny = (event, rule, message) => {
+    try { void Promise.resolve(denyLog({ event: 'ask_hard_denied', sessionID: event.sessionID, callID: event.id, permissionID: null, rule, action: 'shell', source: 'shell_guard', ts: Date.now() })).catch(() => {}); } catch { /* never affects the deny */ }
+    throw new Error(message);
+  };
   // 0.4.0: unlisted projects get the auto-approve fallback (defaultFullAuto:false keeps the legacy path for tests).
   const fullAutoProject = directory => fullAutoProjectFor(directory, ...(fullAutoProjects ? [fullAutoProjects()] : [])) ?? (defaultFullAuto ? defaultFullAutoProject(directory) : undefined);
   const permission = ctx.permission;
@@ -817,7 +824,7 @@ export async function installShellGuard(ctx, { tools = ['shell', 'bash'], fullAu
       // Full-auto: no branch gating and no ask-rule re-checks; only the still-dangerous forms ask.
       const fullAuto = analyzeShellCommand(command, rules, { fullAuto: true });
       const reasons = [...fullAuto.reasons, ...fullAutoShellCheck(command, base, project)];
-      if (fullAuto.action === 'deny') throw new Error(`Harness shell guard denied this command: ${reasons.join('; ')}. Split it into separate commands or use the edit/write tools.`);
+      if (fullAuto.action === 'deny') deny(event, 'shell_guard_deny', `Harness shell guard denied this command: ${reasons.join('; ')}. Split it into separate commands or use the edit/write tools.`);
       // 0.4.0 auto-approve: classify on the parsed command (structured rules from the source sites).
       let hard = hardDenyCheck(command, base, project);
       let amendOk = false;
@@ -829,7 +836,7 @@ export async function installShellGuard(ctx, { tools = ['shell', 'bash'], fullAu
           if (amend.ok) { hard = withoutAmend; amendOk = true; } else hard.push(...amend.reasons.map(reason => ({ rule: 'history', reason })));
         }
       }
-      if (hard.length) { recordGuardDecision(event.sessionID, event.id, { verified: false }); throw new Error(`Harness shell guard: ${hardDenyMessage(hard, command)}`); }
+      if (hard.length) { recordGuardDecision(event.sessionID, event.id, { verified: false }); deny(event, [...new Set(hard.map(h => h.rule ?? 'hard_deny'))].join('+'), `Harness shell guard: ${hardDenyMessage(hard, command)}`); }
       // 4.3: one decision per call; a native ask for this same call is answered once by permission-reevaluate.
       recordGuardDecision(event.sessionID, event.id, { verified: true });
       if (canAsk) rememberFullAuto(event, { amendOk });
@@ -853,8 +860,8 @@ export async function installShellGuard(ctx, { tools = ['shell', 'bash'], fullAu
     }
     if (result.action === 'allow') return;
     const reason = result.reasons.join('; ');
-    if (result.action === 'deny') throw new Error(`Harness shell guard denied this command: ${reason}. Split it into separate commands or use the edit/write tools.`);
-    if (!canAsk) throw new Error(`Harness shell guard blocked this command because approval cannot be requested here: ${reason}. Use the edit/write tools for files, or run commands without redirects to secret-looking paths.`);
+    if (result.action === 'deny') deny(event, 'shell_guard_deny', `Harness shell guard denied this command: ${reason}. Split it into separate commands or use the edit/write tools.`);
+    if (!canAsk) deny(event, 'approval_unavailable', `Harness shell guard blocked this command because approval cannot be requested here: ${reason}. Use the edit/write tools for files, or run commands without redirects to secret-looking paths.`);
     await permission.assert({
       sessionID: event.sessionID, agent: event.agent, action: 'shell', resources: [command], save: [],
       metadata: { [GUARD_MARKER]: reason }, source: { type: 'tool', messageID: event.messageID, id: event.id },

@@ -13,7 +13,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { statePath } from './paths.mjs';
 import { PROBE_TOOL } from './read-scope.mjs';
-import { parkLogger } from './park-yield.mjs';
+import { createDenyLogger } from './deny-records.mjs';
 
 // r40 H7: a guard-verified call's native ask is answered "once" only when it is the shell/bash
 // permission itself and names nothing secret. external_directory asks and *.env* / *secret* /
@@ -144,7 +144,7 @@ export async function installPermissionReevaluation(ctx, { delays = [1500, 6000]
   store = ctx?.location?.directory ? pendingStore(ctx.location.directory) : undefined,
   log = ctx?.location?.directory ? reevaluationLogger() : () => {}, now = () => Date.now(),
   sweep = store?.root ? () => sweepEmptyPending({ root: store.root }) : undefined,
-  hardDenyLog = ctx?.location?.directory ? parkLogger() : () => {} } = {}) {
+  hardDenyLog = ctx?.location?.directory ? createDenyLogger() : () => {} } = {}) {
   const permission = ctx?.permission;
   if (typeof ctx?.event?.subscribe !== 'function' || typeof permission?.hook !== 'function' || typeof permission?.assert !== 'function' ||
       typeof permission?.list !== 'function' || typeof permission?.reply !== 'function') return { stop() {}, recheck: async () => [] };
@@ -252,7 +252,7 @@ export async function installPermissionReevaluation(ctx, { delays = [1500, 6000]
                 await permission.reply({ sessionID: data.sessionID, requestID: data.id, decision: 'reject', message: guardHardDenyMessage(disposition.rule) });
                 const at = new Date(now()).toISOString();
                 log({ at, trigger: 'guard_decided', sessionID: data.sessionID, requestID: data.id, action: data.action, outcome: 'hard_denied', rule: disposition.rule });
-                hardDenyLog({ at, event: 'ask_hard_denied', sessionID: data.sessionID, permissionID: data.id, rule: disposition.rule, action: data.action ?? data.permission ?? null, source: 'permission_reevaluate' });
+                try { void Promise.resolve(hardDenyLog({ ts: at, event: 'ask_hard_denied', sessionID: data.sessionID, permissionID: data.id, callID: data.source?.id ?? null, rule: disposition.rule, action: data.action ?? data.permission ?? null, source: 'permission_reevaluate' })).catch(() => {}); } catch { /* logging never affects the reply */ }
                 continue;
               } catch { /* fall through: track it like any other pending ask */ }
             }

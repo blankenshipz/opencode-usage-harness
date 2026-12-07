@@ -108,10 +108,10 @@ export function createParkMonitor({ now = Date.now, notifyAfter = NOTIFY_AFTER_M
     }
   };
   return {
-    asked({ id, sessionID, action, summary, since = now(), directory }) {
+    asked({ id, sessionID, action, summary, since = now(), directory, callID }) {
       if (!id || !sessionID || asks.has(id)) return;
       if (asks.size >= 4096) asks.delete(asks.keys().next().value);
-      asks.set(id, { sessionID, action, ...(summary ? { summary } : {}), ...(directory ? { directory } : {}), since, stalled: false, parked: false });
+      asks.set(id, { sessionID, action, ...(summary ? { summary } : {}), ...(directory ? { directory } : {}), ...(callID ? { callID } : {}), since, stalled: false, parked: false });
       sync();
     },
     replied(id) { if (asks.delete(id)) sync(); },
@@ -149,8 +149,10 @@ export function createParkMonitor({ now = Date.now, notifyAfter = NOTIFY_AFTER_M
           const message = askTimeoutMessage(base);
           let denied = false;
           try { await deny({ sessionID: ask.sessionID, requestID: id, message }); denied = true; } catch { /* retried on the next tick */ }
-          const record = { at: new Date(at).toISOString(), event: denied ? 'ask_timeout_denied' : 'ask_timeout_reply_failed', outcome: denied ? 'ask_timeout_denied' : 'ask_timeout_reply_failed',
-            ...base, permissionID: id, rule: 'ask_timeout', ...(ask.failures ? { attempt: ask.failures + 1 } : {}) };
+          // 0.4.7: workrelay 0.6.0 deny-record fields (denyID, callID, ts) alongside the existing ones.
+          const stamp = new Date(at).toISOString();
+          const record = { at: stamp, ts: stamp, event: denied ? 'ask_timeout_denied' : 'ask_timeout_reply_failed', outcome: denied ? 'ask_timeout_denied' : 'ask_timeout_reply_failed',
+            ...base, denyID: id, callID: ask.callID ?? null, permissionID: id, rule: 'ask_timeout', ...(ask.failures ? { attempt: ask.failures + 1 } : {}) };
           if (denied) { ask.timedOut = true; asks.delete(id); }
           else ask.failures = (ask.failures ?? 0) + 1;
           // Log the first failure and the success, not one failure line per tick.
@@ -192,7 +194,7 @@ export function installParkYield(ctx, { monitor = parkMonitor, tickMs = PARK_TIC
       for (const data of requests) {
         if (!data?.id || !data?.sessionID) continue;
         const created = Number(data.time?.created ?? data.createdAt);
-        monitor.asked({ id: data.id, sessionID: data.sessionID, action: data.action ?? data.permission, summary: askSummary(data), directory,
+        monitor.asked({ id: data.id, sessionID: data.sessionID, action: data.action ?? data.permission, summary: askSummary(data), directory, callID: data.source?.id,
           ...(Number.isFinite(created) && created > 0 ? { since: created } : {}) });
       }
     }
@@ -205,7 +207,7 @@ export function installParkYield(ctx, { monitor = parkMonitor, tickMs = PARK_TIC
     try {
       for await (const event of ctx.event.subscribe({ signal: controller.signal })) {
         const data = event?.data ?? {};
-        if (event?.type === 'permission.asked' && data.id && data.sessionID) { monitor.asked({ id: data.id, sessionID: data.sessionID, action: data.action ?? data.permission, summary: askSummary(data), directory }); void monitor.tick().catch(() => {}); }
+        if (event?.type === 'permission.asked' && data.id && data.sessionID) { monitor.asked({ id: data.id, sessionID: data.sessionID, action: data.action ?? data.permission, summary: askSummary(data), directory, callID: data.source?.id }); void monitor.tick().catch(() => {}); }
         else if (event?.type === 'permission.replied') monitor.replied(data.requestID ?? data.id);
         // An aborted or deleted session's asks can no longer be answered; never park on them.
         else if (['session.deleted', 'session.execution.interrupted'].includes(event?.type) && (data.sessionID ?? data.id)) monitor.forgetSession(data.sessionID ?? data.id);

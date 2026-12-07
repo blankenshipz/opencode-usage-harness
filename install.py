@@ -522,6 +522,16 @@ DEPLOY_BUSY_EXIT = 3
 DEFAULT_RESUME_COMMAND = "python3 -m workrelay.cli --config <bridge> resume-interrupted --owner <owner> --restart-id <id> --all-interrupted"
 DEPLOY_FAILED_EXIT = 5
 DEPLOY_PREFLIGHT_EXIT = 7
+DEPLOY_RESUME_FAILED_EXIT = 6  # 0.4.7: deployed and loaded, but the post-restart resume hook failed
+# workrelay 0.6.0 `resume-interrupted` exit codes (3 wins over 4, 4 over 5 when rows disagree).
+RESUME_EXIT_MEANINGS = {
+    2: "error before any root ran",
+    3: "scope denied (SCOPE_DENIED: the guarded transport refused the resume scope)",
+    4: "service unavailable (SERVICE_UNAVAILABLE: the OpenCode service did not answer)",
+    5: "partial: some roots were not resumed",
+    124: "timed out or could not be started",
+}
+RESUME_OK_STATUSES = {"resumed", "already_sent", "no_interrupted_children", "not_owned"}
 COMMIT_HOOK_MARKER = "# harness: prepare-commit-msg attribution"
 
 
@@ -545,6 +555,7 @@ class DeployContext:
         self.backups = Path(args.backup_dir).expanduser() if args.backup_dir else self.root / "backups"
         self.config_files = [self.root / "state/config/opencode.json", self.root / "state/config/configure-choices.json", self.bridge, self.gateway / "mcp.json"]
         self.bridge_state = self.bridge_state_dir()
+        self.managed_capability = self.managed_capability_file()
         resume = args.resume_command if args.resume_command is not None else os.environ.get("HARNESS_DEPLOY_RESUME_COMMAND")
         self.resume_default = resume is None
         self.resume_command = shlex.split(resume) if resume else []
@@ -559,8 +570,17 @@ class DeployContext:
             value = None
         if isinstance(value, str) and value:
             path = Path(value).expanduser()
-            return path if path.is_absolute() else self.bridge.parent / path
+            if path.is_absolute():  # Fable L4: workrelay resolves a relative state_dir against its cwd, so
+                return path         # it is ambiguous; only absolute values are used.
         return self.root / "workrelay-state"
+
+    def managed_capability_file(self) -> Path | None:
+        """managed_supervisor_file from the bridge config (absolute paths only, as workrelay requires)."""
+        try:
+            value = json.loads(self.bridge.read_text(encoding="utf-8")).get("managed_supervisor_file")
+        except (OSError, ValueError, AttributeError):
+            return None
+        return Path(value) if isinstance(value, str) and value.startswith("/") else None
 
     def configured_projects(self) -> list[str]:
         """full_auto_projects from the persisted configure choices (state/config)."""
@@ -668,16 +688,24 @@ def count_pending(out: str) -> int:
     return sum(1 for item in data if isinstance(item, dict) and str(item.get("id", "")).startswith("per_"))
 
 
-NOT_RUNNING_RE = re.compile(r"\b(not running|stopped|inactive|not started|no service)\b", re.I)
+def service_status(context: DeployContext, runner=default_runner) -> str:
+    """"running" or "stopped" from `opencode service status`, which never starts the service (0.4.5).
+
+    0.4.7 (Fable M1): three states.  Exit 0 with exactly "stopped" is stopped; exit 0 with a URL is
+    running; anything else (exit 127 off PATH, 124 timeout, 125 cd failed, other output) raises, so an
+    unreadable status never counts as idle.  The output is never printed."""
+    code, out = runner(context.clean_wrapped(["opencode", "service", "status"]), cwd=str(context.root), timeout=30)
+    text = (out or "").strip()
+    if code == 0 and text.lower() == "stopped":
+        return "stopped"
+    if code == 0 and re.match(r"https?://", text):
+        return "running"
+    raise InstallError("could not determine opencode service status (`opencode service status` exit %d%s)"
+                       % (code, ", unrecognized output" if code == 0 else ""))
 
 
 def service_running(context: DeployContext, runner=default_runner) -> bool:
-    """`opencode service status`, which never starts the service (0.4.5).
-
-    Running means exit 0 and no "not running"/"stopped"/"inactive" in the output; anything
-    else (including a status command that fails) counts as not running."""
-    code, out = runner(context.clean_wrapped(["opencode", "service", "status"]), cwd=str(context.root), timeout=30)
-    return code == 0 and not NOT_RUNNING_RE.search(out or "")
+    return service_status(context, runner) == "running"
 
 
 def default_probe(context: DeployContext, runner=default_runner) -> dict[str, object]:
@@ -690,7 +718,7 @@ def default_probe(context: DeployContext, runner=default_runner) -> dict[str, ob
     if not service_running(context, runner):
         return {"pending": {}, "busy": count_busy_sessions(context.db), "service": "not running"}
     for project in context.projects:
-        code, out = runner(context.clean_wrapped(["opencode", "api", "GET", "/api/permission/request", "-H", "x-opencode-directory:%s" % project]), cwd=project, timeout=10)
+        code, out = runner(context.clean_wrapped(["opencode", "api", "GET", "/api/permission/request", "-H", "x-opencode-directory:%s" % project]), cwd=str(context.root), timeout=10)
         if code != 0:
             raise InstallError("could not query pending asks for %s" % project)
         pending[project] = count_pending(out)
@@ -699,6 +727,8 @@ def default_probe(context: DeployContext, runner=default_runner) -> dict[str, ob
 
 def busy_reasons(probe: dict[str, object]) -> list[str]:
     reasons = []
+    if probe.get("unknown"):
+        reasons.append("idle state unknown, refusing to switch or restart (fix it, or --force): %s" % probe["unknown"])
     for project, count in sorted(dict(probe.get("pending") or {}).items()):
         if count:
             reasons.append("%d pending permission ask(s) in %s" % (count, project))
@@ -759,7 +789,10 @@ def deploy_plan(context: DeployContext, release: str, args) -> list[str]:
     if context.workrelay_dir and context.workrelay_ref:
         plan.insert(5, "git -C %s fetch origin; merge --ff-only %s" % (context.workrelay_dir, context.workrelay_ref))
     resume = context.default_resume("<restart-id>") if context.resume_default else context.resume_command
-    plan.append("resume hook: %s" % (" ".join(resume) if resume else "(disabled)"))
+    if not args.restart:
+        plan.append("resume hook: skipped (runs only after --restart)")
+    else:
+        plan.append("resume hook: %s (a failure exits %d)" % (" ".join(resume) if resume else "(disabled)", DEPLOY_RESUME_FAILED_EXIT))
     return plan
 
 
@@ -846,7 +879,12 @@ def warm_and_verify(context: DeployContext, release: Path, runner, sleep=time.sl
                     wait: float = WARM_WAIT_SECONDS, interval: float = WARM_POLL_SECONDS,
                     report_wait: float = WARM_REPORT_SECONDS, check_status: bool = False) -> dict[str, int]:
     loaded: dict[str, int] = {}
-    if check_status and context.projects and not service_running(context, runner):
+    try:
+        stopped = check_status and bool(context.projects) and not service_running(context, runner)
+    except InstallError as error:
+        print("deploy: %s; warm check not run (it could start the service)." % error, file=sys.stderr)
+        return {project: 0 for project in context.projects}
+    if stopped:
         # 0.4.5: without --restart deploy did not start the service, and `opencode api` would
         # auto-start it with this process's environment.  Report instead of starting it.
         print("deploy: opencode service is not running; warm check not run (it would start the service). "
@@ -862,7 +900,7 @@ def warm_and_verify(context: DeployContext, release: Path, runner, sleep=time.sl
 
     for project in context.projects:
         def call() -> tuple[int, str]:
-            return runner(context.clean_wrapped(["opencode", "api", "GET", "/api/plugin", "-H", "x-opencode-directory:%s" % project]), cwd=project, timeout=30)
+            return runner(context.clean_wrapped(["opencode", "api", "GET", "/api/plugin", "-H", "x-opencode-directory:%s" % project]), cwd=str(context.root), timeout=30)
         loaded[project] = 0
         waited = False
         while not plugin_response_ok(*call()):  # the service is not up yet
@@ -888,16 +926,43 @@ def warm_and_verify(context: DeployContext, release: Path, runner, sleep=time.sl
     return loaded
 
 
-def run_resume_hook(context: DeployContext, runner, restart_id: str) -> str:
+def resume_status_counts(out: str) -> str:
+    """"2 resumed, 1 send_failed" from resume-interrupted's JSON rows (statuses only, never session IDs)."""
+    try:
+        rows = json.loads(out or "")
+    except ValueError:
+        return ""
+    if not isinstance(rows, list):
+        return ""
+    counts: dict[str, int] = {}
+    for row in rows:
+        status = row.get("status") if isinstance(row, dict) else None
+        status = status if isinstance(status, str) and re.fullmatch(r"[a-z_]{1,40}", status) else "unknown"
+        counts[status] = counts.get(status, 0) + 1
+    return ", ".join("%d %s" % (n, name) for name, n in sorted(counts.items())) or "no roots"
+
+
+def run_resume_hook(context: DeployContext, runner, restart_id: str, restarted: bool = True) -> tuple[str, bool]:
+    """(message, failed).  0.4.7 (Fable dec6 M1): runs only after --restart, and a failure is reported
+    with the exit meaning instead of being swallowed, so deploy can exit DEPLOY_RESUME_FAILED_EXIT."""
     command = context.default_resume(restart_id) if context.resume_default else context.resume_command
     if not command:
-        return "resume hook disabled" if not context.resume_default else "resume hook skipped: no workrelay owner (set --resume-owner)"
+        return ("resume hook disabled" if not context.resume_default else "resume hook skipped: no workrelay owner (set --resume-owner)"), False
+    if not restarted:
+        return "resume hook skipped: nothing was restarted (no --restart)", False
     help_argv = command[:command.index("--owner")] + ["--help"] if context.resume_default else [*command, "--help"]
     code, _ = runner(context.wrapped(help_argv), cwd=str(context.root), timeout=30)
     if code != 0:
-        return "resume hook unavailable (--help exit %d), skipped" % code
-    code, _ = runner(context.wrapped(command), cwd=str(context.root), timeout=120)
-    return "resume hook exit %d" % code
+        return ("resume hook unavailable (`--help` exit %d): interrupted children were not resumed; re-run by hand: %s"
+                % (code, " ".join(shlex.quote(part) for part in command))), True
+    code, out = runner(context.wrapped(command), cwd=str(context.root), timeout=120)
+    counts = resume_status_counts(out)
+    detail = " (%s)" % counts if counts else ""
+    if code == 0:
+        return "resume hook exit 0%s" % detail, False
+    meaning = RESUME_EXIT_MEANINGS.get(code, "unexpected exit")
+    return ("resume hook failed: exit %d = %s%s; interrupted children may not be resumed. Re-run with the same "
+            "restart id (idempotent): %s" % (code, meaning, detail, " ".join(shlex.quote(part) for part in command))), True
 
 
 def run_configure(context: DeployContext, release: Path, runner) -> int:
@@ -1043,7 +1108,26 @@ def gateway_permission_problems(context: DeployContext) -> list[str]:
             problems.append("%s: owned by uid %d, must be owned by you (uid %d)" % (config, info.st_uid, uid))
         elif mode & 0o077:
             problems.append("%s: mode %04o has group/other bits, must be 0600 (fix: chmod 600 %s)" % (config, mode, shlex.quote(str(config))))
-    problems += ancestor_problems(present, set(present))
+    capability = context.managed_capability
+    if capability is not None:
+        try:
+            info = os.lstat(capability)
+        except FileNotFoundError:
+            info = None  # optional: the gateway reports managed control unavailable on its own
+        except OSError as error:
+            info = None
+            problems.append("%s: cannot stat (%s)" % (capability, error.strerror or error))
+        if info is not None:  # Fable L3: mcp.mjs requires the capability file to be 0600
+            mode = stat.S_IMODE(info.st_mode)
+            if not stat.S_ISREG(info.st_mode):
+                problems.append("%s: managed capability is not a regular file (symlinks are refused)" % capability)
+            elif info.st_uid != uid:
+                problems.append("%s: owned by uid %d, must be owned by you (uid %d)" % (capability, info.st_uid, uid))
+            elif mode & 0o077:
+                problems.append("%s: mode %04o has group/other bits, must be 0600 (fix: chmod 600 %s)" % (capability, mode, shlex.quote(str(capability))))
+    # Fable L2: <root> and the gateway's parent are stat()ed through links above, so the ancestor walk
+    # lstat()s them too (a user-owned symlinked <root> is refused, as mcp.mjs does).
+    problems += ancestor_problems(present, set(present) - {context.root, context.gateway.parent})
     return problems
 
 
@@ -1088,7 +1172,15 @@ def deploy(prefix: Path, args, probe=None, runner=default_runner, sleep=time.sle
         for number, step in enumerate(deploy_plan(context, args.release, args), 1):
             print("%d. %s" % (number, step))
         return 0
-    probe_fn = probe or (lambda: default_probe(context, runner))
+    raw_probe = probe or (lambda: default_probe(context, runner))
+
+    def probe_fn() -> dict[str, object]:
+        # 0.4.7 (Fable M1): a probe that cannot tell (status, pending asks or session DB unreadable)
+        # fails closed: it counts as busy, so deploy refuses (exit 3) unless --force.
+        try:
+            return raw_probe()
+        except InstallError as error:
+            return {"unknown": str(error)}
 
     def still_idle(stage: str) -> bool:
         reasons = busy_reasons(probe_fn())
@@ -1147,10 +1239,14 @@ def deploy(prefix: Path, args, probe=None, runner=default_runner, sleep=time.sle
     missing = [p for p, n in loaded.items() if n == 0]
     for project, count in sorted(loaded.items()):
         print("%s: %d plugin(s) from %s" % (project, count, release.name))
-    print(run_resume_hook(context, runner, restart_id))
+    resume_message, resume_failed = run_resume_hook(context, runner, restart_id, restarted=bool(args.restart))
+    print("deploy: %s" % resume_message if resume_failed else resume_message, file=sys.stderr if resume_failed else sys.stdout)
     if missing:
         print("deploy: release not loaded in: %s" % ", ".join(missing), file=sys.stderr)
         return 4
+    if resume_failed:
+        print("deployed %s, but the resume hook failed (exit %d)" % (release.name, DEPLOY_RESUME_FAILED_EXIT), file=sys.stderr)
+        return DEPLOY_RESUME_FAILED_EXIT
     print("deployed %s" % release.name)
     return 0
 
@@ -1192,6 +1288,9 @@ def rollback(prefix: Path, args, probe=None, runner=default_runner, sleep=time.s
         if code == 4:  # Fable L1: the switch happened; only the warm check failed
             print("rollback: switched to %s but it is not loaded in every project (exit 4); not reverted. "
                   "Restart with `harness-manage deploy %s --restart` while idle." % (previous.name, previous.name), file=sys.stderr)
+        elif code == DEPLOY_RESUME_FAILED_EXIT:
+            print("rollback: switched to %s and restarted, but the resume hook failed (exit %d); see above"
+                  % (previous.name, code), file=sys.stderr)
         elif code != 0:
             print("rollback: failed (exit %d); see the deploy message above" % code, file=sys.stderr)
         return code
