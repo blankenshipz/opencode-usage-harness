@@ -276,6 +276,8 @@ export function blankSingleQuoted(text) {
     const ch = text[i];
     if (ch === '\\') { out += text.slice(i, i + 2); i++; continue; }
     if (ch === '"') { dq = !dq; out += ch; continue; }
+    // 0.4.10 (Low): $'...' (ANSI-C quoting) ends at the first unescaped quote: \' does not close it.
+    if (ch === '$' && text[i + 1] === "'" && !dq) { let j = i + 2; while (j < text.length && text[j] !== "'") j += text[j] === '\\' ? 2 : 1; const end = Math.min(j + 1, text.length); out += ' '.repeat(end - i); i = end - 1; continue; }
     if (ch === "'" && !dq) { const j = text.indexOf("'", i + 1); const end = j < 0 ? text.length : j + 1; out += ' '.repeat(end - i); i = end - 1; continue; }
     out += ch;
   }

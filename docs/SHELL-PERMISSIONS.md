@@ -356,3 +356,10 @@ An auto-approve audit (2026-11-25) found that the "stalls continued after auto-a
 - **Loops.** `for` globs are expanded on disk, `for f in $(git ls-files)` is judged by the listing, `done < list` by the names in the list file.
 - **Traces.** `SHELLOPTS=...` and non-literal `set`/shell options count as tracing when an env file is sourced; `node --env-file=.env /dev/stdin` reads `.env`.
 - **cd and mounts.** `builtin cd`, `command cd`, `CDPATH=dir cd rel`, a container mount of home or above, `--mount source=`, `script --comm`; `popd`/`dirs` are metadata.
+
+0.4.10 changes (Fable go/no-go review of 0.4.9, 2026-12-07):
+- **xargs wrappers.** When xargs runs a command that is not a known reader or quiet tool, its remaining words are scanned as on 0.4.3 (`xargs flock l cat`, `xargs npx sh -c {}`, `xargs strace -f cat` are denied); the subcommand after `docker|podman|kubectl|npm|yarn|pnpm` is skipped (`xargs docker rm` is allowed).
+- **Loop reassignment.** `IFS= read`, `command read`, `printf -v NAME` and `getopts ... NAME` reassign a loop variable; `while IFS= read -r f` is judged like `while read f`.
+- **git mv** of a secret is no longer metadata.
+- **Write loops.** Write and delete targets built from loop variables are judged per value, with `${v%pat}`-style trims (`for f in *.txt; do mv "$f" "${f%.txt}.md"; done` is allowed); a `read` variable fed by `git ls-files` or relative `find` is a name under the cwd.
+- **Here-strings.** `$'...'` is blanked as one ANSI-C quoted word.

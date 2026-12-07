@@ -630,6 +630,11 @@ function deleteTargetDanger(target, ctx) {
     if (cwd && /^\$\(git rev-parse --show-toplevel\)(?=\/|$)/.test(t)) { const top = gitToplevel(cwd); if (top) t = t.replace(/^\$\(git rev-parse --show-toplevel\)/, top); }
     for (const v of ctx.mktempVars ?? []) t = t.replace(new RegExp(`^\\$\\{?${v}\\}?(?=/|$)`), '/tmp/__mktemp__');
     if (t !== target) return deleteTargetDanger(t, ctx);
+    // 0.4.10 (Medium): a loop variable is judged by every value it takes (`for f in *.md; do sed -i ... "$f"`).
+    if (ctx.resolveTarget && /\$/.test(target)) {
+      const forms = ctx.resolveTarget(target);
+      if (forms) { const c = { ...ctx, resolveTarget: undefined }; for (const one of forms) { const why = deleteTargetDanger(one, c); if (why) return why; } return undefined; }
+    }
     if (/\{[^{}]*[,.][^{}]*\}/.test(target) && !/[$`]/.test(target)) { const all = braceExpand(target); if (all.length > 1) { for (const one of all) { const why = deleteTargetDanger(one, ctx); if (why) return why; } return undefined; } }
   }
   if (!target || /[$`{}]/.test(target) || /^~[^/]/.test(target)) return `delete target ${JSON.stringify(target)} is not a literal path`;
@@ -1948,7 +1953,35 @@ function xargsRunKind(run) {
     return script !== undefined && !STDIN_FILE.test(script) && !isDynamic(script) && !/\{\}|__xargs_arg__/.test(script) ? 'quiet' : 'reader';
   }
   if (/^(grep|egrep|fgrep|zgrep|rg|ag|ack)$/.test(base)) return 'grep';
-  return XARGS_READERS.test(base) ? 'reader' : 'quiet';
+  if (XARGS_READERS.test(base)) return 'reader';
+  // 0.4.10 (H1): an unrecognised command word can be a wrapper (`flock l cat`, `strace -f cat`, `npx sh -c`): the
+  // first reader, searcher, sed, interpreter or shell among its words decides.
+  const wrapped = xargsWrappedWords(run);
+  for (let j = 0; j < wrapped.length; j++) {
+    const b = wrapped[j].split('/').at(-1);
+    if (SHELL_WORD.test(b)) return 'reader';
+    if (XARGS_READERS.test(b) || INTERPRETER.test(b) || /^(g?sed|grep|egrep|fgrep|zgrep|rg|ag|ack)$/.test(b)) { const k = xargsRunKind(wrapped.slice(j)); if (k !== 'quiet') return k; }
+  }
+  return 'quiet';
+}
+// 0.4.10 (H1): tools xargs runs that never run another command; anything else may be a wrapper (flock, strace,
+// watch, chronic, unshare, chroot, setpriv, systemd-run, faketime, runuser, su, script, fakeroot, npx, docker run).
+const XARGS_QUIET = /^(kill|pkill|wc|echo|printf|touch|mkdir|chmod|chown|chgrp|ls|stat|file|du|basename|dirname|realpath|readlink|rm|rmdir|unlink|shred|truncate|mv|ln|trash|git|pip|pip3|go|cargo|eslint|prettier|ruff|black|isort|flake8|mypy|pylint|tsc|shellcheck|shfmt|gofmt|rustfmt|clang-format|dos2unix|unix2dos|md5sum|sha1sum|sha256sum|sha512sum|cksum|true|false|test)$/;
+// Subcommands of these are actions (`docker rm`, `kubectl delete`, `npm rm`), not commands they run.
+const XARGS_SUBCOMMAND_TOOLS = /^(docker|podman|kubectl|npm|yarn|pnpm)$/;
+// The words after an unrecognised command word that xargs runs (minus the subcommand of docker|podman|kubectl|
+// npm|yarn|pnpm); [] when the command word is a known reader, searcher, sed, interpreter or quiet tool.
+function xargsWrappedWords(run) {
+  const c = commandWordIndex(run), base = (run[c] ?? '').split('/').at(-1);
+  if (!base || isDynamic(base) || XARGS_READERS.test(base) || XARGS_QUIET.test(base) || INTERPRETER.test(base) || /^(g?sed|grep|egrep|fgrep|zgrep|rg|ag|ack)$/.test(base)) return [];
+  const out = [];
+  let skipSub = XARGS_SUBCOMMAND_TOOLS.test(base);
+  for (const w of run.slice(c + 1)) {
+    if (skipSub && !w.startsWith('-')) { skipSub = false; continue; }
+    out.push(w);
+    if (XARGS_SUBCOMMAND_TOOLS.test(w.split('/').at(-1))) skipSub = true;
+  }
+  return out;
 }
 // Names a literal word stands for on disk (a glob in the last component is expanded against the cwd); undefined
 // when that cannot be determined (glob in a directory part, unknown cwd for a relative glob).
@@ -2054,6 +2087,43 @@ function listFileCanBeSecret(file, segments, n, ctx) {
   try { const st = fs.statSync(abs); if (!st.isFile() || st.size > 1 << 20) return undefined; text = fs.readFileSync(abs, 'utf8'); } catch { return undefined; }
   return text.split('\n').map(l => l.trim()).filter(Boolean).some(nameIsSecret);
 }
+// 0.4.10 (H2): the segment that last `read` NAME (`read`, `IFS= read -r`, `command read`, mapfile); -1 when none.
+const READ_BUILTIN = /^(read|mapfile|readarray)$/;
+function readSegmentFor(name, segments, n) {
+  return segments.slice(0, n).findLastIndex(sg => { if (sg.sub) return false; const b = builtinIndex(sg.words); return READ_BUILTIN.test(sg.words[b] ?? '') && sg.words.slice(b + 1).includes(name); });
+}
+// Variable bindings in effect at segment n: outer literal variables, `for` lists (forValues), literal assignments.
+// A variable `read` in an earlier segment is removed (its names come from that read's input); one set by
+// `printf -v NAME` or `getopts OPTSTRING NAME` is unknown (null). 0.4.10 (H2): the builtin is found with
+// builtinIndex, so `IFS= read -r f` and `command read f` count.
+function loopBindings(segments, n, ctx, vars) {
+  const loop = new Map(vars);
+  for (let i = 0; i < n; i++) {
+    const sg = segments[i];
+    if (sg.sub) continue;
+    const ws = /^(export|local|declare|typeset|readonly)$/.test(sg.words[0]) ? sg.words.slice(1).filter(x => !/^-/.test(x)) : sg.words;
+    if (ws[0] === 'for' && /^[A-Za-z_][A-Za-z0-9_]*$/.test(ws[1] ?? '') && ws[2] === 'in') {
+      loop.set(ws[1], forValues(ws.slice(3), segments, i, ctx));
+      continue;
+    }
+    if (ws.length && ws.every(x => /^[A-Za-z_][A-Za-z0-9_]*=/.test(x))) {
+      for (const [k, x] of ws.entries()) {
+        const name = x.slice(0, x.indexOf('=')), value = x.slice(name.length + 1);
+        const backtick = value === '' && k === ws.length - 1 && segments[i + 1]?.sub && segments[i + 1]?.prevSep === '`';
+        if (backtick) loop.set(name, null);
+        else if (LITERAL_VALUE.test(value) && !value.startsWith('~')) loop.set(name, [value]);
+        else if (!vars.get(name)) loop.set(name, null);
+        else loop.set(name, vars.get(name));
+      }
+      continue;
+    }
+    const b = builtinIndex(ws), bw = ws[b] ?? '', rest = ws.slice(b + 1);
+    if (READ_BUILTIN.test(bw)) { for (const x of rest) if (/^[A-Za-z_][A-Za-z0-9_]*$/.test(x)) loop.delete(x); }
+    else if (bw === 'printf') rest.forEach((x, k) => { const v = x === '-v' ? rest[k + 1] : /^-v[A-Za-z_]/.test(x) ? x.slice(2) : undefined; if (v) loop.set(v, null); });
+    else if (bw === 'getopts' && rest[1]) loop.set(rest[1], null);
+  }
+  return loop;
+}
 // A word that still holds an expansion whose value is not a known variable: $(...), `...`, $1, $@, ${#x}, ${x:-y}.
 const ARITH = /\$\(\((?:[^()]|\([^()]*\))*\)\)/g;
 const unresolvedExpansion = word => /[$`]/.test(String(word).replace(ARITH, '0').replace(/\$\{[A-Za-z_][A-Za-z0-9_]*\}|\$[A-Za-z_][A-Za-z0-9_]*/g, ''));
@@ -2068,33 +2138,14 @@ function dynamicReaderCanBeSecret(word, segments, n, ctx, vars) {
   const cwd = ctx.cwds?.size === 1 ? [...ctx.cwds][0] : undefined;
   if (cwd) w = w.replace(/\$\(pwd\)/g, cwd);
   if (cwd && w.includes('$(git rev-parse --show-toplevel)')) { const top = gitToplevel(cwd); if (top) w = w.split('$(git rev-parse --show-toplevel)').join(top); }
-  const loop = new Map(vars);
-  for (let i = 0; i < n; i++) {
-    const sg = segments[i];
-    if (sg.sub) continue;
-    const ws = /^(export|local|declare|typeset|readonly)$/.test(sg.words[0]) ? sg.words.slice(1).filter(x => !/^-/.test(x)) : sg.words;
-    if (ws[0] === 'for' && /^[A-Za-z_][A-Za-z0-9_]*$/.test(ws[1] ?? '') && ws[2] === 'in') {
-      loop.set(ws[1], forValues(ws.slice(3), segments, i, ctx));
-    } else if (ws.length && ws.every(x => /^[A-Za-z_][A-Za-z0-9_]*=/.test(x))) {
-      for (const [k, x] of ws.entries()) {
-        const name = x.slice(0, x.indexOf('=')), value = x.slice(name.length + 1);
-        const backtick = value === '' && k === ws.length - 1 && segments[i + 1]?.sub && segments[i + 1]?.prevSep === '`';
-        if (backtick) loop.set(name, null);
-        else if (LITERAL_VALUE.test(value) && !value.startsWith('~')) loop.set(name, [value]);
-        else if (!vars.get(name)) loop.set(name, null);
-        else loop.set(name, vars.get(name));
-      }
-    } else if (/^(read|mapfile|readarray)$/.test(ws[0])) {
-      for (const x of ws.slice(1)) if (/^[A-Za-z_][A-Za-z0-9_]*$/.test(x)) loop.delete(x);
-    }
-  }
+  const loop = loopBindings(segments, n, ctx, vars);
   const forms = expandVariables(w, loop);
   if (forms) return forms.some(f => isDynamic(f) || nameIsSecret(f) || (/[*?[]/.test(f.split('/').at(-1)) && globCanMatchSecret(f.split('/').at(-1))));
   if (unresolvedExpansion(w)) return true;
   const names = [...w.matchAll(/\$\{?([A-Za-z_][A-Za-z0-9_]*)/g)].map(m => m[1]).filter(nm => !loop.get(nm));
   return names.some(name => {
     if (loop.has(name)) return true; // assigned a value that is not literal
-    const m = segments.slice(0, n).findLastIndex(sg => !sg.sub && /^(read|mapfile|readarray)$/.test(sg.words[0]) && sg.words.slice(1).includes(name));
+    const m = readSegmentFor(name, segments, n);
     if (m < 0) return true;
     if (segments[m].redirects.some(r => r.file || r.heredoc || r.herestring)) return true;
     // `while read f; ...; done < list` reads the redirect, not the pipe.
@@ -2133,7 +2184,8 @@ function hardExtras(segment, segments, n, ctx, vars) {
   if (isDynamic(head)) out.push(['history', `command word ${JSON.stringify(head)} is not literal`]);
   // 0.4.9 (N2): judged by the command xargs runs (`xargs docker rm` runs docker, not rm).
   const xrunWords = /(^|\/)xargs$/.test(head) ? xargsCommand(args).words : [];
-  if (/(^|\/)xargs$/.test(head) && !ctx.xargsFedInside && (xrunWords.length ? [xrunWords[commandWordIndex(xrunWords)] ?? ''] : []).some(arg => isDynamic(arg) || /(^|\/)(git|rm|rmdir|unlink|cat|sh|bash|zsh|dash|ksh|curl|mv|shred|truncate)$/.test(arg))) out.push(['delete', 'xargs feeds input to a push, delete, shell or reader']);
+  // 0.4.10 (H1): behind a wrapper xargs judges no further (`xargs flock l git push`, `xargs npx sh -c`), the words it runs are scanned as 0.4.3 did.
+  if (/(^|\/)xargs$/.test(head) && !ctx.xargsFedInside && (xrunWords.length ? [xrunWords[commandWordIndex(xrunWords)] ?? '', ...xargsWrappedWords(xrunWords)] : []).some(arg => isDynamic(arg) || /(^|\/)(git|rm|rmdir|unlink|cat|sh|bash|zsh|dash|ksh|curl|mv|shred|truncate)$/.test(arg))) out.push(['delete', 'xargs feeds input to a push, delete, shell or reader']);
   // 0.4.7 (M5): xargs <dumping reader> over names that can be secret files (`find . -name '.e*' | xargs head`).
   // 0.4.8 (H1, M2): decided from the feeder (can the listed names be secrets), not from a reader list.
   // 0.4.9 (N2): only a reader or copier counts (kill, docker, npm, linters, formatters are quiet); grep only over a
@@ -2243,7 +2295,8 @@ function hardExtras(segment, segments, n, ctx, vars) {
 // ---- 0.4.6 (M4) ordinary work that names secret files without reading them ----
 // Metadata and write-only verbs: they test, list, create, chmod or delete a file, or print their own arguments.
 const METADATA_VERBS = /^(test|\[|\[\[|ls|stat|touch|chmod|chown|chgrp|realpath|readlink|basename|dirname|mkdir|rm|unlink|echo|printf)$/;
-const GIT_METADATA_SUBS = new Set(['check-ignore', 'status', 'ls-files', 'check-attr', 'rm', 'mv']);
+// 0.4.10 (H3): not `mv` (`git mv .env e.md` renames the secret to a name a reader takes).
+const GIT_METADATA_SUBS = new Set(['check-ignore', 'status', 'ls-files', 'check-attr', 'rm']);
 const ENV_FILE_NAME = target => /^\.env(\..+)?$/.test(String(target).split('/').at(-1));
 // Word indexes of a segment whose secret-looking names are not reads. command: the whole command
 // (a `set -x` / xtrace anywhere keeps `. .env` a print).
@@ -2338,6 +2391,60 @@ function xargsFedInside(segments, n, ctx) {
   return names.every(nm => !GIT_INTERNAL_NAMES.some(g => nm.icase ? componentMatch(nm.pattern.toLowerCase(), g.toLowerCase(), true) : componentMatch(nm.pattern, g, true)));
 }
 
+// ---- 0.4.10 (Medium): write and delete targets built from loop variables ----
+// `for f in *.md; do sed -i ... "$f"; done`, `mv "$f" "${f%.txt}.md"`, `git ls-files | while read f; do sed -i ... "$f"`:
+// every value the variable takes (forValues, literal assignments) is substituted, `${v%pat}`/`${v%%pat}`/
+// `${v#pat}`/`${v##pat}` with a literal pattern are applied, and the target is judged per value. A `read` variable
+// fed by a listing whose names stay under the cwd (git ls-files, find with relative roots) is a name inside it.
+// undefined when any value is unknown (then the target stays "not a literal path").
+const INSIDE_NAME = '__listed_inside__';
+const globRegex = (pat, anchored) => new RegExp(`^${pat.replace(/[.+^${}()|\\]/g, '\\$&').replace(/\*/g, '.*').replace(/\?/g, '.')}$`, anchored);
+function trimPattern(value, op, pat) {
+  if (value === INSIDE_NAME) return op.startsWith('%') ? INSIDE_NAME : undefined; // a prefix trim can make it absolute
+  const re = globRegex(pat);
+  const n = value.length;
+  if (op === '%') { for (let i = n; i >= 0; i--) if (re.test(value.slice(i))) return value.slice(0, i); }
+  if (op === '%%') { for (let i = 0; i <= n; i++) if (re.test(value.slice(i))) return value.slice(0, i); }
+  if (op === '#') { for (let i = 0; i <= n; i++) if (re.test(value.slice(0, i))) return value.slice(i); }
+  if (op === '##') { for (let i = n; i >= 0; i--) if (re.test(value.slice(0, i))) return value.slice(i); }
+  return value;
+}
+// Names a pipe producer prints that are paths under its cwd: git ls-files (no `..`, absolute or magic pathspecs,
+// no -C), find with relative roots and no -L/-H/-follow or printing actions.
+function listingStaysInside(seg, ctx) {
+  if (!seg || seg.sub || !ctx.cwds?.size || ![...ctx.cwds].every(c => ctx.roots.some(r => contains(r, c)))) return false;
+  const w = seg.words, safeRel = a => !path.isAbsolute(a) && !a.startsWith('~') && !a.startsWith(':') && !a.split('/').includes('..') && !isDynamic(a);
+  if (w.some(isDynamic)) return false;
+  if (isGitWord(w[0] ?? '')) { const g = git(w, 0); return g.sub === 'ls-files' && !g.chdirs.length && !g.unsafe && g.rest.every(a => (a.startsWith('-') && !/^--format/.test(a)) || safeRel(a)); }
+  if (w[0] !== 'find') return false;
+  let k = 1;
+  for (; k < w.length && !/^[-(!]/.test(w[k]); k++) if (!safeRel(w[k])) return false;
+  return !w.slice(1).some(a => /^-(L|H|P|follow|printf|fprintf|fprint|fprint0|fls|ls|exec|execdir|ok|okdir)$/.test(a));
+}
+function loopTargetForms(word, segments, n, ctx, vars) {
+  const loop = loopBindings(segments, n, ctx, vars);
+  const re = /\$\{([A-Za-z_][A-Za-z0-9_]*)(?:(%%|%|##|#)([^}$`'"\\]*))?\}|\$([A-Za-z_][A-Za-z0-9_]*)/g;
+  const refs = [...String(word).matchAll(re)];
+  if (!refs.length || unresolvedExpansion(String(word).replace(/\$\{[A-Za-z_][A-Za-z0-9_]*(%%|%|##|#)[^}$`'"\\]*\}/g, ''))) return undefined;
+  const values = new Map();
+  for (const name of new Set(refs.map(m => m[1] ?? m[4]))) {
+    let v = loop.get(name);
+    if (v === undefined && !loop.has(name)) { const m = readSegmentFor(name, segments, n); if (m > 0 && PIPE(segments[m].prevSep) && !segments[m].redirects.some(r => r.file || r.heredoc || r.herestring) && listingStaysInside(segments[m - 1], ctx)) v = [INSIDE_NAME]; }
+    if (!v || v.some(x => isDynamic(x) || x === '__listed_name__' || x.startsWith('~'))) return undefined;
+    values.set(name, v);
+  }
+  let combos = [new Map()];
+  for (const [name, v] of values) { combos = combos.flatMap(c => v.map(x => new Map([...c, [name, x]]))); if (combos.length > 256) return undefined; }
+  const out = [];
+  for (const c of combos) {
+    let bad = false;
+    const form = String(word).replace(re, (_, a, op, pat, b) => { const x = c.get(a ?? b); const r = op ? trimPattern(x, op, pat) : x; if (r === undefined) bad = true; return r ?? ''; });
+    if (bad) return undefined;
+    out.push(form);
+  }
+  return out;
+}
+
 // Structured hard-deny check: [{ rule: 'history'|'delete'|'secret', reason }] (empty: allow).
 export function hardDenyCheck(command, cwd, project, opts = {}) {
   const hard = [];
@@ -2373,6 +2480,7 @@ export function fullAutoShellCheck(command, cwd, project, { home = process.env.H
   const baseCtx = ctx;
   segments.forEach((segment, n) => {
     const ctx = cwdList ? { ...baseCtx, cwds: cwdList[n] } : baseCtx;
+    ctx.resolveTarget = remote ? undefined : word => loopTargetForms(word, segments, n, ctx, vars);
     if (!remote && xargsFedInside(segments, n, ctx)) ctx.xargsFedInside = true;
     const { words, redirects } = segment;
     const text = JSON.stringify(segment.text.slice(0, 160));
