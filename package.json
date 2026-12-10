@@ -8,6 +8,6 @@
     "node": ">=22.12"
   },
   "scripts": {
-    "test": "node --test tests/*.test.mjs"
+    "test": "node ./tests/setup-isolation.mjs && node --import ./tests/setup-isolation.mjs --test tests/*.test.mjs"
   }
 }

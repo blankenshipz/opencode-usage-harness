@@ -4,7 +4,8 @@ import { execFile } from 'node:child_process';
 import { promisify } from 'node:util';
 import { mkdtemp, readFile, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
-import { join } from 'node:path';
+import { join, resolve } from 'node:path';
+import { fileURLToPath } from 'node:url';
 
 const exec = promisify(execFile);
 const moduleURL = new URL('../plugins/v2/paths.mjs', import.meta.url).href;
@@ -17,7 +18,8 @@ test('portable plugin paths use the configured state root and module package roo
   const paths = JSON.parse(stdout);
   assert.equal(paths.stateRoot, state);
   assert.equal(paths.managedConfigRoot, `${state}/config`);
-  assert.match(paths.packageRoot, /opencode-usage-harness$/);
+  // L1 (Fable dec8 a5): compare with this checkout's root, whatever the directory is called.
+  assert.equal(paths.packageRoot, resolve(fileURLToPath(new URL('..', import.meta.url))));
 });
 
 test('default task outcome persistence writes below the configured state root', async () => {

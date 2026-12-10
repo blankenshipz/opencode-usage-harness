@@ -59,11 +59,11 @@ test('shell guard hard deny writes one record with callID, denyID and the parent
 test('shell guard: allowed commands write nothing; a failing lookup or logger never changes the deny', async () => {
   const g = await guard({ lookup: async () => { throw new Error('db down'); } });
   await g.run('ses_x', 'call_ok', 'ls -la');
-  await assert.rejects(g.run('ses_unknown', 'call_d', 'rm -rf ~'), /Harness shell guard/);
+  await assert.rejects(g.run('ses_unknown', 'call_d', 'rm -rf /'), /Harness shell guard/);
   await settle();
   assert.equal(g.records.length, 1); assert.equal(g.records[0].denyID, 'call_d'); assert.equal('parentSessionID' in g.records[0], false);
   const broken = await guard({ denyLog: () => { throw new Error('disk full'); } });
-  await assert.rejects(broken.run('ses_x', 'call_e', 'rm -rf ~'), /Harness shell guard/);
+  await assert.rejects(broken.run('ses_x', 'call_e', 'rm -rf /'), /Harness shell guard/);
 });
 
 test('auto-permission hook deny: denyID = callID, permissionID kept, parent from the session cache', async () => {
