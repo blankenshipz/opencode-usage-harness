@@ -88,6 +88,93 @@ class FakeClock:
         self.now += seconds
 
 
+GIT_ENV = {"GIT_AUTHOR_NAME": "fixture", "GIT_AUTHOR_EMAIL": "fixture@example.invalid", "GIT_COMMITTER_NAME": "fixture",
+           "GIT_COMMITTER_EMAIL": "fixture@example.invalid", "GIT_CONFIG_GLOBAL": "/dev/null", "GIT_CONFIG_NOSYSTEM": "1"}
+
+
+def git_env():
+    return {**{k: v for k, v in os.environ.items() if not k.startswith("GIT_")}, **GIT_ENV}
+
+
+def git(*argv, cwd=None):
+    return subprocess.run(["git", *argv], cwd=cwd, capture_output=True, text=True, env=git_env(), check=True).stdout.strip()
+
+
+class GitFixture:
+    """origin (bare) with commits v1 -> v2 on main; `work` is a clone whose HEAD is v1 (origin/main = v2)."""
+    def __init__(self, root: Path):
+        seed, self.origin, self.work = root / "wr-seed", root / "wr-origin.git", root / "wr"
+        git("init", "-q", "-b", "main", str(seed))
+        (seed / "f").write_text("1")
+        git("add", "f", cwd=seed)
+        git("commit", "-qm", "v1", cwd=seed)
+        self.v1 = git("rev-parse", "HEAD", cwd=seed)
+        (seed / "f").write_text("2")
+        git("commit", "-qam", "v2", cwd=seed)
+        self.v2 = git("rev-parse", "HEAD", cwd=seed)
+        git("clone", "-q", "--bare", str(seed), str(self.origin))
+        git("clone", "-q", str(self.origin), str(self.work))
+        git("reset", "-q", "--hard", self.v1, cwd=self.work)
+
+    def head(self):
+        return git("rev-parse", "HEAD", cwd=self.work)
+
+
+class GitRunner(FakeRunner):
+    """FakeRunner that runs `git` for real (fixture repos only), so merge/checkout/rev-parse semantics are real."""
+    def __call__(self, argv, cwd=None, timeout=60):
+        if argv and argv[0] == "git" and not (self.fail_on and self.fail_on in " ".join(argv)):
+            self.calls.append(list(argv))
+            self.cwds.append(cwd)
+            done = subprocess.run(argv, cwd=cwd, capture_output=True, text=True, timeout=timeout, env=git_env())
+            return done.returncode, done.stdout
+        return super().__call__(argv, cwd=cwd, timeout=timeout)
+
+
+class StateRunner(GitRunner):
+    """Mutates and observes live state like the real commands would (Fable dec8 a5 M2).
+
+    configure.py rewrites opencode.json and routing-policy.json before `configure_code` is returned;
+    each `service start` / gateway start records which release `current` names at that moment;
+    `start_fails` / `gateway_fails` fail that many calls; `on_start` / `on_configure` may raise or signal."""
+    def __init__(self, prefix, state_config, start_fails=0, gateway_fails=0, configure_code=0, on_start=None, on_configure=None, **kw):
+        super().__init__(**kw)
+        self.prefix, self.state_config = prefix, state_config
+        self.start_fails, self.gateway_fails, self.configure_code = start_fails, gateway_fails, configure_code
+        self.on_start, self.on_configure = on_start, on_configure
+        self.starts, self.gateway_starts = [], []
+
+    def live(self):
+        return Path(os.readlink(self.prefix / "current")).name
+
+    def __call__(self, argv, cwd=None, timeout=60):
+        joined = " ".join(argv)
+        if "configure.py" in joined:
+            self.calls.append(list(argv))
+            (self.state_config / "opencode.json").write_text('{"generated":"new"}')
+            (self.state_config / "routing-policy.json").write_text('{"policy":"new"}')
+            if self.on_configure:
+                self.on_configure()
+            return self.configure_code, ""
+        if argv[-2:] == ["service", "start"]:
+            self.calls.append(list(argv))
+            self.starts.append(self.live())
+            if self.on_start:
+                self.on_start()
+            if self.start_fails:
+                self.start_fails -= 1
+                return 1, ""
+            return 0, ""
+        if joined.endswith("start-gateway.sh"):
+            self.calls.append(list(argv))
+            self.gateway_starts.append(self.live())
+            if self.gateway_fails:
+                self.gateway_fails -= 1
+                return 1, ""
+            return 0, ""
+        return super().__call__(argv, cwd=cwd, timeout=timeout)
+
+
 class DeployTests(unittest.TestCase):
     def setUp(self):
         self.temp = tempfile.TemporaryDirectory()
@@ -372,27 +459,39 @@ class DeployTests(unittest.TestCase):
         self.assertFalse(any("service" in c for c in self.flat(runner)))
 
     def test_restart_failure_rolls_back_to_previous(self):
+        # Every start fails: the restore restart fails too, so the services are reported DOWN (exit 8).
         code, out, err, _ = self.run_deploy(lambda: {"busy": 0}, restart=True, runner=FakeRunner(fail_on="service start"))
-        self.assertEqual(code, 5)
+        self.assertEqual(code, INSTALL.DEPLOY_DOWN_EXIT)
         self.assertIn("rolled current back to 0.3.9", err)
+        self.assertIn("restored 0.3.9 but it is DOWN", err)
         self.assertEqual(Path(os.readlink(self.prefix / "current")).name, "0.3.9")
 
     def test_workrelay_fast_forward_step(self):
-        wr = str(self.root / "wr")
-        code, out, err, runner = self.run_deploy(lambda: {"busy": 0}, workrelay_dir=wr, workrelay_ref="origin/main")
+        repo = GitFixture(self.root)
+        runner = GitRunner()
+        code, out, err, runner = self.run_deploy(lambda: {"busy": 0}, workrelay_dir=str(repo.work), workrelay_ref="origin/main", runner=runner)
         self.assertEqual(code, 0, err)
         flat = self.flat(runner)
-        self.assertIn("git -C %s fetch origin" % wr, flat)
-        self.assertIn("git -C %s merge --ff-only origin/main" % wr, flat)
+        self.assertIn("git -C %s fetch origin" % repo.work, flat)
+        self.assertIn("git -C %s merge --ff-only origin/main" % repo.work, flat)
         self.assertFalse(any("stash" in c or "reset" in c or "checkout" in c for c in flat))
-        self.assertIn("workrelay fast-forwarded", out)
+        self.assertIn("workrelay fast-forwarded to origin/main (%s)" % repo.v2, out)
+        self.assertEqual(repo.head(), repo.v2)
 
-    def test_workrelay_conflict_aborts_step_only(self):
-        code, out, err, runner = self.run_deploy(lambda: {"busy": 0}, workrelay_dir=str(self.root / "wr"),
-                                                 workrelay_ref="origin/main", runner=FakeRunner(fail_on="--ff-only"))
-        self.assertEqual(code, 0, err)
-        self.assertIn("workrelay update aborted", out)
-        self.assertIn("nothing was discarded", out)
+    def test_workrelay_conflict_fails_the_deploy_before_restart(self):
+        # Fable dec8 a2 M2: a requested update that fails is a failed deploy (exit 5) and nothing is restarted.
+        repo = GitFixture(self.root)
+        runner = GitRunner(fail_on="--ff-only")
+        code, out, err, runner = self.run_deploy(lambda: {"busy": 0}, workrelay_dir=str(repo.work), workrelay_ref="origin/main",
+                                                 runner=runner, restart=True)
+        self.assertEqual(code, INSTALL.DEPLOY_FAILED_EXIT)
+        self.assertIn("workrelay update aborted", err)
+        self.assertIn("nothing was discarded", err)
+        self.assertIn("nothing restarted", err)
+        self.assertNotIn("deployed", out)
+        self.assertFalse(any("service" in c for c in self.flat(runner)))
+        self.assertEqual(Path(os.readlink(self.prefix / "current")).name, "0.3.9")
+        self.assertEqual(json.loads(self.bridge.read_text())["guard_entry"], "old")
 
     def test_default_resume_calls_resume_interrupted_all(self):
         (self.root / "workrelay/src/workrelay").mkdir(parents=True)
