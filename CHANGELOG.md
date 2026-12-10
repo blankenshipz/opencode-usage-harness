@@ -3,6 +3,7 @@
 ## Unreleased — cost quick wins (Dec 8 b1/a3 reviews)
 
 - **Observation masking triggers on real context (b1 H1).** The trigger compares against the last completed step's input + cache read + cache write (from `session.step.ended`) when known, else the chars/4 estimate times `observationMasking.estimateCalibration` (default 1.7). The effective trigger is capped at `compactionMargin` (0.75) x the compaction threshold, so masking fires before compaction. Batch telemetry adds `tokenBasis`, `estimatedTokens`, `configuredTriggerTokens`. Tests: `tests/v2-dec10-masking-trigger.test.mjs`.
+- **Trailing-burn samples survive reset jitter (a3 H1).** `plugins/v2/burn-pacing.mjs` keys samples on provider + scope + duration and remembers the reset; a reset that moves by more than 1 h (or a drop in used%) starts a new sample list. `rateSource: trailing_burn` is reachable again in the first 12 h of a week.
 ## 0.4.11 — hard-deny decisions reverted to 0.4.3 behavior (2026-12-07)
 
 **Hard-deny decisions are those of 0.4.3 again.** The hard-deny classifier changes of 0.4.6-0.4.10 are withdrawn; hardening is deferred to a separate project. **Policy unchanged**: auto-approve everything except force pushes / history rewrites, deletes outside the project or `/tmp`, and printing or exfiltrating secrets.
