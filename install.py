@@ -1714,6 +1714,8 @@ def parser() -> argparse.ArgumentParser:
     command.add_argument("--version", required=True)
     command.add_argument("--provenance", type=Path, required=True)
     sub.add_parser("status")
+    command = sub.add_parser("verify", help="validate a staged release against its manifest (exit 0 when it matches)")
+    command.add_argument("release", help="release name under <prefix>/releases")
     rollback_command = sub.add_parser("rollback", help="deploy the previous release (same steps and options as deploy)")
     command = sub.add_parser("deploy", help="restart-safe switch to a staged release")
     command.add_argument("release", help="staged release name under <prefix>/releases")
@@ -1762,6 +1764,15 @@ def main(argv: list[str] | None = None) -> int:
             print(("staged %s" if args.command == "stage" else "installed %s") % version)
         elif args.command == "activate":
             print("activated %s" % activate(prefix, args.version, args.provenance))
+        elif args.command == "verify":
+            if not VERSION_RE.fullmatch(args.release):
+                fail("invalid release name")
+            release = prefix / "releases" / args.release
+            if release.is_symlink() or not release.is_dir():
+                fail("no staged release %s" % args.release)
+            validate_release(release)
+            commit = json.loads((release / "manifest.json").read_text(encoding="utf-8")).get("source_commit")
+            print("verified %s (source_commit %s)" % (args.release, commit or "unrecorded"))
         elif args.command == "status":
             print(json.dumps(status(prefix, state), sort_keys=True))
         elif args.command == "deploy":

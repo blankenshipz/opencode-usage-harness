@@ -273,5 +273,119 @@ class DeploySafetyTests(unittest.TestCase):
         self.assertFalse(INSTALL.is_gateway_process(1, self.gateway, cmdline=lambda pid: None))
 
 
+class SourceCommitTests(unittest.TestCase):
+    """Fable dec8 a2 L5: release manifests record the commit they were staged from."""
+    def setUp(self):
+        self.temp = tempfile.TemporaryDirectory()
+        self.root = Path(self.temp.name)
+        from tests.test_release_preflight import allowlisted_source
+        self.source = allowlisted_source(self.root / "source")
+        (self.source / "VERSION").write_text("9.9.9-test\n")
+
+    def tearDown(self):
+        self.temp.cleanup()
+
+    def stage(self, prefix, *extra):
+        return subprocess.run([sys.executable, str(self.source / "install.py"), "--prefix", str(self.root / prefix), "stage",
+                               "--source", str(self.source), *extra], capture_output=True, text=True, timeout=120)
+
+    def manifest(self, prefix):
+        return json.loads((self.root / prefix / "releases/9.9.9-test/manifest.json").read_text())
+
+    def verify(self, prefix):
+        return subprocess.run([sys.executable, str(self.source / "install.py"), "--prefix", str(self.root / prefix), "verify",
+                               "9.9.9-test"], capture_output=True, text=True, timeout=120)
+
+    def test_archive_tree_records_null_and_explicit_commit_is_kept(self):
+        run = self.stage("a")
+        self.assertEqual(run.returncode, 0, run.stderr)
+        self.assertIsNone(self.manifest("a")["source_commit"])
+        self.assertIn("source_commit unrecorded", self.verify("a").stdout)
+        sha = "ab" * 20
+        run = self.stage("b", "--source-commit", sha)
+        self.assertEqual(run.returncode, 0, run.stderr)
+        self.assertEqual(self.manifest("b")["source_commit"], sha)
+        verified = self.verify("b")
+        self.assertEqual(verified.returncode, 0, verified.stderr)
+        self.assertIn(sha, verified.stdout)
+        self.assertNotEqual(self.stage("c", "--source-commit", "HEAD").returncode, 0)
+
+    def test_git_checkout_records_its_own_head_only(self):
+        git("init", "-q", "-b", "main", str(self.source))
+        (self.source / ".gitignore").write_text("__pycache__/\n")
+        git("add", "-A", cwd=self.source)
+        git("commit", "-qm", "release", cwd=self.source)
+        run = self.stage("a")
+        self.assertEqual(run.returncode, 0, run.stderr)
+        self.assertEqual(self.manifest("a")["source_commit"], git("rev-parse", "HEAD", cwd=self.source))
+        # A directory inside a repository is not that repository's commit.
+        self.assertIsNone(INSTALL.source_commit_of(self.source / "docs"))
+        (self.source / "docs" / ".git").write_text("gitdir: /nonexistent\n")
+        self.assertIsNone(INSTALL.source_commit_of(self.source / "docs"))
+
+class LiveScriptTests(unittest.TestCase):
+    """scripts/deploy-live.sh and scripts/rollback-live.sh (Fable dec8 a2 M3, L6): dry runs, installer choice, clean env."""
+    SCRIPTS = Path(__file__).resolve().parents[1] / "scripts"
+
+    def setUp(self):
+        self.temp = tempfile.TemporaryDirectory()
+        self.root = Path(self.temp.name)
+        from tests.test_release_preflight import allowlisted_source
+        self.prefix = self.root / "harness"
+        source = allowlisted_source(self.root / "source")
+        for version in ("9.9.8-a", "9.9.9-b"):
+            (source / "VERSION").write_text(version + "\n")
+            run = subprocess.run([sys.executable, str(source / "install.py"), "--prefix", str(self.prefix), "install",
+                                  "--source", str(source)], capture_output=True, text=True, timeout=120)
+            self.assertEqual(run.returncode, 0, run.stderr)
+        self.project = str(self.root / "proj")
+        os.mkdir(self.project)
+
+    def tearDown(self):
+        self.temp.cleanup()
+
+    def script(self, name, *argv, env=None):
+        return subprocess.run(["bash", str(self.SCRIPTS / name), *argv], capture_output=True, text=True, timeout=120,
+                              env={**os.environ, "LEAKED_SECRET_SENTINEL": "x", **(env or {})})
+
+    def links(self):
+        return tuple(Path(os.readlink(self.prefix / n)).name for n in ("current", "previous"))
+
+    def test_deploy_live_dry_run_verifies_and_prints_the_plan_only(self):
+        run = self.script("deploy-live.sh", "--dry-run", "--prefix", str(self.prefix), "9.9.8-a", self.project)
+        self.assertEqual(run.returncode, 0, run.stderr)
+        self.assertIn("releases/9.9.8-a/install.py --prefix %s deploy 9.9.8-a --restart --dry-run --resume-command ''" % self.prefix, run.stdout)
+        self.assertIn("--project %s" % self.project, run.stdout)
+        self.assertIn("verified 9.9.8-a", run.stdout)
+        self.assertIn("resume hook: (disabled)", run.stdout)
+        self.assertEqual(self.links(), ("9.9.9-b", "9.9.8-a"))
+        self.assertFalse((self.root / "backups").exists())
+        self.assertEqual(self.script("deploy-live.sh", "--prefix", str(self.prefix), "9.9.8-a").returncode, 2, "projects required")
+        self.assertEqual(self.script("deploy-live.sh", "--prefix", str(self.prefix), "9.9.8-a", "rel/proj").returncode, 2)
+
+    def test_rollback_live_uses_newest_validated_installer_and_skips_others(self):
+        broken = self.prefix / "releases/9.9.99-old"
+        broken.mkdir()
+        (broken / "install.py").write_text("import sys\nsys.exit(2)\n")
+        run = self.script("rollback-live.sh", "--dry-run", "--prefix", str(self.prefix), self.project)
+        self.assertEqual(run.returncode, 0, run.stderr)
+        self.assertIn("skipping 9.9.99-old", run.stderr)
+        self.assertIn("rollback-live: installer %s/releases/9.9.9-b/install.py" % self.prefix, run.stdout)
+        self.assertIn("rollback --restart --dry-run --resume-command ''", run.stdout)
+        self.assertIn("would swap current/previous only", run.stdout)
+        self.assertEqual(self.links(), ("9.9.9-b", "9.9.8-a"))
+
+    def test_scripts_run_the_installer_in_a_clean_environment(self):
+        dump = self.root / "env-dump.py"
+        dump.write_text("import json, os, sys\nprint('ENV=' + json.dumps(sorted(os.environ)))\nprint('ARGV=' + json.dumps(sys.argv[1:]))\n")
+        run = self.script("rollback-live.sh", "--installer", str(dump), "--prefix", str(self.prefix), self.project,
+                          env={"HARNESS_STATE_DIR": "/tmp/should-not-leak"})
+        self.assertEqual(run.returncode, 0, run.stderr)
+        keys = json.loads(next(l for l in run.stdout.splitlines() if l.startswith("ENV="))[4:])
+        self.assertTrue(set(keys) <= {"HOME", "USER", "LOGNAME", "LANG", "PATH", "PYTHONDONTWRITEBYTECODE", "PWD", "SHLVL", "_", "LC_CTYPE"}, keys)
+        argv = json.loads(next(l for l in run.stdout.splitlines() if l.startswith("ARGV="))[5:])
+        self.assertEqual(argv, ["--prefix", str(self.prefix), "rollback", "--restart", "--resume-command", "", "--project", self.project])
+
+
 if __name__ == "__main__":
     unittest.main()
