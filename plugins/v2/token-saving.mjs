@@ -18,7 +18,13 @@ import { managedConfigRoot, statePath } from './paths.mjs';
 export const TOKEN_SAVING_DEFAULTS = Object.freeze({
   cacheKeep: Object.freeze({ enabled: true, warmMs: 5 * 60_000, parentWarmMs: 60 * 60_000, rerouteAfterCompaction: true }),
   parentCacheTtl: Object.freeze({ enabled: true, ttlSeconds: 3600, roles: Object.freeze(['router', 'coordinator']) }),
-  observationMasking: Object.freeze({ enabled: true, triggerTokens: 80_000, minBatchTokens: 30_000, keepRecentTurns: 8, minResultChars: 1200 }),
+  // dec10: the trigger compares against the real context of the last completed model step
+  // (input + cache_read + cache_write) when known; otherwise the chars/4 estimate times
+  // `estimateCalibration` (live data: the estimate under-counts real context ~1.7x).
+  // The effective trigger never exceeds `compactionMargin` x the compaction threshold, so
+  // masking fires before native compaction would.
+  observationMasking: Object.freeze({ enabled: true, triggerTokens: 80_000, minBatchTokens: 30_000, keepRecentTurns: 8, minResultChars: 1200,
+    useObservedUsage: true, estimateCalibration: 1.7, compactionMargin: 0.75 }),
   effort: Object.freeze({
     enabled: true,
     roles: Object.freeze({ scout: 'low', 'quick-builder': 'low' }),
@@ -33,6 +39,7 @@ const EFFORTS = new Set(['minimal', 'low', 'medium', 'high', 'xhigh', 'max']);
 const isRecord = v => v !== null && typeof v === 'object' && !Array.isArray(v);
 const off = v => ['off', '0', 'false', 'no'].includes(String(v ?? '').trim().toLowerCase());
 const posInt = (v, min, max) => Number.isSafeInteger(v) && v >= min && v <= max;
+const num = (v, min, max) => typeof v === 'number' && Number.isFinite(v) && v >= min && v <= max;
 
 function effortMap(value, keys) {
   if (!isRecord(value)) return false;
@@ -54,7 +61,10 @@ function validSection(name, value) {
       return (value.triggerTokens === undefined || posInt(value.triggerTokens, 10_000, 2_000_000))
         && (value.minBatchTokens === undefined || posInt(value.minBatchTokens, 1_000, 1_000_000))
         && (value.keepRecentTurns === undefined || posInt(value.keepRecentTurns, 1, 500))
-        && (value.minResultChars === undefined || posInt(value.minResultChars, 400, 1_000_000));
+        && (value.minResultChars === undefined || posInt(value.minResultChars, 400, 1_000_000))
+        && (value.useObservedUsage === undefined || typeof value.useObservedUsage === 'boolean')
+        && (value.estimateCalibration === undefined || num(value.estimateCalibration, 1, 4))
+        && (value.compactionMargin === undefined || num(value.compactionMargin, 0.3, 1));
     case 'effort':
       return (value.roles === undefined || effortMap(value.roles))
         && (value.tiers === undefined || effortMap(value.tiers, ['FAST', 'BALANCED', 'STRONG', 'MAXIMUM']))
