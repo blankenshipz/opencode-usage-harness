@@ -22,7 +22,16 @@ def _quota_worker(cache_path, command, refresh, result_queue):
 
 
 def _fake_rpc_command(counter_path, delay="0.2", fail=False):
-    script = "import pathlib, sys, time; p=pathlib.Path(sys.argv[1]); p.open('a').write('call\\n'); time.sleep(float(sys.argv[2])); sys.stdin.readline(); sys.exit(7) if sys.argv[3]=='fail' else print('{\"id\":1,\"result\":{}}\\n{\"id\":2,\"result\":{\"rateLimits\":{\"limitId\":\"codex\",\"primary\":{\"usedPercent\":25,\"windowDurationMins\":10080,\"resetsAt\":4102444800}}}}', flush=True)"
+    # The stub reads stdin to EOF after replying (M1, Fable dec8 a5): exiting right after the
+    # replies raced the client's "initialized" write into a closed pipe (BrokenPipeError).
+    script = (
+        "import pathlib, sys, time\n"
+        "p = pathlib.Path(sys.argv[1]); p.open('a').write('call\\n'); time.sleep(float(sys.argv[2]))\n"
+        "sys.stdin.readline()\n"
+        "if sys.argv[3] == 'fail': sys.exit(7)\n"
+        "print('{\"id\":1,\"result\":{}}\\n{\"id\":2,\"result\":{\"rateLimits\":{\"limitId\":\"codex\",\"primary\":{\"usedPercent\":25,\"windowDurationMins\":10080,\"resetsAt\":4102444800}}}}', flush=True)\n"
+        "sys.stdin.read()\n"
+    )
     return [sys.executable, "-c", script, str(counter_path), delay, "fail" if fail else "ok"]
 
 
@@ -151,6 +160,19 @@ def test_rpc_failure_classification_is_secret_safe():
         except quota.QuotaRPCError as exc:
             assert quota.failure_reason(exc) == reason
             assert 'private-sentinel' not in str(exc)
+
+
+def test_rpc_write_to_a_closed_pipe_is_unexpected_eof():
+    # app-server replies to initialize, then closes stdin and lingers: the client's next write
+    # hits EPIPE. That must be the closed-set QuotaRPCError, not a raw BrokenPipeError.
+    import codex_quota as quota
+    stub = ('import os,sys,time;sys.stdin.readline();print(\'{"id":1,"result":{}}\',flush=True);'
+            'os.close(0);time.sleep(1)')
+    try:
+        _rpc([sys.executable, '-c', stub], timeout=3)
+        assert False, 'Expected failure'
+    except quota.QuotaRPCError as exc:
+        assert quota.failure_reason(exc) == 'unexpected_eof'
 
 
 def test_cli_unavailable_stays_closed_and_redacts_errors():
