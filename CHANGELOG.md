@@ -1,6 +1,8 @@
 # Changelog
 
-## Unreleased
+## 0.4.12 - 2026-12-10
+
+Test isolation, deploy safety and cost quick wins (branches dec10-ha and dec10-hb). Combined suites: Node 876 tests, Python 290 tests, all passing.
 
 ### Test isolation and deploy safety
 

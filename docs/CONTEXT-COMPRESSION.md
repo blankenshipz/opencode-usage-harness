@@ -123,7 +123,7 @@ Further source-scoped retrieval authorization requires a native permission API;
 arbitrary MCP compression, semantic pruning and automated history rewriting
 remain outside this implementation.
 
-## Compaction and the prompt cache (Unreleased)
+## Compaction and the prompt cache (0.4.12)
 
 The Dec 8 cost review (b1 H3) found that native compactions write their whole input to the
 cache fresh (about 76k cache-write tokens each, 22% of all cache writes) and that the first step

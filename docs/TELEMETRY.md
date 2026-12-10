@@ -35,7 +35,7 @@ Deploying changed plugins requires updating any locally maintained release-integ
 manifest. Preserve the existing financial guard and use a planned reload compatible
 with your runtime; do not bypass required-plugin checks to make a plugin load.
 
-## File rotation (Unreleased)
+## File rotation (0.4.12)
 
 `execution-timing.jsonl`, `requests.jsonl`, `quota-throttle.jsonl`, `task-outcomes.jsonl`
 and `permission-park.jsonl` are written through one size-capped helper
@@ -48,7 +48,7 @@ history should read `<file>.1` before `<file>`. `cache-drift.jsonl` (16 MiB),
 `compression-diagnostics.jsonl` (2 MiB) and `token-saving.jsonl` (8 MiB) keep their own
 rotation, which already worked the same way.
 
-## Quota used per session burst (Unreleased)
+## Quota used per session burst (0.4.12)
 
 `telemetry/session-quota.jsonl` holds one `phase: "start"` row when a session makes its first model
 step after being idle (or first seen) and one `phase: "idle"` row at the next `session.idle`:
@@ -63,7 +63,7 @@ known to the process.
 Completion ledger rows (`completions.sqlite3`, `record_json`) now also carry `variant`,
 `parent_id` and `root_id` (null when unknown).
 
-## Identical reruns (Unreleased)
+## Identical reruns (0.4.12)
 
 When `task_dispatch` admits a prompt whose hash (role + the caller's prompt text, whitespace
 normalized; not the harness wrapper) matches an earlier dispatch in the same root that ended

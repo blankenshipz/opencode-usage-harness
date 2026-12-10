@@ -115,7 +115,7 @@ harness-manage deploy 0.4.0 --dry-run --restart     # verify, print the plan, ch
    is created 0700, an existing one is not re-moded) with the old
    `current`/`previous` names, `config-files.json` (which files existed, and their
    modes) and `workrelay-head.txt` (the HEAD of `--workrelay-dir`, else of
-   `<root>/workrelay` when it is a git checkout). Unreleased: a marker file
+   `<root>/workrelay` when it is a git checkout). 0.4.12: a marker file
    `.harness-deploy-backup` (written last) marks the backup as made by this tool;
    `--keep-backups N` (default 20, `0` keeps all) prunes the oldest *marked*
    backups only. Older backups without the marker (hand-made, or made before this
@@ -126,7 +126,7 @@ harness-manage deploy 0.4.0 --dry-run --restart     # verify, print the plan, ch
 3. Points `previous` at the old `current`, then `current` at the release (in
    that order, so an interruption between the two leaves `current` on the old
    release), then rewrites `guard_entry` in `workrelay-bridge.json` atomically
-   (mode kept). Unreleased: from here until the restart is done, any exception,
+   (mode kept). 0.4.12: from here until the restart is done, any exception,
    Ctrl-C, SIGTERM or SIGHUP restores the links, the config files and the
    workrelay HEAD before the error propagates (`harness-manage` exits 128+signal,
    130 for Ctrl-C). A restore writes each file through a temp file and
@@ -138,7 +138,7 @@ harness-manage deploy 0.4.0 --dry-run --restart     # verify, print the plan, ch
    A failure restores the links and config from the backup (exit 5).
 5. With `--workrelay-dir DIR --workrelay-ref REF`: `git -C DIR fetch origin` and
    `git -C DIR merge --ff-only REF`. Unrelated uncommitted files are kept; nothing
-   is ever stashed or discarded. Unreleased: afterwards HEAD must equal REF (a
+   is ever stashed or discarded. 0.4.12: afterwards HEAD must equal REF (a
    "downgrade" `merge --ff-only` prints "Already up to date", exits 0 and leaves
    HEAD where it was). A failed fetch or merge, or a HEAD that is not REF, fails the
    deploy *before any restart*: the switch is restored and deploy exits 5
@@ -156,7 +156,7 @@ harness-manage deploy 0.4.0 --dry-run --restart     # verify, print the plan, ch
    cwd `$HOME` made headerless native requests time out). `opencode api` calls
    made by deploy use the same clean environment.
    If that fails, `current` and the config are rolled back to the old release.
-   Unreleased: deploy then restarts the service and the gateway on the restored
+   0.4.12: deploy then restarts the service and the gateway on the restored
    release (and puts the workrelay checkout back at the recorded HEAD if step 5
    moved it) and exits 5; if that restart also fails it exits 8 and says the
    release is DOWN. Before, a failed restart left the gateway stopped and the
