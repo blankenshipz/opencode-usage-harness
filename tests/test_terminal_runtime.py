@@ -1,3 +1,4 @@
+import tests  # noqa: F401  isolation guard: fresh temp HARNESS_STATE_DIR, refuses a live one
 import hashlib
 import json
 import sqlite3

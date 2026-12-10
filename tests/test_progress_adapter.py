@@ -1,3 +1,4 @@
+import tests  # noqa: F401  isolation guard: fresh temp HARNESS_STATE_DIR, refuses a live one
 import importlib.util
 from pathlib import Path
 import unittest

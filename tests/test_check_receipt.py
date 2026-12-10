@@ -1,3 +1,4 @@
+import tests  # noqa: F401  isolation guard: fresh temp HARNESS_STATE_DIR, refuses a live one
 import json
 import os
 import signal
@@ -23,6 +24,9 @@ class CheckReceiptTest(unittest.TestCase):
             self.addCleanup(state.cleanup)
         run_env = os.environ.copy()
         run_env["HARNESS_STATE_DIR"] = state if isinstance(state, str) else state.name
+        # Host free space must not decide these tests (the 2 GiB default reserve blocks on a full
+        # disk); the capacity tests pass --reserve-bytes, which takes precedence.
+        run_env["HARNESS_MIN_FREE_BYTES"] = "0"
         if env:
             run_env.update(env)
         result = subprocess.run([str(BIN), *args], env=run_env, text=True, capture_output=True)
@@ -62,6 +66,7 @@ class CheckReceiptTest(unittest.TestCase):
         state = tempfile.mkdtemp()
         env = os.environ.copy()
         env["HARNESS_STATE_DIR"] = state
+        env["HARNESS_MIN_FREE_BYTES"] = "0"
         process = subprocess.Popen(
             [str(BIN), "--label", "interrupt", "--", sys.executable, "-c", "import time; time.sleep(30)"],
             env=env, text=True, stdout=subprocess.PIPE, stderr=subprocess.PIPE,

@@ -194,8 +194,12 @@ def _rpc(command: list[str], timeout: float = 20) -> dict[str, Any]:
             msg = {"jsonrpc": "2.0", "method": method}
             if ident is not None:
                 msg.update(id=ident, params=params or {})
-            proc.stdin.write((json.dumps(msg) + "\n").encode())
-            proc.stdin.flush()
+            try:
+                proc.stdin.write((json.dumps(msg) + "\n").encode())
+                proc.stdin.flush()
+            except (OSError, ValueError):
+                # app-server exited or closed stdin between replies (EPIPE, or a closed stdin file).
+                raise QuotaRPCError("unexpected_eof") from None
         call("initialize", 1, {"clientInfo": {"name": "codex-quota", "version": "1.0"}, "capabilities": {}})
         deadline = time.monotonic() + timeout
         buffer = b''

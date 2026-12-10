@@ -8,6 +8,7 @@ configuration.
 from __future__ import annotations
 
 import argparse
+import contextlib
 import fcntl
 import hashlib
 import importlib.util
@@ -18,9 +19,11 @@ import pwd
 import re
 import shutil
 import shlex
+import signal
 import stat
 import subprocess
 import sys
+import threading
 import time
 import uuid
 from pathlib import Path, PurePosixPath
@@ -375,10 +378,36 @@ def wrappers(prefix: Path, directory: str = "bin") -> None:
         os.replace(temp, destination)
 
 
-def install(prefix: Path, source: Path, stage_only: bool = False, vendor: dict[str, Path] | None = None) -> str:
+SOURCE_COMMIT_RE = re.compile(r"^[0-9a-f]{40}([0-9a-f]{24})?$")
+
+
+def source_commit_of(source: Path, explicit: str | None = None) -> str | None:
+    """The git commit a release is staged from (Fable dec8 a2 L5): --source-commit, else the HEAD of
+    `source` when `source` is itself the top of a git checkout (never a parent repository's HEAD).
+    A `git archive` tree has no commit unless one is passed explicitly."""
+    if explicit:
+        if not SOURCE_COMMIT_RE.fullmatch(explicit):
+            fail("--source-commit must be a full lowercase hex commit id")
+        return explicit
+    if not (source / ".git").exists():
+        return None
+    try:
+        top = subprocess.run(["git", "-C", str(source), "rev-parse", "--show-toplevel"], capture_output=True, text=True, timeout=30)
+        head = subprocess.run(["git", "-C", str(source), "rev-parse", "HEAD"], capture_output=True, text=True, timeout=30)
+    except (OSError, subprocess.TimeoutExpired):
+        return None
+    if top.returncode or head.returncode or Path(top.stdout.strip()).resolve() != source.resolve():
+        return None
+    commit = head.stdout.strip()
+    return commit if SOURCE_COMMIT_RE.fullmatch(commit) else None
+
+
+def install(prefix: Path, source: Path, stage_only: bool = False, vendor: dict[str, Path] | None = None,
+            source_commit: str | None = None) -> str:
     if platform.system() not in {"Darwin", "Linux"}:
         fail("this installer supports macOS and Linux only")
     version, inventory = scan_source(source)
+    commit = source_commit_of(source, source_commit)
     vendor = dict(vendor or {})
     vendored: list[dict[str, object]] = []
     for name, tree in sorted(vendor.items()):
@@ -412,7 +441,7 @@ def install(prefix: Path, source: Path, stage_only: bool = False, vendor: dict[s
                     target = temporary / str(record["path"])
                     target.parent.mkdir(parents=True, exist_ok=True)
                     shutil.copytree(vendor[str(record["path"])], target, symlinks=True)
-                manifest = {"version": version, "files": inventory}
+                manifest = {"version": version, "files": inventory, "source_commit": commit}
                 if vendored:
                     manifest["vendored"] = vendored
                 (temporary / "manifest.json").write_text(json.dumps(manifest, sort_keys=True, indent=2) + "\n", encoding="utf-8")
@@ -523,6 +552,12 @@ DEFAULT_RESUME_COMMAND = "python3 -m workrelay.cli --config <bridge> resume-inte
 DEPLOY_FAILED_EXIT = 5
 DEPLOY_PREFLIGHT_EXIT = 7
 DEPLOY_RESUME_FAILED_EXIT = 6  # 0.4.7: deployed and loaded, but the post-restart resume hook failed
+# Fable dec8 a2 H1: the restart failed, the previous release was restored, and restarting it also failed:
+# the OpenCode service and/or the gateway are DOWN and need a manual restart.
+DEPLOY_DOWN_EXIT = 8
+BACKUP_MARKER = ".harness-deploy-backup"  # only backups carrying this marker are ever pruned
+DEFAULT_KEEP_BACKUPS = 20
+GIT_SHA_RE = re.compile(r"^[0-9a-f]{40}([0-9a-f]{24})?$")
 # workrelay 0.6.0 `resume-interrupted` exit codes (3 wins over 4, 4 over 5 when rows disagree).
 RESUME_EXIT_MEANINGS = {
     2: "error before any root ran",
@@ -553,7 +588,14 @@ class DeployContext:
         self.workrelay_ref = getattr(args, "workrelay_ref", None)
         self.resume_owner = getattr(args, "resume_owner", None)
         self.backups = Path(args.backup_dir).expanduser() if args.backup_dir else self.root / "backups"
-        self.config_files = [self.root / "state/config/opencode.json", self.root / "state/config/configure-choices.json", self.bridge, self.gateway / "mcp.json"]
+        # Everything deploy (configure.py) may rewrite; restored on any failure.  routing-policy.json:
+        # configure.py rewrites or deletes it (Fable dec8 a5 M2).
+        config = self.state_dir / "config"
+        self.config_files = [config / "opencode.json", config / "configure-choices.json", config / "routing-policy.json",
+                             self.bridge, self.gateway / "mcp.json"]
+        self.workrelay_checkout = bool(getattr(args, "workrelay_checkout", False))  # rollback: exact HEAD, not a merge
+        keep = getattr(args, "keep_backups", None)
+        self.keep_backups = DEFAULT_KEEP_BACKUPS if keep is None else int(keep)
         self.bridge_state = self.bridge_state_dir()
         self.managed_capability = self.managed_capability_file()
         resume = args.resume_command if args.resume_command is not None else os.environ.get("HARNESS_DEPLOY_RESUME_COMMAND")
@@ -763,31 +805,173 @@ def write_bridge_guard_entry(bridge: Path, release: Path) -> None:
         raise
 
 
-def backup_config(context: DeployContext, current: Path | None, previous: Path | None, stamp: str) -> Path:
+def atomic_write_bytes(target: Path, data: bytes, mode: int = 0o600) -> None:
+    """Write via a same-directory temp file and os.replace (Fable dec8 a2 L1): a crash or ENOSPC
+    leaves either the old or the new file, never a torn one."""
+    temporary = target.with_name(".%s.%s" % (target.name, uuid.uuid4().hex))
+    fd = os.open(temporary, os.O_WRONLY | os.O_CREAT | os.O_EXCL, mode)
+    try:
+        with os.fdopen(fd, "wb") as handle:
+            handle.write(data)
+            handle.flush()
+            os.fsync(handle.fileno())
+        os.chmod(temporary, mode)
+        os.replace(temporary, target)
+    except BaseException:
+        temporary.unlink(missing_ok=True)
+        raise
+
+
+def workrelay_checkout_dir(context: DeployContext) -> Path | None:
+    """The workrelay checkout whose HEAD each backup records: --workrelay-dir, else <root>/workrelay."""
+    if context.workrelay_dir:
+        return context.workrelay_dir
+    default = context.root / "workrelay"
+    return default if (default / ".git").exists() else None
+
+
+def git_rev(runner, directory: Path, rev: str = "HEAD") -> str | None:
+    code, out = runner(["git", "-C", str(directory), "rev-parse", "--verify", "--quiet", "%s^{commit}" % rev],
+                       cwd=str(directory), timeout=30)
+    value = (out or "").strip()
+    return value if code == 0 and GIT_SHA_RE.fullmatch(value) else None
+
+
+def backup_config(context: DeployContext, current: Path | None, previous: Path | None, stamp: str,
+                  release: str = "", workrelay_head: str | None = None) -> Path:
+    """A new private backup (0700 dir, 0600 files) of every file deploy may rewrite.
+
+    config-files.json records which files existed (and their modes) so a restore also removes a file
+    the failed deploy created.  workrelay-head.txt records the workrelay HEAD before the deploy
+    (Fable dec8 a2 H2).  The marker, written last, makes the backup this tool's, eligible for retention."""
+    if not context.backups.exists():
+        context.backups.mkdir(parents=True, mode=0o700)
     destination = context.backups / ("deploy-%s" % stamp)
-    destination.mkdir(parents=True, exist_ok=True)
+    suffix = 1
+    while True:
+        try:
+            destination.mkdir(mode=0o700)
+            break
+        except FileExistsError:
+            suffix += 1
+            destination = context.backups / ("deploy-%s-%d" % (stamp, suffix))
     os.chmod(destination, 0o700)
+    files = []
     for source in context.config_files:
-        if source.is_file():
-            shutil.copy2(source, destination / source.name)
-    (destination / "harness-current.txt").write_text((current.name if current else "") + "\n")
-    (destination / "harness-previous.txt").write_text((previous.name if previous else "") + "\n")
+        record = {"name": source.name, "path": str(source), "present": source.is_file()}
+        if record["present"]:
+            record["mode"] = stat.S_IMODE(source.stat().st_mode)
+            atomic_write_bytes(destination / source.name, source.read_bytes(), 0o600)
+        files.append(record)
+    atomic_write_bytes(destination / "config-files.json", (json.dumps(files, indent=2) + "\n").encode())
+    atomic_write_bytes(destination / "harness-current.txt", ((current.name if current else "") + "\n").encode())
+    atomic_write_bytes(destination / "harness-previous.txt", ((previous.name if previous else "") + "\n").encode())
+    checkout = workrelay_checkout_dir(context)
+    atomic_write_bytes(destination / "workrelay-head.txt", ((workrelay_head or "") + "\n").encode())
+    marker = {"tool": "harness-manage deploy", "created_ns": time.time_ns(), "from": current.name if current else None,
+              "to": release or None, "workrelay_dir": str(checkout) if checkout else None, "workrelay_head": workrelay_head}
+    atomic_write_bytes(destination / BACKUP_MARKER, (json.dumps(marker, sort_keys=True) + "\n").encode())
     return destination
+
+
+def read_backup_marker(directory: Path) -> dict | None:
+    marker = directory / BACKUP_MARKER
+    if directory.is_symlink() or not directory.is_dir() or marker.is_symlink() or not marker.is_file():
+        return None
+    try:
+        data = json.loads(marker.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return None
+    return data if isinstance(data, dict) and isinstance(data.get("created_ns"), int) else None
+
+
+def marked_backups(context: DeployContext) -> list[tuple[dict, Path]]:
+    """Backups this tool created (marker present and valid), newest first.  Unmarked ones are never listed."""
+    if not context.backups.is_dir() or context.backups.is_symlink():
+        return []
+    found = []
+    for entry in context.backups.iterdir():
+        if entry.name.startswith("deploy-"):
+            marker = read_backup_marker(entry)
+            if marker is not None:
+                found.append((marker, entry))
+    return sorted(found, key=lambda item: item[0]["created_ns"], reverse=True)
+
+
+def prune_backups(context: DeployContext, keep: int, protect: Path) -> list[Path]:
+    """Keep the newest `keep` marked backups; never touch unmarked (older, hand-made) ones.  keep <= 0: keep all."""
+    if keep <= 0:
+        return []
+    removed = []
+    for _, directory in marked_backups(context)[keep:]:
+        if directory == protect or directory.parent != context.backups:
+            continue
+        shutil.rmtree(directory)
+        removed.append(directory)
+    return removed
+
+
+def restore_config_files(backup: Path, config_files: list[Path]) -> None:
+    """Put each backed-up file back atomically with its recorded mode; remove one the deploy created."""
+    try:
+        records = {r["path"]: r for r in json.loads((backup / "config-files.json").read_text(encoding="utf-8"))}
+    except (OSError, ValueError, TypeError, KeyError):
+        records = {}
+    for target in config_files:
+        record = records.get(str(target))
+        saved = backup / target.name
+        if saved.is_file() and (record is None or record.get("present")):
+            mode = record.get("mode", 0o600) if record else stat.S_IMODE(saved.stat().st_mode)
+            atomic_write_bytes(target, saved.read_bytes(), int(mode))
+        elif record is not None and not record.get("present") and target.is_file() and not target.is_symlink():
+            target.unlink()
+
+
+class DeploySignal(BaseException):
+    """SIGTERM/SIGHUP during the switch-to-restart window (Fable dec8 a2 M1): unwinds like KeyboardInterrupt
+    so the switch is restored before the process exits."""
+    def __init__(self, signum: int) -> None:
+        super().__init__("signal %d" % signum)
+        self.signum = signum
+
+
+@contextlib.contextmanager
+def signals_raise():
+    if threading.current_thread() is not threading.main_thread():
+        yield
+        return
+
+    def handler(signum, _frame):
+        raise DeploySignal(signum)
+    saved = {}
+    for signum in (signal.SIGTERM, signal.SIGHUP):
+        saved[signum] = signal.signal(signum, handler)
+    try:
+        yield
+    finally:
+        for signum, previous in saved.items():
+            signal.signal(signum, previous)
 
 
 def deploy_plan(context: DeployContext, release: str, args) -> list[str]:
     plan = [
         "check idle: no pending asks in %d project(s) and no busy sessions%s" % (len(context.projects), " (wait up to %ss)" % args.wait if args.wait else ""),
-        "back up config files to %s/deploy-<stamp>" % context.backups,
+        "back up config files and the workrelay HEAD to %s/deploy-<stamp> (0700; keep the newest %s marked backups)"
+        % (context.backups, context.keep_backups if context.keep_backups > 0 else "all"),
         "switch current -> releases/%s, previous -> old current" % release,
         "update guard_entry in %s" % context.bridge,
     ]
     if args.restart:
-        plan += ["stop gateway (%s/gateway.pid)" % context.gateway, "opencode service stop; opencode service start", "start gateway (%s/start-gateway.sh)" % context.gateway]
+        plan += ["stop gateway (%s/gateway.pid, only if its command line is the gateway)" % context.gateway,
+                 "opencode service stop; opencode service start", "start gateway (%s/start-gateway.sh)" % context.gateway,
+                 "on a restart failure: restore the switch, restart service and gateway on the restored release "
+                 "(exit %d; exit %d if still down)" % (DEPLOY_FAILED_EXIT, DEPLOY_DOWN_EXIT)]
     plan.append("warm plugins and verify releases/%s is loaded in: %s" % (release, ", ".join(context.projects) or "(no projects)"))
     plan.insert(4, "regenerate native config: releases/%s/configure.py --models %s --state-dir %s --replace" % (release, context.models, context.state_dir))
     if context.workrelay_dir and context.workrelay_ref:
-        plan.insert(5, "git -C %s fetch origin; merge --ff-only %s" % (context.workrelay_dir, context.workrelay_ref))
+        step = ("checkout --detach %s (exact recorded HEAD)" if context.workrelay_checkout else "merge --ff-only %s") % context.workrelay_ref
+        plan.insert(5, "git -C %s fetch origin; %s; verify HEAD; a failure restores the switch and exits %d before any restart"
+                    % (context.workrelay_dir, step, DEPLOY_FAILED_EXIT))
     resume = context.default_resume("<restart-id>") if context.resume_default else context.resume_command
     if not args.restart:
         plan.append("resume hook: skipped (runs only after --restart)")
@@ -796,11 +980,34 @@ def deploy_plan(context: DeployContext, release: str, args) -> list[str]:
     return plan
 
 
-def restart_services(context: DeployContext, runner, sleep=time.sleep) -> None:
+def read_cmdline(pid: int) -> list[str] | None:
+    try:
+        raw = Path("/proc/%d/cmdline" % pid).read_bytes()
+    except OSError:
+        return None
+    return [part.decode("utf-8", "replace") for part in raw.split(b"\0") if part]
+
+
+def is_gateway_process(pid: int, gateway: Path, cmdline=read_cmdline) -> bool:
+    """Fable dec8 a2 L2: gateway.pid may be stale (restore, reboot) and name another process.  Only a
+    process whose command line runs the gateway (an mcp.mjs argument, or a path inside the gateway dir)
+    is signalled.  Without /proc (macOS) nothing can be verified, so nothing is killed."""
+    argv = cmdline(pid)
+    if not argv:
+        return False
+    inside = str(gateway.resolve()) + os.sep
+    return any(Path(arg).name == "mcp.mjs" or arg.startswith(inside) or arg.startswith(str(gateway) + os.sep) for arg in argv[1:])
+
+
+def restart_services(context: DeployContext, runner, sleep=time.sleep, cmdline=read_cmdline) -> None:
     pid_file = context.gateway / "gateway.pid"
     if pid_file.is_file():
         try:
             pid = int(pid_file.read_text().strip())
+            if pid <= 1 or not is_gateway_process(pid, context.gateway, cmdline):
+                print("deploy: %s names pid %d, which is not a running gateway (command line check); not signalled"
+                      % (pid_file, pid), file=sys.stderr)
+                raise ValueError("not the gateway")
             os.kill(pid, 15)
             for _ in range(20):
                 try:
@@ -971,33 +1178,65 @@ def run_configure(context: DeployContext, release: Path, runner) -> int:
     return code
 
 
-def update_workrelay(context: DeployContext, runner) -> str:
-    """git fetch + merge --ff-only; never stashes or discards local changes."""
+def update_workrelay(context: DeployContext, runner) -> tuple[str, bool]:
+    """(message, ok).  deploy: git fetch + merge --ff-only <ref>; rollback (workrelay_checkout): git fetch +
+    checkout --detach <sha>, the exact recorded pre-deploy HEAD.  Never stashes, resets or discards local
+    changes.  Afterwards HEAD must equal the ref (Fable dec8 a2 H2: a downgrade `merge --ff-only` prints
+    "Already up to date" and exits 0 without moving HEAD)."""
     if not context.workrelay_dir or not context.workrelay_ref:
-        return "workrelay update not requested"
+        return "workrelay update not requested", True
     directory = str(context.workrelay_dir)
     code, _ = runner(["git", "-C", directory, "fetch", "origin"], cwd=directory, timeout=120)
-    if code != 0:
-        return "workrelay update aborted: git fetch failed (exit %d); checkout unchanged" % code
-    code, _ = runner(["git", "-C", directory, "merge", "--ff-only", context.workrelay_ref], cwd=directory, timeout=120)
-    if code != 0:
-        return ("workrelay update aborted: merge --ff-only %s failed (exit %d): not a fast-forward or uncommitted "
-                "changes conflict; nothing was discarded or stashed, resolve by hand" % (context.workrelay_ref, code))
-    return "workrelay fast-forwarded to %s" % context.workrelay_ref
+    if code != 0 and not context.workrelay_checkout:
+        return "workrelay update aborted: git fetch failed (exit %d); checkout unchanged" % code, False
+    want = git_rev(runner, context.workrelay_dir, context.workrelay_ref)
+    if not want:
+        return "workrelay update aborted: %s does not name a commit in %s; checkout unchanged" % (context.workrelay_ref, directory), False
+    if context.workrelay_checkout:
+        code, _ = runner(["git", "-C", directory, "checkout", "--detach", want], cwd=directory, timeout=120)
+        if code != 0:
+            return ("workrelay restore aborted: checkout --detach %s failed (exit %d): uncommitted changes conflict; "
+                    "nothing was discarded or stashed, resolve by hand" % (want, code)), False
+    else:
+        code, _ = runner(["git", "-C", directory, "merge", "--ff-only", context.workrelay_ref], cwd=directory, timeout=120)
+        if code != 0:
+            return ("workrelay update aborted: merge --ff-only %s failed (exit %d): not a fast-forward or uncommitted "
+                    "changes conflict; nothing was discarded or stashed, resolve by hand" % (context.workrelay_ref, code)), False
+    head = git_rev(runner, context.workrelay_dir)
+    if head != want:
+        return ("workrelay update failed: HEAD is %s after the %s, expected %s (%s)"
+                % (head or "unknown", "checkout" if context.workrelay_checkout else "merge", want, context.workrelay_ref)), False
+    return ("workrelay checked out at %s (%s)" % (want, context.workrelay_ref) if context.workrelay_checkout
+            else "workrelay fast-forwarded to %s (%s)" % (context.workrelay_ref, want)), True
+
+
+def restore_workrelay(context: DeployContext, runner, head: str | None) -> str | None:
+    """Put the --workrelay-dir checkout back at the recorded pre-deploy HEAD if this deploy moved it."""
+    if not context.workrelay_dir or not context.workrelay_ref or not head:
+        return None
+    if git_rev(runner, context.workrelay_dir) == head:
+        return None
+    directory = str(context.workrelay_dir)
+    code, _ = runner(["git", "-C", directory, "checkout", "--detach", head], cwd=directory, timeout=120)
+    if code != 0 or git_rev(runner, context.workrelay_dir) != head:
+        return "workrelay NOT restored: checkout --detach %s failed (exit %d); restore it by hand" % (head, code)
+    return "workrelay restored to %s (detached)" % head
 
 
 def restore_switch(context: DeployContext, prefix: Path, backup: Path, current: Path | None, previous: Path | None) -> None:
-    """Put current/previous and the backed-up config files back."""
+    """Put current/previous and the backed-up config files back.
+
+    Order (Fable dec8 a2 L1): current first, so an interruption between the two links leaves current on
+    the pre-deploy release (deploy switches previous first for the same reason)."""
     if current:
         atomic_link(prefix / "current", current)
+    elif (prefix / "current").is_symlink():  # first deploy: there was no current
+        (prefix / "current").unlink()
     if previous:
         atomic_link(prefix / "previous", previous)
     elif current and (prefix / "previous").is_symlink():
         (prefix / "previous").unlink()
-    for target in context.config_files:
-        saved = backup / target.name
-        if saved.is_file():
-            shutil.copy2(saved, target)
+    restore_config_files(backup, context.config_files)
 
 
 # 0.4.4: the workrelay gateway refuses to start ("private MCP configuration unavailable") unless its
@@ -1131,6 +1370,21 @@ def gateway_permission_problems(context: DeployContext) -> list[str]:
     return problems
 
 
+def bridge_preflight(context: DeployContext) -> bool:
+    """Fable dec8 a2 M1: a corrupt bridge config used to raise after the switch; refuse before it."""
+    if not context.bridge.exists() and not context.bridge.is_symlink():
+        return True
+    try:
+        data = json.loads(context.bridge.read_text(encoding="utf-8"))
+    except (OSError, ValueError) as error:
+        print("deploy refused: %s is not readable JSON (%s); nothing was changed" % (context.bridge, type(error).__name__), file=sys.stderr)
+        return False
+    if not isinstance(data, dict):
+        print("deploy refused: %s is not a JSON object; nothing was changed" % context.bridge, file=sys.stderr)
+        return False
+    return True
+
+
 def gateway_preflight(context: DeployContext) -> bool:
     problems = gateway_permission_problems(context)
     if problems:
@@ -1162,6 +1416,12 @@ def deploy(prefix: Path, args, probe=None, runner=default_runner, sleep=time.sle
         link_target(prefix, "current")
         link_target(prefix, "previous")
     if not gateway_preflight(context):
+        return DEPLOY_PREFLIGHT_EXIT
+    if not bridge_preflight(context):
+        return DEPLOY_PREFLIGHT_EXIT
+    if context.workrelay_dir and context.workrelay_ref and not git_rev(runner, context.workrelay_dir):
+        print("deploy refused: %s is not a git checkout with a readable HEAD; its HEAD could not be recorded for a "
+              "restore. Nothing was changed." % context.workrelay_dir, file=sys.stderr)
         return DEPLOY_PREFLIGHT_EXIT
     if args.dry_run:
         print("0. preflight: %s" % ("release, current and previous verified against their manifests" if not args.skip_validate else "release verification skipped (--skip-validate)"))
@@ -1206,35 +1466,87 @@ def deploy(prefix: Path, args, probe=None, runner=default_runner, sleep=time.sle
             return DEPLOY_BUSY_EXIT
         current = link_target(prefix, "current") if not args.skip_validate else ((prefix / "current").resolve() if (prefix / "current").is_symlink() else None)
         previous = (prefix / "previous").resolve() if (prefix / "previous").is_symlink() else None
-        backup = backup_config(context, current, previous, stamp)
-        print("backup %s" % backup)
-        if current and current != release.resolve():
-            atomic_link(prefix / "previous", current)
-        atomic_link(prefix / "current", release.absolute())
-        print("current -> %s (previous %s)" % (release.name, current.name if current else "none"))
-        if context.bridge.is_file():
-            write_bridge_guard_entry(context.bridge, release.absolute())
-            print("guard_entry updated")
-        code = run_configure(context, release, runner)
-        if code != 0:
+        checkout = workrelay_checkout_dir(context)
+        workrelay_head = git_rev(runner, checkout) if checkout else None
+        backup = backup_config(context, current, previous, stamp, release.name, workrelay_head)
+        print("backup %s%s" % (backup, " (workrelay HEAD %s)" % workrelay_head if workrelay_head else ""))
+        for pruned in prune_backups(context, context.keep_backups, backup):
+            print("pruned old deploy backup %s" % pruned.name)
+        restored = False
+        old_name = current.name if current else "none"
+
+        def restore() -> None:
+            nonlocal restored
+            if restored:
+                return
+            restored = True
             restore_switch(context, prefix, backup, current, previous)
-            print("deploy failed: configure.py exit %d; rolled back to %s" % (code, current.name if current else "none"), file=sys.stderr)
-            return DEPLOY_FAILED_EXIT
-        print("native permission config regenerated")
-        if args.restart and not still_idle("before restart"):
-            restore_switch(context, prefix, backup, current, previous)
-            print("switch reverted to %s; nothing restarted" % (current.name if current else "none"), file=sys.stderr)
-            return DEPLOY_BUSY_EXIT
-        print(update_workrelay(context, runner))
-        if args.restart:
+            message = restore_workrelay(context, runner, workrelay_head)
+            if message:
+                print("deploy: %s" % message, file=sys.stderr)
+
+        restarting = False
+        # Fable dec8 a2 M1: from the first pointer change until the restart is done, any exception or
+        # SIGTERM/SIGHUP (DeploySignal) restores the switch and config before it propagates.
+        with signals_raise():
             try:
-                restart_services(context, runner, sleep=sleep)
-            except InstallError as error:
-                restore_switch(context, prefix, backup, current, previous)
-                print("deploy failed: restart: %s; rolled current back to %s (services may need a manual restart)"
-                      % (error, current.name if current else "none"), file=sys.stderr)
-                return DEPLOY_FAILED_EXIT
-            print("restarted opencode service and gateway")
+                # previous first: an interruption between the links leaves current on the old release.
+                if current and current != release.resolve():
+                    atomic_link(prefix / "previous", current)
+                atomic_link(prefix / "current", release.absolute())
+                print("current -> %s (previous %s)" % (release.name, old_name))
+                if context.bridge.is_file():
+                    write_bridge_guard_entry(context.bridge, release.absolute())
+                    print("guard_entry updated")
+                code = run_configure(context, release, runner)
+                if code != 0:
+                    restore()
+                    print("deploy failed: configure.py exit %d; rolled back to %s" % (code, old_name), file=sys.stderr)
+                    return DEPLOY_FAILED_EXIT
+                print("native permission config regenerated")
+                if args.restart and not still_idle("before restart"):
+                    restore()
+                    print("switch reverted to %s; nothing restarted" % old_name, file=sys.stderr)
+                    return DEPLOY_BUSY_EXIT
+                message, workrelay_ok = update_workrelay(context, runner)
+                print(message, file=sys.stdout if workrelay_ok else sys.stderr)
+                if not workrelay_ok:
+                    # Fable dec8 a2 M2: a requested workrelay update that failed is a failed deploy, before any restart.
+                    restore()
+                    print("deploy failed: workrelay update; switch reverted to %s; nothing restarted" % old_name, file=sys.stderr)
+                    return DEPLOY_FAILED_EXIT
+                if args.restart:
+                    restarting = True
+                    try:
+                        restart_services(context, runner, sleep=sleep)
+                    except InstallError as error:
+                        restore()
+                        print("deploy failed: restart: %s; rolled current back to %s; restarting it" % (error, old_name), file=sys.stderr)
+                        # Fable dec8 a2 H1: the gateway was stopped and the service may be down; bring both back
+                        # up on the restored release instead of leaving them down.
+                        try:
+                            restart_services(context, runner, sleep=sleep)
+                        except InstallError as again:
+                            print("deploy: restored %s but it is DOWN: %s. Restart by hand: harness-manage deploy %s --restart "
+                                  "(exit %d)" % (old_name, again, old_name, DEPLOY_DOWN_EXIT), file=sys.stderr)
+                            return DEPLOY_DOWN_EXIT
+                        print("deploy: restored %s and restarted the opencode service and gateway on it (exit %d)"
+                              % (old_name, DEPLOY_FAILED_EXIT), file=sys.stderr)
+                        return DEPLOY_FAILED_EXIT
+                    print("restarted opencode service and gateway")
+            except BaseException as error:
+                if not restored:
+                    try:
+                        restore()
+                        print("deploy interrupted (%s); switch and config restored to %s%s" % (
+                            type(error).__name__, old_name,
+                            "; the restart had begun: the service or gateway may be stopped, run `harness-manage deploy %s --restart`" % old_name
+                            if restarting else ""), file=sys.stderr)
+                    except BaseException as failure:
+                        print("deploy interrupted (%s) and the restore FAILED (%s: %s); backup %s holds the previous config, "
+                              "harness-current.txt the previous release" % (type(error).__name__, type(failure).__name__, failure, backup),
+                              file=sys.stderr)
+                raise
     finally:
         fcntl.flock(lock.fileno(), fcntl.LOCK_UN)
         lock.close()
@@ -1262,6 +1574,18 @@ def deployment_present(context: DeployContext) -> bool:
             or any(path.is_file() for path in context.config_files) or context.gateway_explicit or context.gateway.is_dir())
 
 
+def recorded_workrelay_head(context: DeployContext, current: str, previous: str) -> tuple[str | None, str]:
+    """The workrelay HEAD from before `current` was deployed over `previous`: the newest marked backup whose
+    marker says from=previous, to=current, for the same workrelay checkout."""
+    wanted = str(context.workrelay_dir)
+    for marker, directory in marked_backups(context):
+        head = marker.get("workrelay_head")
+        if (marker.get("from") == previous and marker.get("to") == current and marker.get("workrelay_dir") == wanted
+                and isinstance(head, str) and GIT_SHA_RE.fullmatch(head)):
+            return head, "recorded in %s" % directory.name
+    return None, ""
+
+
 def rollback(prefix: Path, args, probe=None, runner=default_runner, sleep=time.sleep, clock=time.monotonic) -> int:
     """Switch the live release back to `previous` (Fable H3).
 
@@ -1285,9 +1609,25 @@ def rollback(prefix: Path, args, probe=None, runner=default_runner, sleep=time.s
         swap_pointers(prefix, validate=validate)
         print("rolled back to %s (pointers only: no bridge, generated config or gateway under %s)" % (previous.name, context.root))
         return 0
+    overrides = {"release": previous.name}
+    if context.workrelay_dir:
+        # Fable dec8 a2 H2: restore the exact pre-deploy pair.  The workrelay HEAD recorded when `current` was
+        # deployed over `previous` (or an explicit --workrelay-ref) is checked out detached; `merge --ff-only`
+        # cannot go back.  Only the checkout named by --workrelay-dir is touched.
+        target = getattr(args, "workrelay_ref", None)
+        source = "--workrelay-ref"
+        if not target:
+            target, source = recorded_workrelay_head(context, current.name, previous.name)
+        if not target:
+            print("rollback refused: no deploy backup records the workrelay HEAD from before %s replaced %s (backups made "
+                  "by this tool carry %s); pass --workrelay-ref <sha>, or omit --workrelay-dir to leave workrelay as is. "
+                  "Nothing was changed." % (current.name, previous.name, BACKUP_MARKER), file=sys.stderr)
+            return DEPLOY_PREFLIGHT_EXIT
+        print("rollback: workrelay %s will be checked out at %s (%s)" % (context.workrelay_dir, target, source))
+        overrides.update(workrelay_ref=target, workrelay_checkout=True)
     command = "harness-manage deploy %s%s" % (previous.name, " --restart" if args.restart else "")
     print("rollback: running the same steps as `%s`%s" % (command, " (dry run)" if args.dry_run else ""))
-    deploy_args = argparse.Namespace(**{**vars(args), "release": previous.name})
+    deploy_args = argparse.Namespace(**{**vars(args), **overrides})
     code = deploy(prefix, deploy_args, probe=probe, runner=runner, sleep=sleep, clock=clock)
     if code != 0 or args.dry_run:
         if code == 4:  # Fable L1: the switch happened; only the warm check failed
@@ -1366,12 +1706,16 @@ def parser() -> argparse.ArgumentParser:
     for name in ("install", "update", "stage"):
         command = sub.add_parser(name)
         command.add_argument("--source", required=True, help="reviewed local source checkout")
+        command.add_argument("--source-commit", metavar="SHA",
+                             help="git commit the source tree was exported from (recorded in the manifest; default: HEAD when --source is a git checkout)")
         command.add_argument("--vendor-claude-auth", type=Path, metavar="DIR",
                              help="built opencode-claude-auth tree to carry as plugins/v2/claude-auth (recorded in the manifest as a tree digest)")
     command = sub.add_parser("activate")
     command.add_argument("--version", required=True)
     command.add_argument("--provenance", type=Path, required=True)
     sub.add_parser("status")
+    command = sub.add_parser("verify", help="validate a staged release against its manifest (exit 0 when it matches)")
+    command.add_argument("release", help="release name under <prefix>/releases")
     rollback_command = sub.add_parser("rollback", help="deploy the previous release (same steps and options as deploy)")
     command = sub.add_parser("deploy", help="restart-safe switch to a staged release")
     command.add_argument("release", help="staged release name under <prefix>/releases")
@@ -1398,9 +1742,14 @@ def add_deploy_options(command: argparse.ArgumentParser) -> None:
     command.add_argument("--models", help="models.json for configure.py (default <prefix>/../models.json)")
     command.add_argument("--state-dir", dest="deploy_state_dir", help="state dir for configure.py (default <prefix>/../state)")
     command.add_argument("--workrelay-dir", help="live workrelay git checkout to fast-forward (with --workrelay-ref)")
-    command.add_argument("--workrelay-ref", help="ref to merge --ff-only after git fetch origin, e.g. origin/main")
+    command.add_argument("--workrelay-ref", help="deploy: ref to merge --ff-only after git fetch origin, e.g. origin/main (HEAD "
+                         "must equal it afterwards); rollback: commit to check out detached (default: the HEAD recorded "
+                         "in the backup of the deploy being rolled back)")
     command.add_argument("--resume-owner", help="workrelay owner for resume-interrupted (default authorized_owner in the bridge config)")
     command.add_argument("--skip-validate", action="store_true", help="skip manifest validation of the release")
+    command.add_argument("--keep-backups", type=int, default=DEFAULT_KEEP_BACKUPS, metavar="N",
+                         help="keep the newest N deploy backups made by this tool (marker %s); older unmarked backups are "
+                              "never pruned; 0 keeps all (default %d)" % (BACKUP_MARKER, DEFAULT_KEEP_BACKUPS))
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -1410,10 +1759,20 @@ def main(argv: list[str] | None = None) -> int:
         state = checked_state(args.state_dir)
         if args.command in {"install", "update", "stage"}:
             vendor = {"plugins/v2/claude-auth": args.vendor_claude_auth.expanduser()} if args.vendor_claude_auth else None
-            version = install(prefix, Path(args.source).expanduser(), stage_only=args.command == "stage", vendor=vendor)
+            version = install(prefix, Path(args.source).expanduser(), stage_only=args.command == "stage", vendor=vendor,
+                              source_commit=args.source_commit)
             print(("staged %s" if args.command == "stage" else "installed %s") % version)
         elif args.command == "activate":
             print("activated %s" % activate(prefix, args.version, args.provenance))
+        elif args.command == "verify":
+            if not VERSION_RE.fullmatch(args.release):
+                fail("invalid release name")
+            release = prefix / "releases" / args.release
+            if release.is_symlink() or not release.is_dir():
+                fail("no staged release %s" % args.release)
+            validate_release(release)
+            commit = json.loads((release / "manifest.json").read_text(encoding="utf-8")).get("source_commit")
+            print("verified %s (source_commit %s)" % (args.release, commit or "unrecorded"))
         elif args.command == "status":
             print(json.dumps(status(prefix, state), sort_keys=True))
         elif args.command == "deploy":
@@ -1426,6 +1785,12 @@ def main(argv: list[str] | None = None) -> int:
     except InstallError as error:
         print("error: %s" % error, file=sys.stderr)
         return 1
+    except DeploySignal as error:
+        print("error: interrupted by signal %d" % error.signum, file=sys.stderr)
+        return 128 + error.signum
+    except KeyboardInterrupt:
+        print("error: interrupted", file=sys.stderr)
+        return 130
 
 
 if __name__ == "__main__":
