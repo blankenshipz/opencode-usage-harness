@@ -109,20 +109,44 @@ harness-manage deploy 0.4.0 --dry-run --restart     # verify, print the plan, ch
    is busy; `--wait SECONDS` polls every 15 s first. `--force` skips the refusal.
    The check is repeated inside the prefix lock right before the switch and
    right before `--restart`; busy at either point exits 3 with the switch undone.
-2. Backs up `state/config/opencode.json`, `configure-choices.json`,
-   `workrelay-bridge.json` and `gateway/mcp.json` to `<root>/backups/deploy-<stamp>/`
-   (mode 700) with the old `current`/`previous` names.
-3. Points `current` at the release and `previous` at the old `current`, then
-   rewrites `guard_entry` in `workrelay-bridge.json` atomically (mode kept).
+2. Backs up `<state>/config/opencode.json`, `configure-choices.json`,
+   `routing-policy.json`, `workrelay-bridge.json` and `gateway/mcp.json` to a new
+   `<root>/backups/deploy-<stamp>/` (directory 0700, files 0600; a new `backups/`
+   is created 0700, an existing one is not re-moded) with the old
+   `current`/`previous` names, `config-files.json` (which files existed, and their
+   modes) and `workrelay-head.txt` (the HEAD of `--workrelay-dir`, else of
+   `<root>/workrelay` when it is a git checkout). Unreleased: a marker file
+   `.harness-deploy-backup` (written last) marks the backup as made by this tool;
+   `--keep-backups N` (default 20, `0` keeps all) prunes the oldest *marked*
+   backups only. Older backups without the marker (hand-made, or made before this
+   change) are never pruned.
+   Before this step (and in `--dry-run`) deploy refuses with exit 7 when
+   `workrelay-bridge.json` is not a JSON object, or when `--workrelay-dir` is not
+   a git checkout with a readable HEAD; nothing is changed.
+3. Points `previous` at the old `current`, then `current` at the release (in
+   that order, so an interruption between the two leaves `current` on the old
+   release), then rewrites `guard_entry` in `workrelay-bridge.json` atomically
+   (mode kept). Unreleased: from here until the restart is done, any exception,
+   Ctrl-C, SIGTERM or SIGHUP restores the links, the config files and the
+   workrelay HEAD before the error propagates (`harness-manage` exits 128+signal,
+   130 for Ctrl-C). A restore writes each file through a temp file and
+   `os.replace` with its recorded mode, and removes a config file that the failed
+   deploy created.
 4. Regenerates the native permission config with the new release's
    `configure.py --models <models> --state-dir <state> --replace` (`--models`
    default `<prefix>/../models.json`, `--state-dir` default `<prefix>/../state`).
    A failure restores the links and config from the backup (exit 5).
 5. With `--workrelay-dir DIR --workrelay-ref REF`: `git -C DIR fetch origin` and
-   `git -C DIR merge --ff-only REF`. Unrelated uncommitted files are kept; if they
-   conflict or it is not a fast-forward, only this step is aborted with a message.
-   Nothing is ever stashed or discarded.
-6. With `--restart`: stops the gateway (`gateway/gateway.pid`), runs
+   `git -C DIR merge --ff-only REF`. Unrelated uncommitted files are kept; nothing
+   is ever stashed or discarded. Unreleased: afterwards HEAD must equal REF (a
+   "downgrade" `merge --ff-only` prints "Already up to date", exits 0 and leaves
+   HEAD where it was). A failed fetch or merge, or a HEAD that is not REF, fails the
+   deploy *before any restart*: the switch is restored and deploy exits 5
+   (previously only this step was aborted and deploy still exited 0).
+6. With `--restart`: stops the gateway (`gateway/gateway.pid`; unreleased: only
+   when `/proc/<pid>/cmdline` shows the gateway, an `mcp.mjs` argument or a path
+   inside the gateway directory, so a stale pid naming another process is never
+   signalled; without `/proc` nothing is signalled), runs
    `opencode service stop` and `start`, and runs `gateway/start-gateway.sh`.
    Since 0.4.5 each runs under a clean environment: `env -i` with only `HOME`,
    `USER`, `LOGNAME`, `LANG`, `TERM` and a fixed `PATH` (plus the directory of
@@ -131,7 +155,12 @@ harness-manage deploy 0.4.0 --dry-run --restart     # verify, print the plan, ch
    working directory (an auto-started service with a polluted environment and
    cwd `$HOME` made headerless native requests time out). `opencode api` calls
    made by deploy use the same clean environment.
-   If that fails, `current` is rolled back to the old release (exit 5).
+   If that fails, `current` and the config are rolled back to the old release.
+   Unreleased: deploy then restarts the service and the gateway on the restored
+   release (and puts the workrelay checkout back at the recorded HEAD if step 5
+   moved it) and exits 5; if that restart also fails it exits 8 and says the
+   release is DOWN. Before, a failed restart left the gateway stopped and the
+   service possibly down, with only "services may need a manual restart".
 7. Warms each project's plugins and verifies the release path is loaded. Since
    0.4.3 it first waits for the restarted service: `GET /api/plugin` is retried
    every 2 s, for up to 60 s in total across all projects, until it returns
@@ -182,12 +211,18 @@ With `--force` and no projects the warm check verifies nothing and says so on st
 Exit codes: 0 deployed and loaded in every project; 1 error (bad release,
 verification); 3 busy, idle state unknown (since 0.4.7) or no projects; 4 a
 project does not load the release after the warm check (not rolled back; takes
-precedence over 6); 5 configure or restart failed (switch restored); 6 deployed
+precedence over 6); 5 configure, workrelay update or restart failed (switch
+restored; after a restart failure the restored release was restarted); 6 deployed
 and loaded, but the post-restart resume hook failed or was unavailable (since
 0.4.7; nothing reverted, re-run the printed hook command); 7 gateway
 directory permissions (preflight: `<root>`, `<root>/gateway` and its private
 subdirectories, the bridge state directory or an ancestor have the wrong owner or
-mode; nothing changed, apply the printed `chmod`).
+mode; nothing changed, apply the printed `chmod`; unreleased: also an unreadable
+bridge config or `--workrelay-dir` HEAD, and a rollback with `--workrelay-dir`
+but no recorded workrelay HEAD); 8 (unreleased) a restart failed, the switch was
+restored, and restarting the restored release failed too: the OpenCode service
+and/or gateway are down, restart by hand (`harness-manage deploy <old> --restart`);
+128+n deploy was interrupted by signal n (switch restored).
 
 0.4.7 in short: restarts (`--restart`, and the `opencode api` calls deploy makes)
 run under a clean environment (step 6); deploy exit 6 means the resume hook
@@ -225,6 +260,46 @@ wrapper runs `current/install.py`, so after rolling back to a release older than
 print "rolled back" and `status` would agree, while the config and `guard_entry`
 still name the other release. When `current` is older than 0.4.4, never use
 `rollback` to go forward; use `harness-manage deploy <release> --restart`.
+
+**Workrelay in a rollback (unreleased).** With `--workrelay-dir DIR`, rollback
+puts that checkout back at the exact HEAD recorded in the backup of the deploy
+being rolled back (the newest marked backup whose marker says `from` =
+`previous`, `to` = `current`, same `DIR`), with `git checkout --detach <sha>`
+(never reset, stash or `--force`; a conflict with uncommitted changes fails the
+rollback before any restart and restores the switch). `--workrelay-ref SHA`
+overrides the recorded HEAD. With `--workrelay-dir` but no recorded HEAD and no
+`--workrelay-ref`, rollback refuses (exit 7). Without `--workrelay-dir`, workrelay
+is not touched. So a rollback restores the exact pre-deploy harness + workrelay
+pair, instead of the old harness with the new workrelay.
+
+### Live scripts (unreleased)
+
+`scripts/deploy-live.sh` and `scripts/rollback-live.sh` (in the source checkout,
+not in a release) run the installer from an empty environment (`env -i` with
+`HOME`, `USER`, `LOGNAME`, `LANG` and a fixed `PATH`; nothing from the calling
+shell, such as a sourced `env.sh` or `HARNESS_STATE_DIR`), with `--restart` (omit
+with `--no-restart`), `--resume-command ''` (resume hook disabled) and one
+`--project` per argument. Both print each command before running it and accept
+`--dry-run`, which verifies and prints the plan only:
+
+```
+scripts/deploy-live.sh --prefix <prefix> --dry-run <release> <project>...
+scripts/deploy-live.sh --prefix <prefix> [--wait 1800] [--workrelay-dir <dir> --workrelay-ref <ref>] <release> <project>...
+scripts/rollback-live.sh --prefix <prefix> --dry-run [--workrelay-dir <dir>] <project>...
+scripts/rollback-live.sh --prefix <prefix> [--workrelay-dir <dir> [--workrelay-ref <sha>]] <project>...
+```
+
+`deploy-live.sh` runs `releases/<release>/install.py` by path after
+`install.py verify <release>`. `rollback-live.sh` does not use `harness-manage`
+(that runs `current/install.py`, possibly an old release): it runs the newest
+release (version sort) whose own `install.py verify` exists and passes, or
+`--installer PATH`. Exit codes are the installer's.
+
+`install.py verify <release>` (unreleased) validates a staged release against its
+manifest and prints the manifest's `source_commit`. Manifests now record
+`source_commit`: `--source-commit SHA` on `stage`/`install`/`update`, else the
+HEAD of `--source` when it is itself the top of a git checkout, else `null` (a
+`git archive` tree).
 
 ## Commit attribution
 
