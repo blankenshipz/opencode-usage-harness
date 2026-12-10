@@ -30,7 +30,7 @@ import { createDispatchCanceller, cancelInputSchema } from './task-dispatch-canc
 import { createResultDelivery } from './result-delivery.mjs';
 import { parkMonitor as defaultParkMonitor, parkedResult } from './park-yield.mjs';
 import { createRouterCompactor } from './router-maintenance.mjs';
-import { dispatchThrottle, budgetBrake } from './quota-throttle.mjs';
+import { dispatchThrottle, budgetBrake, throttleDemotion, throttleCode, throttleDenialRecord, logThrottleEvent } from './quota-throttle.mjs';
 import { createStaleReconciler } from './dispatch-reconcile.mjs';
 import { midRunCompactionEnabled, midRunCompactionDecision, settleMidRunCompaction, admitMidRunCompaction, recordAdmitted, recordAdmissionFailure, recordBaseline, buildContinuation, activeContinuation, midRunCompactionStatus, pendingCompactionPreservation, BRIEF_LIMIT } from './mid-run-compaction.mjs';
 
@@ -468,7 +468,7 @@ export function taskWorkStatus(state,rootID,taskId) {
   return {...totals,due:totals.steps-(review?.steps??0)>=240 || totals.continuations-(review?.continuations??0)>=12,limits:{steps:240,continuations:12}};
 }
 const gitBranch = directory => new Promise((resolve,reject)=>execFile('git',['-C',directory,'rev-parse','--abbrev-ref','HEAD'],{timeout:3000},(error,stdout)=>error?reject(error):resolve(String(stdout))));
-export async function installTaskDispatch(ctx, { registry = createRegistry(), globalRegistry = createRegistry(statePath('dispatch-global-writers')), loadSessions = runtimeSessions, loadSources = runtimeIntentSources, loadCompletionReceipt = runtimeCompletionReceipt, loadTerminalReceipt = runtimeTerminalReceipt, loadFinalText = runtimeFinalText, loadDeliveryEvidence = runtimeDeliveryEvidence, deliverySchedule, now = Date.now, loadQuota = readRoutingQuota, loadRoutingPolicy = readRoutingPolicy, resolvePublicationScope: discoverPublicationScope = resolvePublicationScope, grantPath, configRoot, parkMonitor = defaultParkMonitor, appendOutcome, selfCheck, loadVerdicts = readReviewVerdicts } = {}) {
+export async function installTaskDispatch(ctx, { registry = createRegistry(), globalRegistry = createRegistry(statePath('dispatch-global-writers')), loadSessions = runtimeSessions, loadSources = runtimeIntentSources, loadCompletionReceipt = runtimeCompletionReceipt, loadTerminalReceipt = runtimeTerminalReceipt, loadFinalText = runtimeFinalText, loadDeliveryEvidence = runtimeDeliveryEvidence, deliverySchedule, now = Date.now, loadQuota = readRoutingQuota, loadRoutingPolicy = readRoutingPolicy, resolvePublicationScope: discoverPublicationScope = resolvePublicationScope, grantPath, configRoot, parkMonitor = defaultParkMonitor, appendOutcome, selfCheck, loadVerdicts = readReviewVerdicts, logThrottle = logThrottleEvent } = {}) {
   if (!ctx.agent?.list) return;
   if (typeof ctx.tool?.hook==='function') await ctx.tool.hook('execute.before', async event => {
     if (event?.tool!=='bash' && event?.tool!=='shell') return;
@@ -678,7 +678,13 @@ export async function installTaskDispatch(ctx, { registry = createRegistry(), gl
     // Intent corrections never block a handoff; they are reported with its result.
     const dispatch = async (input, context) => {
       const intentNotes = [];
-      const result = await admitAndRun(input, context, intentNotes);
+      // dec10: routing notes the router should see (tier demotion, identical rerun); never block.
+      intentNotes.dispatch = [];
+      let result = await admitAndRun(input, context, intentNotes);
+      if (intentNotes.dispatch.length) {
+        const notes = [...new Set(intentNotes.dispatch)];
+        result = { ...result, content: `${typeof result?.content === 'string' && result.content ? `${result.content}\n\n` : ''}${notes.map(note => `Dispatch note: ${note}`).join('\n')}`, metadata: { ...(result?.metadata ?? {}), dispatchNotes: notes } };
+      }
       if (!intentNotes.length) return result;
       const warning = intentWarning(input.taskId, [...new Set(intentNotes)]);
       return { ...result, content: `${typeof result?.content === 'string' && result.content ? `${result.content}\n\n` : ''}${warning}`, metadata: { ...(result?.metadata ?? {}), intentWarning: warning } };
@@ -951,7 +957,20 @@ export async function installTaskDispatch(ctx, { registry = createRegistry(), gl
         if (routedInput.routing?.reviewIndependence) routing.reviewIndependence=routedInput.routing.reviewIndependence;
         // r20 item 4: while quota pace is ahead, cap concurrently active new children per root.
         const throttled=dispatchThrottle({pace:routing.pace,newChild:!requested,compact:!!input.compact,review:routedInput.routing?.reviewIndependence==='required',rootID,records:state.records.filter(r=>r.key!==key),sessions,callerID:context.sessionID,quota,provider:String(routing.selected??'').split('/')[0]||undefined,agent:input.agent??input.subagent_type,priority:input.routing?.priority});
-        if (throttled) throw Object.assign(new Error(throttled.message),{code:'QUOTA_PACE_THROTTLED'});
+        if (throttled) {
+          // dec10 (a3 M1): every refusal is logged; the brake and the pace throttle have distinct codes.
+          try { logThrottle(throttleDenialRecord(throttled,{agent:input.agent??input.subagent_type,rootID,taskId:input.taskId,provider:String(routing.selected??'').split('/')[0]||undefined})); } catch { /* telemetry is optional */ }
+          throw Object.assign(new Error(throttled.message),{code:throttleCode(throttled.reason)});
+        }
+        // dec10 (a3 H3): at brake level >= 1, demote a new builder-family child one tier within its provider.
+        try {
+          const demotion=throttleDemotion({input:routedInput,routing,agents,quota,requested});
+          if (demotion) {
+            routing.throttleDemotion=demotion; routing.selected=demotion.to;
+            intentNotes.dispatch?.push(`weekly quota brake level ${demotion.level}: this new ${demotion.role} child runs on ${demotion.to} (the ${demotion.tierRole} tier) instead of ${demotion.from}; pass an explicit model or routing.priority 'user' to keep the configured tier`);
+            try { logThrottle({event:'demoted',reason:demotion.reason,level:demotion.level,agent:input.agent??input.subagent_type,rootID,taskId:input.taskId,from:demotion.from,to:demotion.to}); } catch {}
+          }
+        } catch { /* demotion is advisory: keep the selected model */ }
         let retainedCompactionEvidence;
         if (input.compact) {
           if (staleRebind) throw new Error('task-dispatch: deliver the current intent to this same child before compaction; compaction cannot rebind stale intent');

@@ -11,10 +11,13 @@
 //
 // Budget brake (r25): projects the weekly used percent at reset from the observed trailing burn
 // (burn-pacing windowBurn). Projected > 100%: level 1 caps builder children to 1 active per root;
-// level 2 (projected > 115% or used >= 90%) refuses new builder children unless user-requested.
+// level 2 (used >= 90%, or projected > 115% with at least MIN_USED_FOR_PROJECTED_HOLD used) refuses
+// new builder children unless user-requested. dec10 (a3 H3): at level >= 1, new senior-builder and
+// builder children are also demoted one tier within the provider (throttleDemotion).
 // Required reviews, verifier/reviewer agents, continuations and compaction are never braked.
 // Missing data fails open (0.4.7: a missing burn rate does not; see weeklyStatus). HARNESS_BUDGET_BRAKE=off disables it.
-import { quotaPace } from './dispatch-routing.mjs';
+import { quotaPace, modelReference } from './dispatch-routing.mjs';
+import { canonicalHarnessRole, harnessRoleIDs } from './agent-mode.mjs';
 import { windowBurn } from './burn-pacing.mjs';
 import fs from 'node:fs';
 import path from 'node:path';
@@ -92,11 +95,20 @@ export function weeklyProjection(quota, provider = 'openai', now = Date.now(), b
   return s && Number.isFinite(s.projected) ? { projected: s.projected, used: s.used, resetsAt: s.resetsAt } : undefined;
 }
 
-// Level from a status: 2 at projected > 115% or (projected > 100% and used >= 90%), 1 at projected > 100%.
-// Without a projection, used >= 90% alone is level 2: the brake never opens just because a rate is missing.
-const levelOf = s => !s ? 0 : Number.isFinite(s.projected)
-  ? (s.projected > 100 ? (s.projected > 115 || s.used >= 90 ? 2 : 1) : 0)
-  : (s.used >= 90 ? 2 : 0);
+// Level from a status (dec10, a3 M2/M3):
+//   2 at used >= 90% (with or without a projection: the brake never opens near the cap),
+//   2 at projected > 115% only once used >= MIN_USED_FOR_PROJECTED_HOLD (early in a week the
+//     12 h floor projects a few busy hours to several hundred percent; that is level 1, not a hold),
+//   1 at projected > 100%.
+export const MIN_USED_FOR_PROJECTED_HOLD = 35;
+export const HOLD_USED_PERCENT = 90;
+export const levelOf = s => {
+  if (!s || !Number.isFinite(s.used)) return 0;
+  if (s.used >= HOLD_USED_PERCENT) return 2;
+  if (!Number.isFinite(s.projected)) return 0;
+  if (s.projected > 115 && s.used >= MIN_USED_FOR_PROJECTED_HOLD) return 2;
+  return s.projected > 100 ? 1 : 0;
+};
 
 export function budgetBrake({ quota, provider = 'openai', now = Date.now(), agent, newChild, compact = false, review = false, userRequested = false,
   rootID, records, sessions, callerID, env = process.env, burn } = {}) {
@@ -137,7 +149,7 @@ export function dispatchThrottle({ pace, newChild, compact = false, review = fal
     message: `task-dispatch: QUOTA_PACE_THROTTLED: provider quota pace is ahead of the sustainable rate; ${active.length} children of this root are active (limit ${maxActive} while ahead). No child was launched. Wait for an active child to finish (or continue an existing child) before starting new work; this is pacing, not a permission denial.` };
 }
 
-// parity 4.11: brake level for a provider: 0 none, 1 projected > 100%, 2 projected > 115% or used >= 90%.
+// parity 4.11: brake level for a provider: 0 none, 1 projected > 100%, 2 used >= 90% or (projected > 115% and used >= 35%).
 // 0.4.7 (M6): used/resetsAt are reported whenever the weekly window is known, projected only with a rate.
 export function brakeLevel(quota, provider = 'openai', now = Date.now(), burn = windowBurn) {
   let p;
@@ -151,6 +163,44 @@ export function gateLevel(quota, provider = 'anthropic', now = Date.now(), burn 
   const { level } = brakeLevel(quota, provider, now, burn);
   return level >= 2 ? 'hold' : level === 1 ? 'slow' : 'ok';
 }
+// dec10 (a3 H3): at brake level >= 1 a NEW builder-family child is routed one tier down within its
+// provider: senior-builder -> the builder role's model, builder -> the quick-builder role's model,
+// builder-high -> builder. Never applied to continuations (running or warm sessions keep their
+// model), explicit models or overrides, required independent reviews, compaction or user-priority
+// work. builder -> quick-builder is skipped for risk high or complexity complex. Only applies when
+// the lower tier is configured on the same provider with a different model reference.
+// HARNESS_BUDGET_BRAKE=off or HARNESS_THROTTLE_DEMOTION=off disables it.
+export const DEMOTION_TIERS = Object.freeze({ 'senior-builder': 'builder', 'builder-high': 'builder', builder: 'quick-builder' });
+export function throttleDemotion({ input, routing, agents, quota, requested, now = Date.now(), env = process.env, burn } = {}) {
+  if (['off'].includes(String(env?.HARNESS_BUDGET_BRAKE ?? '').toLowerCase()) || String(env?.HARNESS_THROTTLE_DEMOTION ?? '').toLowerCase() === 'off') return undefined;
+  if (requested || input?.compact || input?.model !== undefined || routing?.modelOverride || input?.routing?.reviewIndependence === 'required'
+    || input?.routing?.priority === 'user' || !routing?.selected) return undefined;
+  const role = canonicalHarnessRole(input?.agent ?? input?.subagent_type);
+  const tierRole = DEMOTION_TIERS[role];
+  if (!tierRole) return undefined;
+  if (tierRole === 'quick-builder' && (input?.routing?.risk === 'high' || input?.routing?.complexity === 'complex')) return undefined;
+  const provider = String(routing.selected).split('/')[0];
+  const brake = brakeLevel(quota, provider, now, burn ?? windowBurn);
+  if (!(brake.level >= 1)) return undefined;
+  const target = modelReference((agents ?? []).find(a => harnessRoleIDs(tierRole).includes(a?.id ?? a?.name))?.model);
+  if (!target || target.split('/')[0] !== provider || target === routing.selected) return undefined;
+  return { from: routing.selected, to: target, role, tierRole, level: brake.level, projected: brake.projected, used: brake.used, reason: `weekly_brake_level_${brake.level}` };
+}
+
+// dec10 (a3 M1, b1 M4): every real brake/throttle refusal and demotion is one row in
+// quota-throttle.jsonl, distinct from the timer's hypothetical `decision` rows.
+export const THROTTLE_CODES = Object.freeze({ weekly_budget_brake: 'QUOTA_BUDGET_BRAKE', quota_pace_ahead: 'QUOTA_PACE_THROTTLED' });
+export const throttleCode = reason => THROTTLE_CODES[reason] ?? 'QUOTA_PACE_THROTTLED';
+export function logThrottleEvent(record, { file = statePath('telemetry', 'quota-throttle.jsonl'), now = Date.now(), io = fs } = {}) {
+  try { appendTelemetrySync(file, { at: new Date(now).toISOString(), ...record }, { io }); } catch { /* telemetry is best effort */ }
+}
+export function throttleDenialRecord(throttled, { agent, rootID, taskId, provider } = {}) {
+  return { event: 'denied', reason: throttled.reason, code: throttleCode(throttled.reason), level: Number.isInteger(throttled.level) ? throttled.level : null,
+    agent: agent ?? null, rootID: rootID ?? null, taskId: taskId ?? null, provider: provider ?? null,
+    ...(Number.isFinite(throttled.projected) ? { projected: Math.round(throttled.projected * 10) / 10 } : {}),
+    ...(Array.isArray(throttled.active) ? { active: throttled.active.length } : {}), ...(Number.isInteger(throttled.maxActive) ? { maxActive: throttled.maxActive } : {}) };
+}
+
 // 0.4.7 (M6): every plugin instance runs a sampler, so one minute held 2 to 6 rows. One process-wide
 // registry keyed by file, provider and minute keeps one row each. A shape change needs a new key.
 const MAX_SAMPLE_KEYS = 4096;
