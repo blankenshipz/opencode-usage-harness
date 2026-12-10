@@ -48,6 +48,21 @@ history should read `<file>.1` before `<file>`. `cache-drift.jsonl` (16 MiB),
 `compression-diagnostics.jsonl` (2 MiB) and `token-saving.jsonl` (8 MiB) keep their own
 rotation, which already worked the same way.
 
+## Quota used per session burst (Unreleased)
+
+`telemetry/session-quota.jsonl` holds one `phase: "start"` row when a session makes its first model
+step after being idle (or first seen) and one `phase: "idle"` row at the next `session.idle`:
+`{v, at, event: "session_quota", phase, sessionID, parentID, rootID, agent, provider, model,
+burstMs (idle only), weeklyUsed, weeklyResetsAt, sessionUsed, quotaCheckedAt, quotaStale?}`.
+Used percents come from the local Claude quota cache (no network call; the subscription guard
+refreshes it on each Anthropic request), so they can be up to a minute old; non-Anthropic sessions
+have null gauges. The difference between a burst's two rows is an upper bound on its cost: other
+clients of the same subscription count too. `parentID`/`rootID` are null when the lineage is not yet
+known to the process.
+
+Completion ledger rows (`completions.sqlite3`, `record_json`) now also carry `variant`,
+`parent_id` and `root_id` (null when unknown).
+
 ## Worker progress in OpenChamber
 
 Foreground `task_dispatch` waits now publish a rate-limited activity summary to

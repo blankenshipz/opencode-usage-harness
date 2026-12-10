@@ -13,6 +13,7 @@ import { readAnthropicFinancialPolicy } from './anthropic-financial-policy.mjs';
 import { configuredCodexHome, managedConfigRoot, packageRoot, statePath } from './paths.mjs';
 import { recordCompletion as persistCompletion } from './completion-ledger.mjs';
 import { appendTelemetrySync } from './telemetry-append.mjs';
+import { createSessionQuotaRecorder, sessionLineage } from './session-quota.mjs';
 import { createRegistry } from './dispatch-registry.mjs';
 import { quotaRecoveryReceipt, enqueueQuotaRecovery, deliverQuotaRecovery, quotaRecoverySyntheticInput } from './quota-recovery.mjs';
 
@@ -95,7 +96,7 @@ export function createV2Guard({ readJSON = file => JSON.parse(readFileSync(file,
   }, env = process.env, now = () => new Date().toISOString(), recordCompletion = value => persistCompletion({
     database: statePath('telemetry', 'completions.sqlite3'), value, python: env.HARNESS_PYTHON || 'python3', env,
   }), registry = createRegistry(), readAnthropicUsage = fetchAnthropicUsage, anthropicQuotaCache,
-  readAnthropicPolicy = readAnthropicFinancialPolicy } = {}) {
+  readAnthropicPolicy = readAnthropicFinancialPolicy, lineage = sessionLineage, sessionQuota } = {}) {
   const quotaCache = anthropicQuotaCache ?? createQuotaCache({ now: () => Date.parse(now()), hardTtlMs: CLAUDE_DISABLED_OVERAGE_VERIFICATION_MS });
   // The default reader already owns the process-shared cache used by routing.
   // Injected readers are raw test/integration adapters and need that wrapper.
@@ -217,6 +218,8 @@ export function createV2Guard({ readJSON = file => JSON.parse(readFileSync(file,
         catch (error) { try { await recoverQuotaFailure(event,error); } catch { /* preserve the original failed admission */ } throw error; }
       };
       const steps = new Map();
+      // dec10 (b1 M5): quota used% at each session burst start and idle (session-quota.jsonl).
+      const sessionQuotaRecorder = sessionQuota ?? createSessionQuotaRecorder({ append: row => { try { append('session-quota', row); } catch { /* optional */ } }, lineage });
       await ctx.provider.transform(editor => {
         const provider = editor.get('openai')?.provider;
         // Throwing here makes Core disable this plugin AND all its request hooks.
@@ -272,6 +275,7 @@ export function createV2Guard({ readJSON = file => JSON.parse(readFileSync(file,
         try {
           for await (const event of ctx.event.subscribe({ signal: controller.signal })) {
             const data = event.data;
+            try { sessionQuotaRecorder.observe(event); } catch { /* telemetry is optional */ }
             if (event.type === 'session.deleted') {
               for (const key of steps.keys()) if (key.startsWith(`${data.sessionID}\u0000`)) steps.delete(key);
             }
@@ -286,8 +290,12 @@ export function createV2Guard({ readJSON = file => JSON.parse(readFileSync(file,
             // The durable ledger owns completion identity.  Do not append these
             // to the legacy JSONL stream: it cannot make an across-process
             // uniqueness claim atomically.
+            // dec10 (b1/a3 M4): variant and lineage (null when not yet known) for per-tree cost.
+            let lineageIDs = { parentID: null, rootID: null };
+            try { lineageIDs = lineage(data.sessionID); } catch {}
             const completion = { recorded_at: now(), message_id: data.assistantMessageID, session_id: data.sessionID,
-              model: step.model.id, provider: step.model.providerID, agent: step.agent,
+              model: step.model.id, provider: step.model.providerID, variant: step.model.variant ?? null, agent: step.agent,
+              parent_id: lineageIDs.parentID ?? null, root_id: lineageIDs.rootID ?? null,
               tokens: data.tokens, completed_at: event.created };
             try { await recordCompletion(completion); }
             catch {

@@ -29,6 +29,19 @@ export function noteSession(info) {
 }
 
 export const cachedParent = sessionID => parents.get(sessionID) ?? undefined;
+// dec10: {known, parentID} without any lookup (known && parentID null = a root session).
+export const knownParent = sessionID => parents.has(sessionID) ? { known: true, parentID: parents.get(sessionID) ?? null } : { known: false, parentID: null };
+// Root of a session from the cache only; undefined when any link is unknown.
+export function cachedRoot(sessionID, maxDepth = 16) {
+  let current = sessionID;
+  for (let depth = 0; depth < maxDepth; depth++) {
+    const link = knownParent(current);
+    if (!link.known) return undefined;
+    if (!link.parentID) return current;
+    current = link.parentID;
+  }
+  return undefined;
+}
 
 // Parent of a child session, or undefined for a root (or when it cannot be found).  Uses the cache first,
 // then one read-only session listing (shared by concurrent callers).

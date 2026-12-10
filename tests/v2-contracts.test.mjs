@@ -303,8 +303,10 @@ test('V2 event envelope records completion and links actual actor by the exact s
   const g = guard(); const h = await harness(g.plugin, undefined, undefined, [started, ended, ended]);
   await new Promise(resolve => setImmediate(resolve));
   assert.equal(g.writes.filter(row => row.name === 'completions').length, 1);
-  assert.equal(g.writes[0].value.tokens.input, 12);
-  assert.equal(g.writes[0].value.model, 'gpt-6-sol');
+  const completion = g.writes.find(row => row.name === 'completions');
+  assert.equal(completion.value.tokens.input, 12);
+  assert.equal(completion.value.model, 'gpt-6-sol');
+  assert.equal(completion.value.variant, 'high'); // dec10: variant on ledger rows
   h.cleanup();
   const rows = []; const outcomes = await harness(createV2TaskOutcomes({ append: async row => rows.push(row) }), undefined, undefined, [started]);
   await new Promise(resolve => setImmediate(resolve));
