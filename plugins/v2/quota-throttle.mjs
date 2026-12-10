@@ -19,6 +19,7 @@ import { windowBurn } from './burn-pacing.mjs';
 import fs from 'node:fs';
 import path from 'node:path';
 import { statePath } from './paths.mjs';
+import { appendTelemetrySync } from './telemetry-append.mjs';
 
 export const QUOTA_SAMPLE_MS = 10 * 60_000;
 export const THROTTLE_MAX_ACTIVE = 2;
@@ -171,8 +172,7 @@ export function logQuotaSample(paces, quota, { now = Date.now(), file = statePat
         ...(b.stale ? { stale: true } : {}), ...(b.reason ? { reason: b.reason } : {}) }));
     }
     if (!rows.length) return;
-    fsImpl.mkdirSync(path.dirname(file), { recursive: true });
-    fsImpl.appendFileSync(file, rows.join('\n') + '\n');
+    appendTelemetrySync(file, rows.join('\n') + '\n', { io: fsImpl }); // dec10: 0600, size-capped
   } catch { /* telemetry is best effort */ }
 }
 

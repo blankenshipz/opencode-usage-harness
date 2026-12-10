@@ -5,6 +5,7 @@ import fs from 'node:fs/promises';
 import path from 'node:path';
 import { statePath } from './paths.mjs';
 import { isSecretPath } from './shell-guard.mjs';
+import { appendTelemetry } from './telemetry-append.mjs';
 
 const DEFAULT_FILE = statePath('telemetry', 'execution-timing.jsonl');
 const MAX_QUEUE = 256;
@@ -92,8 +93,8 @@ export function installExecutionTiming(ctx, options = {}) {
     activeDrain = (async () => { try {
       await io.mkdir(path.dirname(file), { recursive: true, mode: 0o700 });
       try { await io.chmod(path.dirname(file), 0o700); } catch { /* best effort on restrictive filesystems */ }
-      await io.appendFile(file, `${batch.map(record => JSON.stringify(record)).join('\n')}\n`, { mode: 0o600 });
-      try { await io.chmod(file, 0o600); } catch { /* appendFile mode only applies on creation */ }
+      // dec10 (a3 M5): size-capped, rotates to <file>.1 (appendTelemetry also chmods 0600).
+      await appendTelemetry(file, batch, { io, ...(options.maxBytes ? { maxBytes: options.maxBytes } : {}) });
       if (reportedLoss) dropped = Math.max(0, dropped - reportedLoss);
     } catch {
       // Telemetry storage is intentionally unable to affect inference.

@@ -35,6 +35,19 @@ Deploying changed plugins requires updating any locally maintained release-integ
 manifest. Preserve the existing financial guard and use a planned reload compatible
 with your runtime; do not bypass required-plugin checks to make a plugin load.
 
+## File rotation (Unreleased)
+
+`execution-timing.jsonl`, `requests.jsonl`, `quota-throttle.jsonl`, `task-outcomes.jsonl`
+and `permission-park.jsonl` are written through one size-capped helper
+(`plugins/v2/telemetry-append.mjs`). When the next append would push a file past the
+cap (default 8 MiB, `HARNESS_TELEMETRY_MAX_BYTES` overrides), the file is renamed to
+`<file>.1`, replacing any older `.1`, so each stream keeps at most two files. Files are
+created 0600 in a 0700 directory, and an existing file is tightened to 0600 on the next
+append (before this, `quota-throttle.jsonl` was created 0644). Readers that need the full
+history should read `<file>.1` before `<file>`. `cache-drift.jsonl` (16 MiB),
+`compression-diagnostics.jsonl` (2 MiB) and `token-saving.jsonl` (8 MiB) keep their own
+rotation, which already worked the same way.
+
 ## Worker progress in OpenChamber
 
 Foreground `task_dispatch` waits now publish a rate-limited activity summary to

@@ -1,6 +1,6 @@
 // Staged V2 implementation. Do not load into the V1 service.
 // V2 contract: https://opencode.ai/v2/docs/build/plugins/migrate-v1/
-import { readFileSync, appendFileSync, mkdirSync } from 'node:fs';
+import { readFileSync } from 'node:fs';
 import path from 'node:path';
 import { execFile } from 'node:child_process';
 import { promisify } from 'node:util';
@@ -12,6 +12,7 @@ import { readProviderQuotas, catalogProviders } from './provider-quota.mjs';
 import { readAnthropicFinancialPolicy } from './anthropic-financial-policy.mjs';
 import { configuredCodexHome, managedConfigRoot, packageRoot, statePath } from './paths.mjs';
 import { recordCompletion as persistCompletion } from './completion-ledger.mjs';
+import { appendTelemetrySync } from './telemetry-append.mjs';
 import { createRegistry } from './dispatch-registry.mjs';
 import { quotaRecoveryReceipt, enqueueQuotaRecovery, deliverQuotaRecovery, quotaRecoverySyntheticInput } from './quota-recovery.mjs';
 
@@ -90,9 +91,7 @@ export function createV2Guard({ readJSON = file => JSON.parse(readFileSync(file,
   quotaCommand = path.join(packageRoot, 'bin/codex-quota'), quotaDeadline = quotaTimeout,
   runQuota = async (args, opts) => (await execFileAsync(quotaCommand, args, opts)).stdout,
   append = (file, value) => {
-    const telemetry = statePath('telemetry');
-    mkdirSync(telemetry, { recursive: true, mode: 0o700 });
-    appendFileSync(path.join(telemetry, `${file}.jsonl`), JSON.stringify(value) + '\n', { mode: 0o600 });
+    appendTelemetrySync(statePath('telemetry', `${file}.jsonl`), value); // dec10: size-capped
   }, env = process.env, now = () => new Date().toISOString(), recordCompletion = value => persistCompletion({
     database: statePath('telemetry', 'completions.sqlite3'), value, python: env.HARNESS_PYTHON || 'python3', env,
   }), registry = createRegistry(), readAnthropicUsage = fetchAnthropicUsage, anthropicQuotaCache,

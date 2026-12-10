@@ -24,6 +24,7 @@ import fs from 'node:fs/promises';
 import path from 'node:path';
 import { statePath } from './paths.mjs';
 import { installReviewVerdictTool } from './review-verdicts.mjs';
+import { appendTelemetry } from './telemetry-append.mjs';
 
 const statuses = ['in_progress', 'completed', 'blocked', 'failed'];
 const progressStates = ['working', 'waiting_dependency', 'needs_user_action'];
@@ -151,8 +152,7 @@ function normalizeBlocker(value) {
 }
 
 export function createV2TaskOutcomes({ dispatchOptions = {}, milestoneStore = createMilestoneStore(), append = async record => {
-  const file = statePath('telemetry', 'task-outcomes.jsonl'); await fs.mkdir(path.dirname(file), { recursive: true, mode: 0o700 });
-  const handle = await fs.open(file, 'a', 0o600); try { await handle.writeFile(JSON.stringify(record) + '\n'); } finally { await handle.close(); } await fs.chmod(file, 0o600);
+  await appendTelemetry(statePath('telemetry', 'task-outcomes.jsonl'), record); // dec10: size-capped
 }, loadContract = loadStoredContract, saveContract = saveStoredContract, loadArtifacts = loadStoredArtifacts, mutateArtifacts = mutateStoredArtifacts, now = () => Date.now() } = {}) {
   return { id: 'subscription.task-outcomes', async setup(ctx) {
     // Registered first so a guarded shell call is rejected before other before-hooks track it.
