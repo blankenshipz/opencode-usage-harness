@@ -555,6 +555,9 @@ DEPLOY_RESUME_FAILED_EXIT = 6  # 0.4.7: deployed and loaded, but the post-restar
 # Fable dec8 a2 H1: the restart failed, the previous release was restored, and restarting it also failed:
 # the OpenCode service and/or the gateway are DOWN and need a manual restart.
 DEPLOY_DOWN_EXIT = 8
+# 0.4.13 (Fable 0.4.12 Low): restoring the pre-deploy switch, config or workrelay HEAD itself failed (an OSError,
+# say); the backup directory holds the previous config and harness-current.txt the previous release.
+DEPLOY_RESTORE_FAILED_EXIT = 9
 BACKUP_MARKER = ".harness-deploy-backup"  # only backups carrying this marker are ever pruned
 DEFAULT_KEEP_BACKUPS = 20
 GIT_SHA_RE = re.compile(r"^[0-9a-f]{40}([0-9a-f]{24})?$")
@@ -946,6 +949,30 @@ def signals_raise():
     saved = {}
     for signum in (signal.SIGTERM, signal.SIGHUP):
         saved[signum] = signal.signal(signum, handler)
+    try:
+        yield
+    finally:
+        for signum, previous in saved.items():
+            signal.signal(signum, previous)
+
+
+class RestoreFailed(Exception):
+    """The pre-deploy restore raised (0.4.13); carries the original failure."""
+    def __init__(self, failure: BaseException) -> None:
+        super().__init__("%s: %s" % (type(failure).__name__, failure))
+        self.failure = failure
+
+
+@contextlib.contextmanager
+def signals_ignored():
+    """0.4.13 (Fable 0.4.12 Low): a second SIGTERM/SIGHUP/Ctrl-C while the restore runs is ignored, so the
+    restore is never left half done.  The restore is a handful of atomic renames and one git checkout."""
+    if threading.current_thread() is not threading.main_thread():
+        yield
+        return
+    saved = {}
+    for signum in (signal.SIGTERM, signal.SIGHUP, signal.SIGINT):
+        saved[signum] = signal.signal(signum, signal.SIG_IGN)
     try:
         yield
     finally:
@@ -1473,17 +1500,31 @@ def deploy(prefix: Path, args, probe=None, runner=default_runner, sleep=time.sle
         for pruned in prune_backups(context, context.keep_backups, backup):
             print("pruned old deploy backup %s" % pruned.name)
         restored = False
+        restore_failure = None
         old_name = current.name if current else "none"
 
         def restore() -> None:
-            nonlocal restored
+            # 0.4.13: `restored` is set only once the restore succeeded; a failed restore is not retried
+            # (RestoreFailed carries it to the handler below) and signals are ignored while it runs.
+            nonlocal restored, restore_failure
             if restored:
                 return
+            if restore_failure is not None:
+                raise RestoreFailed(restore_failure)
+            try:
+                with signals_ignored():
+                    restore_switch(context, prefix, backup, current, previous)
+                    message = restore_workrelay(context, runner, workrelay_head)
+            except Exception as failure:
+                restore_failure = failure
+                raise RestoreFailed(failure) from failure
             restored = True
-            restore_switch(context, prefix, backup, current, previous)
-            message = restore_workrelay(context, runner, workrelay_head)
             if message:
                 print("deploy: %s" % message, file=sys.stderr)
+
+        def restore_failed_message(cause: str, failure: RestoreFailed) -> str:
+            return ("deploy: %s and the restore FAILED (%s); backup %s holds the previous config, harness-current.txt "
+                    "the previous release (exit %d)" % (cause, failure, backup, DEPLOY_RESTORE_FAILED_EXIT))
 
         restarting = False
         # Fable dec8 a2 M1: from the first pointer change until the restart is done, any exception or
@@ -1534,6 +1575,10 @@ def deploy(prefix: Path, args, probe=None, runner=default_runner, sleep=time.sle
                               % (old_name, DEPLOY_FAILED_EXIT), file=sys.stderr)
                         return DEPLOY_FAILED_EXIT
                     print("restarted opencode service and gateway")
+            except RestoreFailed as failure:
+                # A restore called on a failure path (configure, idle check, workrelay, restart) raised.
+                print(restore_failed_message("deploy failed", failure), file=sys.stderr)
+                return DEPLOY_RESTORE_FAILED_EXIT
             except BaseException as error:
                 if not restored:
                     try:
@@ -1542,10 +1587,11 @@ def deploy(prefix: Path, args, probe=None, runner=default_runner, sleep=time.sle
                             type(error).__name__, old_name,
                             "; the restart had begun: the service or gateway may be stopped, run `harness-manage deploy %s --restart`" % old_name
                             if restarting else ""), file=sys.stderr)
-                    except BaseException as failure:
-                        print("deploy interrupted (%s) and the restore FAILED (%s: %s); backup %s holds the previous config, "
-                              "harness-current.txt the previous release" % (type(error).__name__, type(failure).__name__, failure, backup),
-                              file=sys.stderr)
+                    except RestoreFailed as failure:
+                        print(restore_failed_message("deploy interrupted (%s)" % type(error).__name__, failure), file=sys.stderr)
+                        if isinstance(error, Exception):
+                            return DEPLOY_RESTORE_FAILED_EXIT
+                        # A signal or Ctrl-C keeps its own exit (128+signal, 130).
                 raise
     finally:
         fcntl.flock(lock.fileno(), fcntl.LOCK_UN)
@@ -1625,6 +1671,10 @@ def rollback(prefix: Path, args, probe=None, runner=default_runner, sleep=time.s
             return DEPLOY_PREFLIGHT_EXIT
         print("rollback: workrelay %s will be checked out at %s (%s)" % (context.workrelay_dir, target, source))
         overrides.update(workrelay_ref=target, workrelay_checkout=True)
+    else:
+        # 0.4.13 (Fable 0.4.12 Low): the harness goes back but workrelay stays where it is; say so.
+        print("rollback: warning: no --workrelay-dir, so workrelay was not rolled back (it stays on its current commit); "
+              "pass --workrelay-dir DIR to restore the pre-deploy workrelay HEAD too", file=sys.stderr)
     command = "harness-manage deploy %s%s" % (previous.name, " --restart" if args.restart else "")
     print("rollback: running the same steps as `%s`%s" % (command, " (dry run)" if args.dry_run else ""))
     deploy_args = argparse.Namespace(**{**vars(args), **overrides})

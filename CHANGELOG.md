@@ -1,5 +1,16 @@
 # Changelog
 
+## 0.4.13 - 2026-12-10
+
+Fixes from the Fable review of 0.4.12 (SHIP WITH NOTES): the three Medium items and two Lows. No hard-deny or permission decision changes. Combined suites: Node 879 tests, Python 298 tests, all passing.
+
+- **Burn-pacing key (M1).** `plugins/v2/burn-pacing.mjs` keys trailing-burn samples on provider + scope + duration + the window's `kind`, `bucket`, `name`, `model` and `model_family` (`windowKey`). In 0.4.12 two weekly windows of one provider with the same scope and duration (several Codex buckets, or a second Anthropic account-scope weekly limit) shared one sample list and cleared each other's samples, so no burn rate was ever produced. Normalized Codex windows now carry `bucket` and `name`, and the legacy `quota.buckets` path in `quotaPace` tags each window with its bucket. Tests: two-window cases in `tests/v2-burn-pacing.test.mjs`.
+- **`rollback-live.sh` installer (M2).** Uses the installer of the `current` release when it has `verify` and passes it; falls back to the newest verified release only when current's installer has no `verify` command; refuses (exit 2) when current has `verify` but fails it. `--installer PATH` still overrides. It prints the installer and why it was chosen. A staged-but-undeployed newer release no longer drives an emergency rollback. Tests in `tests/test_deploy_safety.py`.
+- **Demotion target availability (M3).** `throttleDemotion` skips the demotion unless the lower tier passes the checks `selectDispatchModel` applies to its own route (new `routeUnavailableReason` in `plugins/v2/dispatch-routing.mjs`): a strict task fit admits only supported preferred candidates, and with routing policy v1 enabled a scoped quota that is ambiguous, exhausted (within the reserve), locked or past its reset makes the lower tier unusable. The child keeps its configured tier. Tests in `tests/v2-quota-throttle.test.mjs`.
+- **Restore error handling (Low).** In `install.py deploy`, `restored` is set only after the restore succeeded; a restore that raises (an `OSError`, say) is not retried and is reported as "restore FAILED" with the backup directory and new exit 9 (`DEPLOY_RESTORE_FAILED_EXIT`) instead of a traceback (an interrupting signal keeps its 128+signal exit). SIGTERM, SIGHUP and Ctrl-C are ignored while the restore runs, so a second signal cannot leave it half done. Tests in `tests/test_deploy_safety.py`.
+- **Rollback without `--workrelay-dir` (Low).** `rollback` and `rollback-live.sh` print a warning on stderr that workrelay was not rolled back.
+- Not changed: the other Lows of the review (detached workrelay, deploy failing when HEAD is ahead of the ref, stale `gateway.pid` with a live non-gateway process, first-write rotation of `execution-timing.jsonl`, the cross-process rotation race, the identical-rerun note's wording, scripts outside the staged release, bash 3.2 empty arrays).
+
 ## 0.4.12 - 2026-12-10
 
 Test isolation, deploy safety and cost quick wins (branches dec10-ha and dec10-hb). Combined suites: Node 876 tests, Python 290 tests, all passing.

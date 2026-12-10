@@ -51,3 +51,39 @@ test('dec10 #2: a jittered resets_at keeps one sample list; a reset moved > 1 h 
   windowBurn('anthropic', near, t0 + 2.5 * H, store);
   assert.equal([...store.values()][0].list.length, 2);
 });
+
+test('0.4.13 M1: two weekly windows with the same provider, scope and duration keep separate samples', () => {
+  const store = new Map();
+  // Two Codex-style buckets and an Anthropic-style second account weekly limit: same scope and duration.
+  const a = used => ({ ...weekly(used), kind: 'weekly', bucket: 'codex', name: 'secondary' });
+  const b = used => ({ ...weekly(used), kind: 'weekly', bucket: 'codex_other', name: 'secondary', resets_at: new Date(Date.parse(resets) + 30 * H).toISOString() });
+  let ra, rb;
+  for (let i = 0; i <= 6; i++) {
+    const at = t0 + i * 10 * 60_000;
+    ra = windowBurn('openai', a(40 + i * 0.5), at, store); // 3 pts/h
+    rb = windowBurn('openai', b(10 + i * 0.05), at, store); // 0.3 pts/h
+  }
+  assert.equal(store.size, 2, 'one key per window');
+  assert.ok(ra && Math.abs(ra.ratePerHour - 3) < 0.01 && ra.ahead, `window a rate ${ra?.ratePerHour}`);
+  assert.ok(rb && Math.abs(rb.ratePerHour - 0.3) < 0.01 && !rb.ahead, `window b rate ${rb?.ratePerHour}`);
+  // burnAhead over both windows sees the fast one.
+  const store2 = new Map();
+  for (let i = 0; i <= 6; i++) burnAhead('openai', [a(40 + i * 0.5), b(10 + i * 0.05)], t0 + i * 10 * 60_000, store2);
+  assert.equal(burnAhead('openai', [a(43.5), b(10.35)], t0 + 70 * 60_000, store2), true);
+  // Anthropic: kind distinguishes two account-scope weekly windows without names.
+  const store3 = new Map();
+  const all = used => ({ ...weekly(used), kind: 'weekly_all' }), other = used => ({ ...weekly(used), kind: 'weekly_other', resets_at: new Date(Date.parse(resets) + 30 * H).toISOString() });
+  let rall;
+  for (let i = 0; i <= 6; i++) { rall = windowBurn('anthropic', all(40 + i * 0.5), t0 + i * 10 * 60_000, store3); windowBurn('anthropic', other(5), t0 + i * 10 * 60_000, store3); }
+  assert.equal(store3.size, 2);
+  assert.ok(rall?.ahead);
+});
+
+test('0.4.13 M1: normalized Codex windows carry bucket and window names', async () => {
+  const { normalizeCodexQuota } = await import('../plugins/v2/provider-quota.mjs');
+  const now = t0;
+  const pool = normalizeCodexQuota({ checked_at: new Date(now).toISOString(), buckets: [
+    { name: 'codex', windows: [{ name: 'secondary', kind: 'weekly', duration_minutes: 10080, used_percent: 40, resets_at: new Date(now + 50 * H).toISOString() }] },
+    { name: 'codex_other', windows: [{ name: 'secondary', kind: 'weekly', duration_minutes: 10080, used_percent: 10, resets_at: new Date(now + 80 * H).toISOString() }] }] }, { now });
+  assert.deepEqual(pool.windows.map(w => [w.bucket, w.name]), [['codex', 'secondary'], ['codex_other', 'secondary']]);
+});

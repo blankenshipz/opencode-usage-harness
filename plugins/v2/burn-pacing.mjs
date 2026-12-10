@@ -1,5 +1,5 @@
 // r20 item 4: trailing burn-rate guard for weekly (>= 7 day) quota windows.
-// Records used_percent samples per window (provider + duration + reset) as quota snapshots are
+// Records used_percent samples per window (provider + scope + duration + kind/name labels) as quota snapshots are
 // seen and reports "ahead" when the trailing burn over the last ~3h exceeds the sustainable rate
 // to the reset ((100 - used) / hours left). quotaPace folds this into its existing "ahead"
 // pace, which drives the existing pace demotion. Observer only: it never blocks a dispatch.
@@ -9,15 +9,23 @@ const TRAIL_MS = 3 * 3600_000, MIN_SPAN_MS = 30 * 60_000, MAX_WINDOWS = 64, MAX_
 // window identity (provider + scope + duration), not the exact reset. The list remembers the
 // reset it belongs to; a reset that moves by more than RESET_TOLERANCE_MS is a new window and
 // starts a fresh list.
+// 0.4.13 (Fable 0.4.12 M1): the identity also carries the window's kind, name, bucket and model
+// labels, so two weekly windows of one provider with the same scope and duration (several Codex
+// buckets, a second Anthropic account-scope weekly limit) keep separate sample lists.
 export const RESET_TOLERANCE_MS = 3600_000;
 const samples = new Map(); // windowKey -> {resets, list: [{at, used}]}
 
 const ms = value => typeof value === 'number' ? (value > 1e12 ? value : value * 1000) : Date.parse(value);
 
+const label = value => typeof value === 'string' || typeof value === 'number' ? String(value) : '';
+export function windowKey(provider, window) {
+  return [provider, window?.scope, window?.duration_minutes, window?.kind, window?.bucket, window?.name, window?.model, window?.model_family].map(label).join('\0');
+}
+
 export function windowBurn(provider, window, now = Date.now(), store = samples) {
   const used = window?.used_percent, duration = window?.duration_minutes, resets = ms(window?.resets_at);
   if (!Number.isFinite(used) || !Number.isFinite(duration) || duration < WEEK_MINUTES || !Number.isFinite(resets) || resets <= now) return undefined;
-  const key = `${provider}\0${window.scope ?? ''}\0${duration}`;
+  const key = windowKey(provider, window);
   let entry = store.get(key);
   if (!entry || !Array.isArray(entry.list) || Math.abs(resets - entry.resets) > RESET_TOLERANCE_MS) {
     if (!entry && store.size >= MAX_WINDOWS) store.delete(store.keys().next().value);

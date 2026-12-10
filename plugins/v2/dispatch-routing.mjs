@@ -160,7 +160,7 @@ export function projectedAtReset(w, now=Date.now()) {
 export function quotaPace(quota, now=Date.now(), provider='openai') {
   const checked=Date.parse(quota?.pools ? quota.pools[provider]?.checked_at : quota?.checked_at);
   if (!Number.isFinite(checked) || now-checked>120000 || checked>now+5000) return 'unknown';
-  const windows=(quota.pools ? quota.pools[provider]?.windows?.filter(w=>w.scope==='account')??[] : provider==='openai' ? (quota.buckets??[]).flatMap(b=>b.windows??[]) : []).filter(w=>Number.isFinite(w.pace_delta));
+  const windows=(quota.pools ? quota.pools[provider]?.windows?.filter(w=>w.scope==='account')??[] : provider==='openai' ? (quota.buckets??[]).flatMap(b=>(b.windows??[]).map(w=>typeof b?.name==='string' && w && typeof w==='object' ? {...w,bucket:b.name} : w)) : []).filter(w=>Number.isFinite(w.pace_delta));
   if (!windows.length) return 'unknown';
   // r20 item 4: a trailing weekly burn above the sustainable rate to reset also counts as ahead.
   if (burnAhead(provider,windows,now)) return 'ahead';
@@ -170,6 +170,21 @@ export function quotaPace(quota, now=Date.now(), provider='openai') {
     || (w.remaining_percent<=10 && (!Number.isFinite(w.duration_minutes) || w.duration_minutes<10080)))) return 'ahead';
   if (windows.every(w=>w.pace_delta < -10)) return 'behind';
   return 'normal';
+}
+// 0.4.13 (Fable 0.4.12 M3): a model chosen after selectDispatchModel (the brake's throttle demotion)
+// must pass the same admission checks selectDispatchModel applies to its own fallback route:
+// a strict task fit admits only supported preferred candidates, and with routing policy v1 enabled
+// a scoped quota that is ambiguous, exhausted, locked or past its reset makes the route unusable.
+// Returns undefined when usable, else the reason.
+export function routeUnavailableReason(ref, { input, quota } = {}) {
+  const target=modelReference(ref);
+  if (!target) return 'invalid_reference';
+  const policy=quota?.routingPolicy;
+  const fitContext=taskFitContext({input:input ?? {},policy});
+  if (fitContext.strict && !fitContext.supportedPreferred.includes(target)) return 'task_fit_strict';
+  if (input?.routing && policy?.version===1 && policy.enabled===true
+    && scopedQuotaUnavailable(target,quota,Number.isFinite(policy.reservePercent) ? policy.reservePercent : 2)) return 'scoped_quota_unavailable';
+  return undefined;
 }
 // Model selection does not grant provider access or bypass the subscription guard.
 export const ROUTINE_MECHANICAL_DEMOTION=false;

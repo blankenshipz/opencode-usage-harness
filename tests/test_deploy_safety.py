@@ -159,6 +159,65 @@ class DeploySafetyTests(unittest.TestCase):
                 contextlib.redirect_stderr(io.StringIO()):
             self.assertEqual(INSTALL.main(["--prefix", str(self.prefix), "deploy", "0.4.0"]), 128 + signal.SIGHUP)
 
+    # --- restore error handling (0.4.13, Fable 0.4.12 Low) ------------------------------------------------
+    def test_restore_oserror_reports_restore_failed_with_exit_9_and_is_not_retried(self):
+        calls = []
+
+        def failing(*a, **kw):
+            calls.append(a)
+            raise OSError(28, "No space left on device")
+        with mock.patch.object(INSTALL, "restore_switch", side_effect=failing):
+            code, out, err = self.deploy(self.runner(configure_code=3))
+        self.assertEqual(code, INSTALL.DEPLOY_RESTORE_FAILED_EXIT)
+        self.assertIn("deploy failed and the restore FAILED (OSError: [Errno 28] No space left on device)", err)
+        self.assertIn("exit %d" % INSTALL.DEPLOY_RESTORE_FAILED_EXIT, err)
+        self.assertNotIn("rolled back to", err, "no success message after a failed restore")
+        self.assertEqual(len(calls), 1, "a failed restore is not retried")
+
+    def test_restore_oserror_after_an_exception_reports_restore_failed_not_a_traceback(self):
+        real = INSTALL.atomic_link
+
+        def failing_link(link, target):
+            if link.name == "current" and Path(target).name == "0.4.0":
+                raise OSError(5, "I/O error")
+            return real(link, target)
+        with mock.patch.object(INSTALL, "atomic_link", side_effect=failing_link), \
+                mock.patch.object(INSTALL, "restore_switch", side_effect=OSError(28, "No space left on device")):
+            code, out, err = self.deploy(self.runner())
+        self.assertEqual(code, INSTALL.DEPLOY_RESTORE_FAILED_EXIT)
+        self.assertIn("deploy interrupted (OSError) and the restore FAILED", err)
+        self.assertNotIn("switch and config restored", err)
+
+    def test_restore_failure_after_a_signal_keeps_the_signal_exit(self):
+        runner = self.runner(on_configure=lambda: os.kill(os.getpid(), signal.SIGTERM))
+        with mock.patch.object(INSTALL, "restore_switch", side_effect=OSError(28, "No space left on device")):
+            with self.assertRaises(INSTALL.DeploySignal):
+                self.deploy(runner)
+        self.assertIn("deploy interrupted (DeploySignal) and the restore FAILED", self.err.getvalue())
+
+    def test_second_sigterm_during_restore_is_ignored_and_the_restore_completes(self):
+        before = signal.getsignal(signal.SIGTERM)
+        real = INSTALL.restore_switch
+        seen = []
+
+        def interrupted(*a, **kw):
+            seen.append(signal.getsignal(signal.SIGTERM))
+            os.kill(os.getpid(), signal.SIGTERM)  # a second SIGTERM arrives mid-restore
+            return real(*a, **kw)
+        runner = self.runner(on_configure=lambda: os.kill(os.getpid(), signal.SIGTERM))
+        with mock.patch.object(INSTALL, "restore_switch", side_effect=interrupted):
+            with self.assertRaises(INSTALL.DeploySignal):
+                self.deploy(runner)
+        self.assertEqual(seen, [signal.SIG_IGN])
+        self.assert_pre_deploy_state()
+        self.assertIn("switch and config restored to 0.3.9", self.err.getvalue())
+        self.assertIs(signal.getsignal(signal.SIGTERM), before, "handlers are put back")
+        # On the configure-failure path too: the restore completes and the deploy reports exit 5.
+        with mock.patch.object(INSTALL, "restore_switch", side_effect=interrupted):
+            code, out, err = self.deploy(self.runner(configure_code=3))
+        self.assertEqual(code, INSTALL.DEPLOY_FAILED_EXIT, err)
+        self.assert_pre_deploy_state()
+
     # --- workrelay HEAD record / verify / restore (a2 H2, M2) ------------------------------------------
     def test_backup_records_workrelay_head_and_is_private(self):
         repo = GitFixture(self.root)
@@ -225,6 +284,18 @@ class DeploySafetyTests(unittest.TestCase):
         code, out, err = self.deploy(self.runner(), function=INSTALL.rollback, workrelay_dir=str(repo.work), workrelay_ref=repo.v1)
         self.assertEqual(code, 0, err)
         self.assertEqual((self.links(), repo.head()), (("0.3.9", "0.4.0"), repo.v1))
+
+    def test_rollback_without_workrelay_dir_warns_that_workrelay_was_not_rolled_back(self):
+        # 0.4.13 (Fable 0.4.12 Low).
+        code, out, err = self.deploy(self.runner())
+        self.assertEqual(code, 0, err)
+        code, out, err = self.deploy(self.runner(), function=INSTALL.rollback)
+        self.assertEqual(code, 0, err)
+        self.assertEqual(self.links(), ("0.3.9", "0.4.0"))
+        self.assertIn("rollback: warning: no --workrelay-dir, so workrelay was not rolled back", err)
+        repo = GitFixture(self.root)
+        code, out, err = self.deploy(self.runner(), function=INSTALL.rollback, workrelay_dir=str(repo.work), workrelay_ref=repo.v1)
+        self.assertNotIn("workrelay was not rolled back", err)
 
     # --- retention (a2 M4/L3/L4) ----------------------------------------------------------------------
     def test_keep_backups_prunes_only_marked_backups(self):
@@ -363,17 +434,63 @@ class LiveScriptTests(unittest.TestCase):
         self.assertEqual(self.script("deploy-live.sh", "--prefix", str(self.prefix), "9.9.8-a").returncode, 2, "projects required")
         self.assertEqual(self.script("deploy-live.sh", "--prefix", str(self.prefix), "9.9.8-a", "rel/proj").returncode, 2)
 
-    def test_rollback_live_uses_newest_validated_installer_and_skips_others(self):
-        broken = self.prefix / "releases/9.9.99-old"
+    def stage(self, version):
+        from tests.test_release_preflight import allowlisted_source
+        source = allowlisted_source(self.root / ("source-" + version))
+        (source / "VERSION").write_text(version + "\n")
+        run = subprocess.run([sys.executable, str(source / "install.py"), "--prefix", str(self.prefix), "stage",
+                              "--source", str(source)], capture_output=True, text=True, timeout=120)
+        self.assertEqual(run.returncode, 0, run.stderr)
+
+    def test_rollback_live_prefers_the_current_installer_over_a_newer_staged_release(self):
+        # 0.4.13 (Fable 0.4.12 M2): a staged-but-undeployed newer release never drives the rollback.
+        self.stage("9.9.99-new")
+        broken = self.prefix / "releases/9.9.999-old"
         broken.mkdir()
         (broken / "install.py").write_text("import sys\nsys.exit(2)\n")
         run = self.script("rollback-live.sh", "--dry-run", "--prefix", str(self.prefix), self.project)
         self.assertEqual(run.returncode, 0, run.stderr)
-        self.assertIn("skipping 9.9.99-old", run.stderr)
-        self.assertIn("rollback-live: installer %s/releases/9.9.9-b/install.py" % self.prefix, run.stdout)
+        self.assertIn("rollback-live: installer %s/releases/9.9.9-b/install.py (current release 9.9.9-b)" % self.prefix, run.stdout)
+        self.assertNotIn("9.9.99-new/install.py", run.stdout)
+        self.assertNotIn("skipping", run.stderr)
         self.assertIn("rollback --restart --dry-run --resume-command ''", run.stdout)
         self.assertIn("would swap current/previous only", run.stdout)
         self.assertEqual(self.links(), ("9.9.9-b", "9.9.8-a"))
+
+    def test_rollback_live_falls_back_to_newest_verified_only_when_current_lacks_verify(self):
+        # current's installer predates `verify`: fall back, skipping releases without verify or failing it.
+        (self.prefix / "releases/9.9.9-b/install.py").write_text("import sys\nsys.exit(0)\n")
+        broken = self.prefix / "releases/9.9.99-old"
+        broken.mkdir()
+        (broken / "install.py").write_text("import sys\nsys.exit(2)\n")
+        run = self.script("rollback-live.sh", "--dry-run", "--prefix", str(self.prefix), self.project)
+        self.assertIn("current release 9.9.9-b has no verify command; falling back", run.stderr)
+        self.assertIn("skipping 9.9.99-old", run.stderr)
+        self.assertIn("skipping 9.9.9-b", run.stderr)
+        self.assertIn("rollback-live: installer %s/releases/9.9.8-a/install.py (newest verified release 9.9.8-a; "
+                      "current release 9.9.9-b has no verify command)" % self.prefix, run.stdout)
+
+    def test_rollback_live_refuses_a_current_installer_that_fails_its_verify(self):
+        target = next(p for p in sorted((self.prefix / "releases/9.9.9-b/plugins/v2").glob("*.mjs")) if p.is_file())
+        target.write_text(target.read_text() + "\n// tampered\n")
+        self.stage("9.9.99-new")
+        run = self.script("rollback-live.sh", "--dry-run", "--prefix", str(self.prefix), self.project)
+        self.assertEqual(run.returncode, 2, run.stdout)
+        self.assertIn("current release 9.9.9-b fails its own verify", run.stderr)
+        self.assertNotIn("installer %s/releases/9.9.99-new" % self.prefix, run.stdout)
+        self.assertNotIn("rollback --restart", run.stdout)
+        # --installer still overrides, and says so.
+        run = self.script("rollback-live.sh", "--dry-run", "--installer", str(self.prefix / "releases/9.9.8-a/install.py"),
+                          "--prefix", str(self.prefix), self.project)
+        self.assertIn("(given with --installer)", run.stdout)
+
+    def test_rollback_live_warns_when_workrelay_is_not_rolled_back(self):
+        run = self.script("rollback-live.sh", "--dry-run", "--prefix", str(self.prefix), self.project)
+        self.assertEqual(run.returncode, 0, run.stderr)
+        self.assertIn("warning: no --workrelay-dir, so workrelay is not rolled back", run.stderr)
+        run = self.script("rollback-live.sh", "--dry-run", "--prefix", str(self.prefix), "--workrelay-dir", str(self.root / "wr"),
+                          self.project)
+        self.assertNotIn("workrelay is not rolled back", run.stderr)
 
     def test_scripts_run_the_installer_in_a_clean_environment(self):
         dump = self.root / "env-dump.py"

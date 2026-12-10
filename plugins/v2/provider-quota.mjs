@@ -77,7 +77,7 @@ export function normalizeCodexQuota(raw, { now = Date.now(), maxAgeMs = DEFAULT_
     const reset = resetValue !== null && resetValue > now ? resetValue : null;
     const duration = number(item.duration_minutes);
     const key = `${item.name ?? ''}|${duration ?? ''}|${reset ?? ''}`;
-    if (!windows.some(w => w._key === key)) windows.push({ kind: item.kind ?? 'unknown', duration_minutes: duration, duration_source: duration === null ? 'unknown' : 'reported', used_percent: used, remaining_percent: percent(item.remaining_percent), resets_at: reset, scope: 'account', ...paceFields({ used_percent: used, duration_minutes: duration, resets_at: reset }, now), _key: key });
+    if (!windows.some(w => w._key === key)) windows.push({ kind: item.kind ?? 'unknown', ...(typeof bucket?.name === 'string' ? { bucket: bucket.name } : {}), ...(typeof item.name === 'string' ? { name: item.name } : {}), duration_minutes: duration, duration_source: duration === null ? 'unknown' : 'reported', used_percent: used, remaining_percent: percent(item.remaining_percent), resets_at: reset, scope: 'account', ...paceFields({ used_percent: used, duration_minutes: duration, resets_at: reset }, now), _key: key });
   }
   pool.windows = windows.map(({ _key, ...w }) => w);
   pool.availability = !windows.length || windows.some(w => w.used_percent === null || w.resets_at === null) ? 'unknown' : windows.some(w => w.used_percent >= 100) ? 'unavailable' : 'available';

@@ -16,7 +16,7 @@
 // builder children are also demoted one tier within the provider (throttleDemotion).
 // Required reviews, verifier/reviewer agents, continuations and compaction are never braked.
 // Missing data fails open (0.4.7: a missing burn rate does not; see weeklyStatus). HARNESS_BUDGET_BRAKE=off disables it.
-import { quotaPace, modelReference } from './dispatch-routing.mjs';
+import { quotaPace, modelReference, routeUnavailableReason } from './dispatch-routing.mjs';
 import { canonicalHarnessRole, harnessRoleIDs } from './agent-mode.mjs';
 import { windowBurn } from './burn-pacing.mjs';
 import fs from 'node:fs';
@@ -168,7 +168,8 @@ export function gateLevel(quota, provider = 'anthropic', now = Date.now(), burn 
 // builder-high -> builder. Never applied to continuations (running or warm sessions keep their
 // model), explicit models or overrides, required independent reviews, compaction or user-priority
 // work. builder -> quick-builder is skipped for risk high or complexity complex. Only applies when
-// the lower tier is configured on the same provider with a different model reference.
+// the lower tier is configured on the same provider with a different model reference and passes the
+// availability checks selectDispatchModel applies (0.4.13: strict task fit, scoped quota).
 // HARNESS_BUDGET_BRAKE=off or HARNESS_THROTTLE_DEMOTION=off disables it.
 export const DEMOTION_TIERS = Object.freeze({ 'senior-builder': 'builder', 'builder-high': 'builder', builder: 'quick-builder' });
 export function throttleDemotion({ input, routing, agents, quota, requested, now = Date.now(), env = process.env, burn } = {}) {
@@ -184,6 +185,8 @@ export function throttleDemotion({ input, routing, agents, quota, requested, now
   if (!(brake.level >= 1)) return undefined;
   const target = modelReference((agents ?? []).find(a => harnessRoleIDs(tierRole).includes(a?.id ?? a?.name))?.model);
   if (!target || target.split('/')[0] !== provider || target === routing.selected) return undefined;
+  // 0.4.13 (M3): the lower tier must pass the availability checks selectDispatchModel applies.
+  if (routeUnavailableReason(target, { input, quota })) return undefined;
   return { from: routing.selected, to: target, role, tierRole, level: brake.level, projected: brake.projected, used: brake.used, reason: `weekly_brake_level_${brake.level}` };
 }
 

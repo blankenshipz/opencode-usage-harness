@@ -195,3 +195,36 @@ test('dec10 (a3 M2/M3): no hold from projection alone below 35% used; used >= 90
   assert.equal(levelOf({ used: 90 }), 2);
   assert.equal(levelOf({ used: 89 }), 0);
 });
+
+// 0.4.13 (Fable 0.4.12 M3): the demotion target passes the availability checks selectDispatchModel applies.
+test('0.4.13 M3: throttle demotion is skipped when the lower tier is not usable', async () => {
+  const { throttleDemotion } = await import('../plugins/v2/quota-throttle.mjs');
+  const now = Date.now(), H = 3600_000;
+  const agents = [{ id: 'builder', model: 'anthropic/fixture-sonnet#medium' }, { id: 'senior-builder', model: 'anthropic/fixture-opus#high' }];
+  const catalog = [{ providerID: 'anthropic', id: 'fixture-opus' }, { providerID: 'anthropic', id: 'fixture-sonnet' }];
+  const account = { scope: 'account', used_percent: 20, duration_minutes: 10080, burn_rate_per_hour: 2, resets_at: new Date(now + 48 * H).toISOString() };
+  const scoped = (model, used) => ({ scope: 'model', kind: 'weekly_scoped', model, used_percent: used, duration_minutes: 10080, resets_at: new Date(now + 48 * H).toISOString() });
+  const policy = { version: 1, enabled: true, reservePercent: 2, roles: {} };
+  const quota = windows => ({ routingPolicy: policy, catalog, pools: { anthropic: { checked_at: new Date(now).toISOString(), windows: [account, ...windows] } } });
+  const input = { agent: 'senior-builder', routing: { complexity: 'standard', risk: 'normal' } };
+  const routing = { selected: 'anthropic/fixture-opus#high' };
+  const call = (q, extra = {}) => throttleDemotion({ input: { ...input, ...extra }, routing: { ...routing }, agents, quota: q, now, env: {} });
+  // Usable lower tier: demoted (level 1 from projection 116%).
+  assert.equal(call(quota([scoped('fixture-sonnet', 50)]))?.to, 'anthropic/fixture-sonnet#medium');
+  // Lower tier's scoped pool exhausted, locked or ambiguous: no demotion, the configured tier stays.
+  assert.equal(call(quota([scoped('fixture-sonnet', 99)])), undefined);
+  assert.equal(call(quota([{ ...scoped('fixture-sonnet', 10), locked_reason: 'limit' }])), undefined);
+  assert.equal(call(quota([scoped('unknown-model', 10)])), undefined, 'ambiguous scope label');
+  // Exhausted scope of an unrelated model does not block the demotion.
+  assert.equal(call(quota([scoped('fixture-opus', 99)]))?.to, 'anthropic/fixture-sonnet#medium');
+  // Strict task fit: the lower tier must be a supported preferred candidate.
+  const strictPolicy = { ...policy, roles: { 'senior-builder': [{ ref: 'anthropic/fixture-opus#high', profile: 'x', taskFit: { implementation: { band: 'preferred', evidence_status: 'supported', evidence_ref: 'fixture' } } }] } };
+  const strictQuota = { ...quota([]), routingPolicy: strictPolicy };
+  const { routeUnavailableReason } = await import('../plugins/v2/dispatch-routing.mjs');
+  const strictInput = { ...input, operation: 'implement', routing: { complexity: 'complex', risk: 'normal', taskType: 'implementation' } };
+  assert.equal(routeUnavailableReason('anthropic/fixture-sonnet#medium', { input: strictInput, quota: strictQuota }), 'task_fit_strict');
+  assert.equal(routeUnavailableReason('anthropic/fixture-opus#high', { input: strictInput, quota: strictQuota }), undefined);
+  assert.equal(throttleDemotion({ input: strictInput, routing: { ...routing }, agents, quota: strictQuota, now, env: {} }), undefined);
+  assert.equal(routeUnavailableReason('anthropic/fixture-sonnet#medium', { input, quota: quota([scoped('fixture-sonnet', 99)]) }), 'scoped_quota_unavailable');
+  assert.equal(routeUnavailableReason('anthropic/fixture-sonnet#medium', { input, quota: quota([]) }), undefined);
+});

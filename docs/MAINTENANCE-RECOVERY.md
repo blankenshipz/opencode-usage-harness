@@ -131,7 +131,11 @@ harness-manage deploy 0.4.0 --dry-run --restart     # verify, print the plan, ch
    workrelay HEAD before the error propagates (`harness-manage` exits 128+signal,
    130 for Ctrl-C). A restore writes each file through a temp file and
    `os.replace` with its recorded mode, and removes a config file that the failed
-   deploy created.
+   deploy created. 0.4.13: a second SIGTERM, SIGHUP or Ctrl-C while the restore
+   runs is ignored, so the restore is never left half done; if the restore itself
+   fails (an `OSError`, say) deploy prints "restore FAILED" with the backup
+   directory and exits 9 instead of a traceback (an interrupting signal keeps its
+   128+signal exit).
 4. Regenerates the native permission config with the new release's
    `configure.py --models <models> --state-dir <state> --replace` (`--models`
    default `<prefix>/../models.json`, `--state-dir` default `<prefix>/../state`).
@@ -222,6 +226,9 @@ bridge config or `--workrelay-dir` HEAD, and a rollback with `--workrelay-dir`
 but no recorded workrelay HEAD); 8 (unreleased) a restart failed, the switch was
 restored, and restarting the restored release failed too: the OpenCode service
 and/or gateway are down, restart by hand (`harness-manage deploy <old> --restart`);
+9 (0.4.13) restoring the pre-deploy switch, config or workrelay HEAD itself failed:
+put back the files from the printed backup directory and the release named in
+its `harness-current.txt` by hand;
 128+n deploy was interrupted by signal n (switch restored).
 
 0.4.7 in short: restarts (`--restart`, and the `opencode api` calls deploy makes)
@@ -261,7 +268,7 @@ print "rolled back" and `status` would agree, while the config and `guard_entry`
 still name the other release. When `current` is older than 0.4.4, never use
 `rollback` to go forward; use `harness-manage deploy <release> --restart`.
 
-**Workrelay in a rollback (unreleased).** With `--workrelay-dir DIR`, rollback
+**Workrelay in a rollback (0.4.12).** With `--workrelay-dir DIR`, rollback
 puts that checkout back at the exact HEAD recorded in the backup of the deploy
 being rolled back (the newest marked backup whose marker says `from` =
 `previous`, `to` = `current`, same `DIR`), with `git checkout --detach <sha>`
@@ -269,10 +276,11 @@ being rolled back (the newest marked backup whose marker says `from` =
 rollback before any restart and restores the switch). `--workrelay-ref SHA`
 overrides the recorded HEAD. With `--workrelay-dir` but no recorded HEAD and no
 `--workrelay-ref`, rollback refuses (exit 7). Without `--workrelay-dir`, workrelay
-is not touched. So a rollback restores the exact pre-deploy harness + workrelay
+is not touched, and since 0.4.13 rollback (and `rollback-live.sh`) prints a warning
+on stderr that workrelay was not rolled back. So a rollback restores the exact pre-deploy harness + workrelay
 pair, instead of the old harness with the new workrelay.
 
-### Live scripts (unreleased)
+### Live scripts (0.4.12)
 
 `scripts/deploy-live.sh` and `scripts/rollback-live.sh` (in the source checkout,
 not in a release) run the installer from an empty environment (`env -i` with
@@ -291,11 +299,18 @@ scripts/rollback-live.sh --prefix <prefix> [--workrelay-dir <dir> [--workrelay-r
 
 `deploy-live.sh` runs `releases/<release>/install.py` by path after
 `install.py verify <release>`. `rollback-live.sh` does not use `harness-manage`
-(that runs `current/install.py`, possibly an old release): it runs the newest
-release (version sort) whose own `install.py verify` exists and passes, or
-`--installer PATH`. Exit codes are the installer's.
+(that runs `current/install.py`, possibly an old release). Since 0.4.13 it runs
+the installer of the `current` release when that installer has `verify` and passes
+it, so a newer release that is staged but was never deployed cannot drive an
+emergency rollback. Only when current's installer has no `verify` command (older
+than 0.4.12) does it fall back to the newest release (version sort) whose own
+`install.py verify` exists and passes; a current installer that has `verify` but
+fails it is refused (exit 2). `--installer PATH` overrides the choice. It prints
+the installer and why it was chosen (`current release X`, `newest verified release
+Y; current release X has no verify command`, or `given with --installer`).
+Exit codes are the installer's.
 
-`install.py verify <release>` (unreleased) validates a staged release against its
+`install.py verify <release>` (0.4.12) validates a staged release against its
 manifest and prints the manifest's `source_commit`. Manifests now record
 `source_commit`: `--source-commit SHA` on `stage`/`install`/`update`, else the
 HEAD of `--source` when it is itself the top of a git checkout, else `null` (a
