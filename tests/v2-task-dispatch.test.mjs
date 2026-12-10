@@ -1391,3 +1391,36 @@ test('dec10 #3: brake and pace refusals are logged with distinct codes', async t
  await assert.rejects(p.call({ ...base, background:true, routing, workKey:'three', writePaths:['three'] }), e => e.code === 'QUOTA_PACE_THROTTLED');
  assert.deepEqual(plogs.map(r => [r.event, r.reason, r.code, r.level, r.active, r.maxActive, r.taskId, r.rootID]), [['denied', 'quota_pace_ahead', 'QUOTA_PACE_THROTTLED', null, 2, 2, 'release', 'root']]);
 });
+
+// dec10 item 8: identical reruns of a failed or timed-out prompt get a warning, never a block.
+test('dec10 #8: rerunning an identical prompt after a failure warns the router and logs it; it still dispatches', async t => {
+ const warnings = []; let fail = true;
+ const h = await harness(t, async (input, context, sessions, calls) => {
+  const id = input.sessionID ?? `ses_r${calls.length}`;
+  if (!sessions.some(s => s.id === id)) sessions.push({ id, parentID: context.sessionID, agent: input.agent, directory: '/project', active: false });
+  await context.progress({ sessionID: id, status: 'running' });
+  if (fail) { fail = false; throw Object.assign(new Error('provider timeout'), { name: 'TimeoutError' }); }
+  return { output: { sessionID: id, status: 'completed', output: 'OK' }, content: 'OK', metadata: { sessionID: id, status: 'completed' } };
+ }, undefined, { logWarning: r => warnings.push(r) });
+ await assert.rejects(h.call({ ...base, prompt: 'Implement   requested backend checks' }), /provider timeout/);
+ const rerun = await h.call({ ...base, workKey: 'backend-2', writePaths: ['backend-2'], prompt: 'Implement requested\nbackend checks' });
+ assert.match(rerun.content, /Dispatch note: identical rerun: this builder prompt \(sha256 [0-9a-f]{12}\) already ran as .*"workKey":"backend".* and ended paused/);
+ assert.equal(rerun.metadata.dispatchNotes.length, 1);
+ assert.equal(h.calls.length, 2, 'the rerun was dispatched');
+ assert.deepEqual(warnings.map(w => [w.event, w.workKey, w.prior.workKey, w.prior.outcome]), [['identical_rerun', 'backend-2', 'backend', 'paused']]);
+ // The rerun succeeded: a third identical dispatch only matches the still-failed first record.
+ const third = await h.call({ ...base, workKey: 'backend-3', writePaths: ['backend-3'], prompt: 'A different prompt' });
+ assert.doesNotMatch(third.content, /identical rerun/);
+ assert.equal(warnings.length, 1);
+});
+test('dec10 #8: prompt hash normalizes whitespace and includes the role', async () => {
+ const { dispatchPromptHash, identicalFailedRun } = await import('../plugins/v2/task-dispatch.mjs');
+ assert.equal(dispatchPromptHash('builder', 'a  b\n'), dispatchPromptHash('harness-builder', 'a b'));
+ assert.notEqual(dispatchPromptHash('builder', 'a b'), dispatchPromptHash('reviewer', 'a b'));
+ assert.equal(dispatchPromptHash('builder', '  '), undefined);
+ const hash = dispatchPromptHash('builder', 'x');
+ const recs = [{ rootID: 'r', state: 'completed', promptRun: { hash, at: 1 } }, { rootID: 'o', state: 'paused', promptRun: { hash, at: 2 } }];
+ assert.equal(identicalFailedRun(recs, { rootID: 'r', hash }), undefined, 'success and other roots do not match');
+ recs.push({ rootID: 'r', state: 'cancelled', promptRun: { hash, at: 3 }, workKey: 'w' });
+ assert.equal(identicalFailedRun(recs, { rootID: 'r', hash }).workKey, 'w');
+});

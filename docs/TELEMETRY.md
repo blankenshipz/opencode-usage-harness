@@ -63,6 +63,17 @@ known to the process.
 Completion ledger rows (`completions.sqlite3`, `record_json`) now also carry `variant`,
 `parent_id` and `root_id` (null when unknown).
 
+## Identical reruns (Unreleased)
+
+When `task_dispatch` admits a prompt whose hash (role + the caller's prompt text, whitespace
+normalized; not the harness wrapper) matches an earlier dispatch in the same root that ended
+`paused`, `not_started`, `denied`, `cancelled`, `failed`, `timeout`, `awaiting_recovery` or parked,
+the dispatch still proceeds, and the result gains a line
+`Dispatch note: identical rerun: this <agent> prompt (sha256 <12 hex>) already ran as {...} and ended <state>; ...`
+(also `metadata.dispatchNotes`). One `{event: "identical_rerun", rootID, taskId, workKey, agent,
+promptHash, prior: {taskId, workKey, childID, generation, outcome}}` row goes to
+`telemetry/dispatch-warnings.jsonl`. No prompt text is logged.
+
 ## Worker progress in OpenChamber
 
 Foreground `task_dispatch` waits now publish a rate-limited activity summary to
