@@ -1,3 +1,4 @@
+import tests  # noqa: F401  isolation guard: fresh temp HARNESS_STATE_DIR, refuses a live one
 import importlib.util
 import json
 from pathlib import Path
@@ -11,6 +12,34 @@ ROOT = Path(__file__).resolve().parents[1]
 spec = importlib.util.spec_from_file_location("preflight", ROOT / "src/release_preflight.py")
 preflight = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(preflight)
+install_spec = importlib.util.spec_from_file_location("preflight_installer", ROOT / "install.py")
+installer = importlib.util.module_from_spec(install_spec)
+install_spec.loader.exec_module(installer)
+
+
+def allowlisted_source(destination: Path) -> Path:
+    """Copy only the installer's release payload (ROOT_FILES/ROOT_DIRS) from the working tree.
+
+    Staging the checkout itself fails on checkout-only entries (a worktree's .git file, a local
+    .claude/ dir) that the installer rightly rejects; this still tests the working tree's files.
+    """
+    destination.mkdir()
+    for name in sorted(installer.ROOT_FILES):
+        if (ROOT / name).is_file():
+            shutil.copy2(ROOT / name, destination / name)
+    for name in sorted(installer.ROOT_DIRS):
+        if (ROOT / name).is_dir():
+            shutil.copytree(ROOT / name, destination / name, ignore=shutil.ignore_patterns("__pycache__", "*.pyc"))
+    return destination
+
+
+def real_node() -> Path | None:
+    """The node binary itself, not a PATH wrapper (/usr/local/bin/node exports NODE_USE_SYSTEM_CA)."""
+    found = shutil.which("node")
+    if not found:
+        return None
+    run = subprocess.run([found, "-p", "process.execPath"], capture_output=True, text=True, timeout=60)
+    return Path(run.stdout.strip()).resolve() if run.returncode == 0 and run.stdout.strip() else None
 
 
 class StagedReleaseTests(unittest.TestCase):
@@ -21,7 +50,7 @@ class StagedReleaseTests(unittest.TestCase):
         # Actual installer, generated wrappers, generated config and staged
         # plugins: the source tree is not what gets imported or exercised.
         run = subprocess.run([sys.executable, str(ROOT / "install.py"), "--prefix",
-                              str(self.prefix), "stage", "--source", str(ROOT)],
+                              str(self.prefix), "stage", "--source", str(allowlisted_source(self.directory / "source"))],
                              capture_output=True, text=True)
         self.assertEqual(run.returncode, 0, run.stderr)
         self.assertFalse((self.prefix / "current").exists())
@@ -34,10 +63,9 @@ class StagedReleaseTests(unittest.TestCase):
         subprocess.run([sys.executable, str(self.release / "configure.py"), "--models",
                         str(models), "--state-dir", str(self.state)], check=True,
                        capture_output=True)
-        self.node = shutil.which("node")
+        self.node = real_node()
         if not self.node:
             self.skipTest("Node required for installed entry-point checks")
-        self.node = Path(self.node).resolve()
         self.entries = [self.release / "plugins/v2" / role / "index.mjs" for role in
                         ["subscription-guard", "task-outcomes", "large-file-context", "model-status"]]
         self.artifacts = [self.state / "config/opencode.json", *sorted((self.prefix / "staged-bin").iterdir())]

@@ -2,6 +2,7 @@
 deploy dry run runs the same verification as a real deploy (r40c regression:
 the dry run passed, then the real deploy failed on the adapter's
 node_modules/.bin symlinks that were copied in after staging)."""
+import tests  # noqa: F401  isolation guard: fresh temp HARNESS_STATE_DIR, refuses a live one
 import argparse
 import contextlib
 import importlib.util
