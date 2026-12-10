@@ -1337,3 +1337,90 @@ test('parity 4.10: a reviewer continuation keeps its admitted route', async () =
     agents: [{ id: 'harness-builder', model: 'anthropic/sonnet#medium' }], routing: { selected: 'anthropic/opus#high' }, verdicts: [{ sessionId: 'rev1', verdict: 'needs_fixes' }] });
   assert.deepEqual(plan, {});
 });
+
+// dec10 items 3/4 (a3 M1, H3): refusals are logged with distinct codes; brake level >= 1 demotes new builder-family children.
+const dec10Agents = async h => {
+ const list = h.ctx.agent.list, data = (await list()).data, builder = data.find(a => a.id === 'builder');
+ h.ctx.agent.list = async () => ({ data: [...data.map(a => a.id === 'builder' ? { ...a, model: 'anthropic/fixture-sonnet#medium' } : a),
+  { ...builder, id: 'senior-builder', model: 'anthropic/fixture-opus#high' }, { ...builder, id: 'quick-builder', model: 'anthropic/fixture-haiku#low' }] });
+};
+const anthropicWeek = (used, rate) => { const now = Date.now(); return { version:1, checked_at:new Date(now).toISOString(), pools:{ anthropic:{ checked_at:new Date(now).toISOString(),
+ windows:[{ scope:'account', used_percent:used, duration_minutes:10080, burn_rate_per_hour:rate, resets_at:new Date(now + 48 * 3600_000).toISOString() }] } } }; };
+test('dec10 #4: brake level 1 demotes a new senior-builder to the builder model and tells the router; continuations keep their model', async t => {
+ const logs = [];
+ const h = await harness(t, undefined, undefined, { loadQuota: async () => anthropicWeek(20, 2), logThrottle: r => logs.push(r) }); // 20 + 2*48 = 116% projected, used < 35 -> level 1
+ await dec10Agents(h);
+ const result = await h.call({ ...base, agent:'senior-builder', routing:{ complexity:'standard', risk:'normal' } });
+ assert.equal(h.calls[0].model, 'anthropic/fixture-sonnet#medium');
+ assert.match(result.content, /Dispatch note: weekly quota brake level 1: this new senior-builder child runs on anthropic\/fixture-sonnet#medium/);
+ assert.deepEqual(result.metadata.dispatchNotes.length, 1);
+ assert.deepEqual(logs.map(r => [r.event, r.level, r.from, r.to]), [['demoted', 1, 'anthropic/fixture-opus#high', 'anthropic/fixture-sonnet#medium']]);
+ await h.registry('/project', async state => { const r = state.records.find(r => r.workKey === 'backend'); assert.equal(r.routing.throttleDemotion.tierRole, 'builder'); });
+ // Continuing the same child: no new demotion (the running session is never touched).
+ await h.call({ ...base, agent:'senior-builder', sessionID:h.calls[0].sessionID ?? 'ses_1', routing:{ complexity:'standard', risk:'normal' } });
+ assert.equal(logs.filter(r => r.event === 'demoted').length, 1);
+ // Explicit model and user priority keep the configured tier.
+ await h.call({ ...base, agent:'senior-builder', workKey:'k2', writePaths:['k2'], routing:{ complexity:'standard', risk:'normal', priority:'user' } });
+ assert.equal(h.calls.at(-1).model, 'anthropic/fixture-opus#high');
+});
+test('dec10 #4: a builder demotes to quick-builder unless risk is high; no demotion at level 0', async t => {
+ const h = await harness(t, undefined, undefined, { loadQuota: async () => anthropicWeek(20, 2), logThrottle: () => {} });
+ await dec10Agents(h);
+ await h.call({ ...base, routing:{ complexity:'standard', risk:'normal' } });
+ assert.equal(h.calls.at(-1).model, 'anthropic/fixture-haiku#low');
+ await h.call({ ...base, workKey:'k2', writePaths:['k2'], routing:{ complexity:'standard', risk:'high' } });
+ assert.equal(h.calls.at(-1).model, 'anthropic/fixture-sonnet#medium');
+ const calm = await harness(t, undefined, undefined, { loadQuota: async () => anthropicWeek(20, 0.1), logThrottle: () => {} });
+ await dec10Agents(calm);
+ const r = await calm.call({ ...base, agent:'senior-builder', routing:{ complexity:'standard', risk:'normal' } });
+ assert.equal(calm.calls.at(-1).model, 'anthropic/fixture-opus#high'); assert.doesNotMatch(r.content, /Dispatch note/);
+});
+test('dec10 #3: brake and pace refusals are logged with distinct codes', async t => {
+ const logs = [];
+ const h = await harness(t, undefined, undefined, { loadQuota: async () => anthropicWeek(92, 0.1), logThrottle: r => logs.push(r) });
+ await dec10Agents(h);
+ await assert.rejects(h.call({ ...base, routing:{ complexity:'standard', risk:'normal' } }), e => e.code === 'QUOTA_BUDGET_BRAKE' && /QUOTA_BUDGET_BRAKE/.test(e.message));
+ const denied = logs.find(r => r.event === 'denied');
+ assert.deepEqual({ ...denied }, { event:'denied', reason:'weekly_budget_brake', code:'QUOTA_BUDGET_BRAKE', level:2, agent:'builder', rootID:'root', taskId:'release', provider:'anthropic', projected:denied.projected });
+ const now = new Date().toISOString(), plogs = [];
+ const pace = { version:1, checked_at:now, pools:{ openai:{ checked_at:now, windows:[{ scope:'account', pace_delta:50, remaining_percent:40, duration_minutes:300 }] } } };
+ const p = await harness(t, undefined, undefined, { loadQuota: async () => pace, logThrottle: r => plogs.push(r) });
+ const routing = { complexity:'standard', risk:'normal' };
+ await p.call({ ...base, background:true, routing });
+ await p.call({ ...base, background:true, routing, workKey:'two', writePaths:['two'] });
+ await assert.rejects(p.call({ ...base, background:true, routing, workKey:'three', writePaths:['three'] }), e => e.code === 'QUOTA_PACE_THROTTLED');
+ assert.deepEqual(plogs.map(r => [r.event, r.reason, r.code, r.level, r.active, r.maxActive, r.taskId, r.rootID]), [['denied', 'quota_pace_ahead', 'QUOTA_PACE_THROTTLED', null, 2, 2, 'release', 'root']]);
+});
+
+// dec10 item 8: identical reruns of a failed or timed-out prompt get a warning, never a block.
+test('dec10 #8: rerunning an identical prompt after a failure warns the router and logs it; it still dispatches', async t => {
+ const warnings = []; let fail = true;
+ const h = await harness(t, async (input, context, sessions, calls) => {
+  const id = input.sessionID ?? `ses_r${calls.length}`;
+  if (!sessions.some(s => s.id === id)) sessions.push({ id, parentID: context.sessionID, agent: input.agent, directory: '/project', active: false });
+  await context.progress({ sessionID: id, status: 'running' });
+  if (fail) { fail = false; throw Object.assign(new Error('provider timeout'), { name: 'TimeoutError' }); }
+  return { output: { sessionID: id, status: 'completed', output: 'OK' }, content: 'OK', metadata: { sessionID: id, status: 'completed' } };
+ }, undefined, { logWarning: r => warnings.push(r) });
+ await assert.rejects(h.call({ ...base, prompt: 'Implement   requested backend checks' }), /provider timeout/);
+ const rerun = await h.call({ ...base, workKey: 'backend-2', writePaths: ['backend-2'], prompt: 'Implement requested\nbackend checks' });
+ assert.match(rerun.content, /Dispatch note: identical rerun: this builder prompt \(sha256 [0-9a-f]{12}\) already ran as .*"workKey":"backend".* and ended paused/);
+ assert.equal(rerun.metadata.dispatchNotes.length, 1);
+ assert.equal(h.calls.length, 2, 'the rerun was dispatched');
+ assert.deepEqual(warnings.map(w => [w.event, w.workKey, w.prior.workKey, w.prior.outcome]), [['identical_rerun', 'backend-2', 'backend', 'paused']]);
+ // The rerun succeeded: a third identical dispatch only matches the still-failed first record.
+ const third = await h.call({ ...base, workKey: 'backend-3', writePaths: ['backend-3'], prompt: 'A different prompt' });
+ assert.doesNotMatch(third.content, /identical rerun/);
+ assert.equal(warnings.length, 1);
+});
+test('dec10 #8: prompt hash normalizes whitespace and includes the role', async () => {
+ const { dispatchPromptHash, identicalFailedRun } = await import('../plugins/v2/task-dispatch.mjs');
+ assert.equal(dispatchPromptHash('builder', 'a  b\n'), dispatchPromptHash('harness-builder', 'a b'));
+ assert.notEqual(dispatchPromptHash('builder', 'a b'), dispatchPromptHash('reviewer', 'a b'));
+ assert.equal(dispatchPromptHash('builder', '  '), undefined);
+ const hash = dispatchPromptHash('builder', 'x');
+ const recs = [{ rootID: 'r', state: 'completed', promptRun: { hash, at: 1 } }, { rootID: 'o', state: 'paused', promptRun: { hash, at: 2 } }];
+ assert.equal(identicalFailedRun(recs, { rootID: 'r', hash }), undefined, 'success and other roots do not match');
+ recs.push({ rootID: 'r', state: 'cancelled', promptRun: { hash, at: 3 }, workKey: 'w' });
+ assert.equal(identicalFailedRun(recs, { rootID: 'r', hash }).workKey, 'w');
+});

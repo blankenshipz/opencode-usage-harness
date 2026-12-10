@@ -27,3 +27,27 @@ test('quotaPace folds the burn guard into the existing ahead pace', () => {
   assert.equal(quotaPace(quota(t0 + H), t0 + H, 'anthropic'), 'ahead');
   resetBurnSamples();
 });
+
+test('dec10 #2: a jittered resets_at keeps one sample list; a reset moved > 1 h starts a new one', () => {
+  const store = new Map();
+  const jitter = [475, -362, 924, 12, -801, 300, -50, 640];
+  let last;
+  for (let i = 0; i < jitter.length; i++) {
+    const at = t0 + i * 10 * 60_000;
+    const w = { ...weekly(40 + i * 0.5), resets_at: new Date(Date.parse(resets) + jitter[i]).toISOString() };
+    last = windowBurn('anthropic', w, at, store);
+    if (i < 3) assert.equal(last, undefined, `sample ${i}: span under 30 min`);
+  }
+  assert.equal(store.size, 1, 'one key for the window despite jitter');
+  assert.ok(last && Math.abs(last.ratePerHour - 3) < 0.01, `rate ${last?.ratePerHour}`);
+  assert.ok(last.ahead);
+  // The reset moves by a week: the old samples are dropped.
+  const moved = { ...weekly(1), resets_at: new Date(Date.parse(resets) + 7 * 24 * H).toISOString() };
+  assert.equal(windowBurn('anthropic', moved, t0 + 2 * H, store), undefined);
+  assert.equal(store.size, 1);
+  assert.equal([...store.values()][0].list.length, 1);
+  // A reset moved by under an hour is still the same window.
+  const near = { ...weekly(1.5), resets_at: new Date(Date.parse(moved.resets_at) + 40 * 60_000).toISOString() };
+  windowBurn('anthropic', near, t0 + 2.5 * H, store);
+  assert.equal([...store.values()][0].list.length, 2);
+});

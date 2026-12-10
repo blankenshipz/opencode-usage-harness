@@ -16,6 +16,7 @@ import { authorizeExternalWrites } from './external-write-grant.mjs';
 import { reserveWriterLease, finishWriterLease, writerPathsOverlap } from './global-write-lease.mjs';
 import { intentSchema, getIntent, setIntent, inferIntent, resolveIntentBinding, renderIntent, renderIntentReference } from './task-intent.mjs';
 import { packageRoot, statePath } from './paths.mjs';
+import { appendTelemetrySync } from './telemetry-append.mjs';
 import { createWorkerProgress } from './worker-progress.mjs';
 import { recordReviewGate, pendingReviewGate, mainLandingCommand, gateMessage } from './review-gate.mjs';
 import { admissionDenial, denialAdvice, receipt, suppression } from './denial-recovery.mjs';
@@ -30,7 +31,7 @@ import { createDispatchCanceller, cancelInputSchema } from './task-dispatch-canc
 import { createResultDelivery } from './result-delivery.mjs';
 import { parkMonitor as defaultParkMonitor, parkedResult } from './park-yield.mjs';
 import { createRouterCompactor } from './router-maintenance.mjs';
-import { dispatchThrottle, budgetBrake } from './quota-throttle.mjs';
+import { dispatchThrottle, budgetBrake, throttleDemotion, throttleCode, throttleDenialRecord, logThrottleEvent } from './quota-throttle.mjs';
 import { createStaleReconciler } from './dispatch-reconcile.mjs';
 import { midRunCompactionEnabled, midRunCompactionDecision, settleMidRunCompaction, admitMidRunCompaction, recordAdmitted, recordAdmissionFailure, recordBaseline, buildContinuation, activeContinuation, midRunCompactionStatus, pendingCompactionPreservation, BRIEF_LIMIT } from './mid-run-compaction.mjs';
 
@@ -312,6 +313,29 @@ export function readReviewVerdicts(file=statePath('review-verdicts.jsonl')) {
   try { return fs.readFileSync(file,'utf8').split('\n').filter(Boolean).slice(-2000).map(line=>{ try { return JSON.parse(line); } catch { return undefined; } }).filter(Boolean); }
   catch { return []; }
 }
+// dec10 item 8: identical reruns of a failed or timed-out prompt. The hash covers the agent and the
+// caller's own prompt text (whitespace-normalized), not the harness wrapper (its marker is random).
+export const RERUN_FAILURE_STATES = new Set(['paused','not_started','denied','cancelled','failed','error','timeout','timed_out','interrupted','aborted','awaiting_recovery']);
+export function dispatchPromptHash(agent, prompt) {
+  if (typeof prompt !== 'string' || !prompt.trim()) return undefined;
+  return crypto.createHash('sha256').update(`${canonicalHarnessRole(agent) ?? agent ?? ''}\0${prompt.replace(/\s+/g,' ').trim()}`).digest('hex');
+}
+// The most recent same-root record whose last admitted prompt has this hash and whose run did not
+// succeed. Advisory only: never blocks a dispatch.
+export function identicalFailedRun(records, { rootID, hash }) {
+  if (!hash) return undefined;
+  let match;
+  for (const r of records ?? []) {
+    if (r?.rootID !== rootID || r.promptRun?.hash !== hash) continue;
+    const failed = RERUN_FAILURE_STATES.has(r.state) || ['failed','error','timeout'].includes(r.terminalSettlement?.status) || r.parked;
+    if (!failed || r.inFlight) continue;
+    if (!match || (r.promptRun.at ?? 0) > (match.promptRun.at ?? 0)) match = r;
+  }
+  return match;
+}
+export function logDispatchWarning(record, { file = statePath('telemetry', 'dispatch-warnings.jsonl'), now = Date.now() } = {}) {
+  try { appendTelemetrySync(file, { at: new Date(now).toISOString(), ...record }); } catch { /* telemetry is optional */ }
+}
 function quotaBrakeOn(quota, routing) {
   try { return Boolean(budgetBrake({quota,provider:routing.selected?.split('/')[0],agent:'builder',newChild:true,env:process.env})); } catch { return false; }
 }
@@ -468,7 +492,7 @@ export function taskWorkStatus(state,rootID,taskId) {
   return {...totals,due:totals.steps-(review?.steps??0)>=240 || totals.continuations-(review?.continuations??0)>=12,limits:{steps:240,continuations:12}};
 }
 const gitBranch = directory => new Promise((resolve,reject)=>execFile('git',['-C',directory,'rev-parse','--abbrev-ref','HEAD'],{timeout:3000},(error,stdout)=>error?reject(error):resolve(String(stdout))));
-export async function installTaskDispatch(ctx, { registry = createRegistry(), globalRegistry = createRegistry(statePath('dispatch-global-writers')), loadSessions = runtimeSessions, loadSources = runtimeIntentSources, loadCompletionReceipt = runtimeCompletionReceipt, loadTerminalReceipt = runtimeTerminalReceipt, loadFinalText = runtimeFinalText, loadDeliveryEvidence = runtimeDeliveryEvidence, deliverySchedule, now = Date.now, loadQuota = readRoutingQuota, loadRoutingPolicy = readRoutingPolicy, resolvePublicationScope: discoverPublicationScope = resolvePublicationScope, grantPath, configRoot, parkMonitor = defaultParkMonitor, appendOutcome, selfCheck, loadVerdicts = readReviewVerdicts } = {}) {
+export async function installTaskDispatch(ctx, { registry = createRegistry(), globalRegistry = createRegistry(statePath('dispatch-global-writers')), loadSessions = runtimeSessions, loadSources = runtimeIntentSources, loadCompletionReceipt = runtimeCompletionReceipt, loadTerminalReceipt = runtimeTerminalReceipt, loadFinalText = runtimeFinalText, loadDeliveryEvidence = runtimeDeliveryEvidence, deliverySchedule, now = Date.now, loadQuota = readRoutingQuota, loadRoutingPolicy = readRoutingPolicy, resolvePublicationScope: discoverPublicationScope = resolvePublicationScope, grantPath, configRoot, parkMonitor = defaultParkMonitor, appendOutcome, selfCheck, loadVerdicts = readReviewVerdicts, logThrottle = logThrottleEvent, logWarning = logDispatchWarning } = {}) {
   if (!ctx.agent?.list) return;
   if (typeof ctx.tool?.hook==='function') await ctx.tool.hook('execute.before', async event => {
     if (event?.tool!=='bash' && event?.tool!=='shell') return;
@@ -678,7 +702,13 @@ export async function installTaskDispatch(ctx, { registry = createRegistry(), gl
     // Intent corrections never block a handoff; they are reported with its result.
     const dispatch = async (input, context) => {
       const intentNotes = [];
-      const result = await admitAndRun(input, context, intentNotes);
+      // dec10: routing notes the router should see (tier demotion, identical rerun); never block.
+      intentNotes.dispatch = [];
+      let result = await admitAndRun(input, context, intentNotes);
+      if (intentNotes.dispatch.length) {
+        const notes = [...new Set(intentNotes.dispatch)];
+        result = { ...result, content: `${typeof result?.content === 'string' && result.content ? `${result.content}\n\n` : ''}${notes.map(note => `Dispatch note: ${note}`).join('\n')}`, metadata: { ...(result?.metadata ?? {}), dispatchNotes: notes } };
+      }
       if (!intentNotes.length) return result;
       const warning = intentWarning(input.taskId, [...new Set(intentNotes)]);
       return { ...result, content: `${typeof result?.content === 'string' && result.content ? `${result.content}\n\n` : ''}${warning}`, metadata: { ...(result?.metadata ?? {}), intentWarning: warning } };
@@ -922,6 +952,18 @@ export async function installTaskDispatch(ctx, { registry = createRegistry(), gl
           const legacy = busy.find(s => !state.records.some(r => r.childID === s.id) && agents.some(a => (a.id ?? a.name) === s.agent && hasCapability(a,'edit')));
           if (legacy) throw new Error(`task-dispatch: existing untracked worker ${legacy.id} may own workspace edits; finish or coordinate through its parent before starting another writer. Recovery: ${JSON.stringify(recovery(sessions,legacy.id,context.sessionID,state.records))}`);
         }
+        // dec10 item 8: warn (never block) when this exact prompt already failed or timed out in this root.
+        if (!input.compact) {
+          try {
+            const hash=dispatchPromptHash(input.agent,input.prompt);
+            const prior=identicalFailedRun(state.records,{rootID,hash});
+            if (prior) {
+              const outcome=prior.terminalSettlement?.status ?? (prior.parked ? 'parked' : prior.state);
+              intentNotes.dispatch?.push(`identical rerun: this ${input.agent} prompt (sha256 ${hash.slice(0,12)}) already ran as ${JSON.stringify({taskId:prior.taskId,workKey:prior.workKey,sessionID:prior.childID ?? null,generation:prior.admissionGeneration ?? null})} and ended ${outcome}; an unchanged rerun usually fails the same way. Consider adding the failure evidence, narrowing the scope or splitting the work. The dispatch proceeded.`);
+              try { logWarning({event:'identical_rerun',rootID,taskId:input.taskId,workKey:input.workKey,agent:input.agent,promptHash:hash,prior:{taskId:prior.taskId,workKey:prior.workKey,childID:prior.childID ?? null,generation:prior.admissionGeneration ?? null,outcome}}); } catch {}
+            }
+          } catch { /* advisory only */ }
+        }
         if (!record) { record = { key,rootID,parentID:context.sessionID,taskId:input.taskId,workKey:input.workKey }; state.records.push(record); }
         const child = sessions.find(s=>s.id===requested);
         if ((checkpointStatus(record,now())?.taskReview.due || taskWorkStatus(state,rootID,input.taskId).due) && !review && !child?.active)
@@ -951,7 +993,20 @@ export async function installTaskDispatch(ctx, { registry = createRegistry(), gl
         if (routedInput.routing?.reviewIndependence) routing.reviewIndependence=routedInput.routing.reviewIndependence;
         // r20 item 4: while quota pace is ahead, cap concurrently active new children per root.
         const throttled=dispatchThrottle({pace:routing.pace,newChild:!requested,compact:!!input.compact,review:routedInput.routing?.reviewIndependence==='required',rootID,records:state.records.filter(r=>r.key!==key),sessions,callerID:context.sessionID,quota,provider:String(routing.selected??'').split('/')[0]||undefined,agent:input.agent??input.subagent_type,priority:input.routing?.priority});
-        if (throttled) throw Object.assign(new Error(throttled.message),{code:'QUOTA_PACE_THROTTLED'});
+        if (throttled) {
+          // dec10 (a3 M1): every refusal is logged; the brake and the pace throttle have distinct codes.
+          try { logThrottle(throttleDenialRecord(throttled,{agent:input.agent??input.subagent_type,rootID,taskId:input.taskId,provider:String(routing.selected??'').split('/')[0]||undefined})); } catch { /* telemetry is optional */ }
+          throw Object.assign(new Error(throttled.message),{code:throttleCode(throttled.reason)});
+        }
+        // dec10 (a3 H3): at brake level >= 1, demote a new builder-family child one tier within its provider.
+        try {
+          const demotion=throttleDemotion({input:routedInput,routing,agents,quota,requested});
+          if (demotion) {
+            routing.throttleDemotion=demotion; routing.selected=demotion.to;
+            intentNotes.dispatch?.push(`weekly quota brake level ${demotion.level}: this new ${demotion.role} child runs on ${demotion.to} (the ${demotion.tierRole} tier) instead of ${demotion.from}; pass an explicit model or routing.priority 'user' to keep the configured tier`);
+            try { logThrottle({event:'demoted',reason:demotion.reason,level:demotion.level,agent:input.agent??input.subagent_type,rootID,taskId:input.taskId,from:demotion.from,to:demotion.to}); } catch {}
+          }
+        } catch { /* demotion is advisory: keep the selected model */ }
         let retainedCompactionEvidence;
         if (input.compact) {
           if (staleRebind) throw new Error('task-dispatch: deliver the current intent to this same child before compaction; compaction cannot rebind stale intent');
@@ -983,7 +1038,7 @@ export async function installTaskDispatch(ctx, { registry = createRegistry(), gl
         const generation=(record.admissionGeneration ?? 0)+1;
         Object.assign(record,{ agent:input.agent,operation:input.operation,intentRevision:intent?.revision,checkIds:intent?input.checkIds:undefined,writePaths:writes,childID:requested,inFlight:token,ownerPid:process.pid,description:input.description,startedAt:Date.now(),state:'starting',updatedAt:Date.now(),admissionGeneration:generation,progressCheckpoint:undefined,terminalSettlement:undefined,publication:input.operation === 'publish' ? { revision: input.publication.revision, checkout: publicationScope.checkout } : undefined,compactionSourceEvidence:input.compact?retainedCompactionEvidence:undefined,
           ...(externalGrant ? { externalWrites, externalGrant:{grantID:externalGrant.grantID,externalRoot:externalGrant.externalRoot} } : { externalWrites:[], externalGrant:undefined }) });
-        if (!input.compact) beginHandoffTiming(record,generation,now());
+        if (!input.compact) { beginHandoffTiming(record,generation,now()); const hash=dispatchPromptHash(input.agent,input.prompt); record.promptRun=hash?{hash,generation,at:now()}:undefined; }
         beginCheckpoint(record, checkpoint, now());
         const canonicalWorkspace=await canonicalWriterPath(workspace);
         const localAbsolute=await Promise.all(writes.map(relative=>canonicalWriterPath(path.resolve(workspace,relative))));

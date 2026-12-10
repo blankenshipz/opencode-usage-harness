@@ -10,6 +10,7 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import { statePath } from './paths.mjs';
+import { appendTelemetrySync } from './telemetry-append.mjs';
 
 // 0.3.3: asks that still reach a human are the real MUST-ASK cases, so a foreground parent is
 // released after 30 s (was 5 min) and keeps working on other tasks while the ask is pending; the
@@ -86,8 +87,7 @@ export function parkLogger({ file = statePath('telemetry', 'permission-park.json
       if (parkLogged.order.length > MAX_PARK_KEYS) parkLogged.keys.delete(parkLogged.order.shift());
     }
     try {
-      fs.mkdirSync(path.dirname(file), { recursive: true, mode: 0o700 });
-      fs.appendFileSync(file, JSON.stringify(record) + '\n', { mode: 0o600 });
+      appendTelemetrySync(file, record); // dec10: size-capped
     } catch { /* logging must not affect permissions */ }
   };
 }

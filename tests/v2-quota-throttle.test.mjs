@@ -40,7 +40,8 @@ test('weekly projection and fail-open on missing data', () => {
   const nob = { pools: { openai: { windows: [{ scope: 'account', duration_minutes: 10080, used_percent: 99, resets_at: NOW + 3600_000 }] } } };
   const noReset = { pools: { openai: { windows: [{ scope: 'account', duration_minutes: 10080, used_percent: 99 }] } } };
   assert.equal(budgetBrake({ quota: noReset, now: NOW, newChild: true, env, agent: 'builder', burn: () => ({ ratePerHour: 5 }) }), undefined);
-  assert.equal(budgetBrake({ quota: nob, now: NOW, newChild: true, env, agent: 'builder', burn: () => undefined }), undefined); // week avg keeps it < 100%
+  // dec10 (a3 M3): used >= 90% brakes at level 2 even when the week average keeps the projection under 100%.
+  assert.equal(budgetBrake({ quota: nob, now: NOW, newChild: true, env, agent: 'builder', burn: () => undefined }).level, 2);
   assert.equal(budgetBrake({ quota: undefined, now: NOW, newChild: true, env }), undefined);
   const hot = { pools: { openai: { windows: [{ scope: 'account', duration_minutes: 10080, used_percent: 30, resets_at: NOW + 24 * 3600_000 }] } } };
   assert.equal(budgetBrake({ quota: { pools: { openai: { windows: [{ ...hot.pools.openai.windows[0], used_percent: 99.8 }] } } }, now: NOW, newChild: true, env, agent: 'builder' }).level, 2);
@@ -125,11 +126,13 @@ test('M6: around a weekly reset the gauge reports real values and the brake stay
   sample(snap(0.4, NEXT), now);
 
   // Three hours in, 15% already used: heavy start, the brake engages (was: level 0, used null).
+  // dec10 (a3 M2): below 35% used a projection alone is level 1 (cap + demotion), not a hold.
   now = RESET + 3 * H;
   const hot = brakeLevel(snap(15, NEXT), 'anthropic', now, noBurn);
-  assert.equal(hot.level, 2); assert.ok(hot.projected > 115);
-  const brake = budgetBrake({ quota: snap(15, NEXT), provider: 'anthropic', now, newChild: true, env: {}, agent: 'builder', burn: noBurn });
-  assert.equal(brake?.level, 2);
+  assert.equal(hot.level, 1); assert.ok(hot.projected > 115);
+  const brake = budgetBrake({ quota: snap(15, NEXT), provider: 'anthropic', now, newChild: true, env: {}, agent: 'builder', burn: noBurn,
+    rootID: 'r', callerID: 'p', sessions: [{ id: 'c1', active: true }], records: [{ rootID: 'r', childID: 'c1' }] });
+  assert.equal(brake?.level, 1);
   sample(snap(15, NEXT), now);
 
   // Six hours in, 5%: a lower-bound projection under 100%, no brake.
@@ -144,7 +147,7 @@ test('M6: around a weekly reset the gauge reports real values and the brake stay
   assert.equal(rows.length, 4);
   for (const row of rows) { assert.notEqual(row.used, null, 'used is never null while the window is known'); assert.notEqual(row.resetsAt, null); }
   assert.equal(rows[1].reason, 'window_expired'); assert.equal(rows[1].stale, true);
-  assert.equal(rows[3].decision, 'hold_new_builders');
+  assert.equal(rows[3].decision, 'cap_one_builder'); // dec10 (a3 M2): 15% used is not a hold
 });
 
 test('M6: a non-numeric provider rate falls back to the average; no window logs reason no_window; one row per provider minute', async t => {
@@ -174,4 +177,21 @@ test('M6: a non-numeric provider rate falls back to the average; no window logs 
   logQuotaSample(logged[1].paces, undefined, { now: now + 120_000, file, reason: 'read_failed' });
   const last = JSON.parse(fs.readFileSync(file, 'utf8').trim().split('\n').at(-1));
   assert.equal(last.reason, 'read_failed'); assert.equal(last.used, null); assert.equal(last.decision, 'admit');
+});
+
+test('dec10 (a3 M2/M3): no hold from projection alone below 35% used; used >= 90 always holds', async () => {
+  const { levelOf, brakeLevel: level } = await import('../plugins/v2/quota-throttle.mjs');
+  const H = 3600_000, now = Date.parse('2026-12-10T12:00:00Z');
+  const at = (used, hoursIn) => ({ pools: { anthropic: { windows: [{ scope: 'account', duration_minutes: 10080, used_percent: used, resets_at: new Date(now + (168 - hoursIn) * H).toISOString() }] } } });
+  const none = () => undefined;
+  // Review simulation: 9% at 12.1 h projected ~125% (was a hold), 95% at hour 160 projected ~99.8% (was admit).
+  const early = level(at(9, 12.1), 'anthropic', now, none);
+  assert.ok(early.projected > 115); assert.equal(early.level, 1);
+  const late = level(at(95, 160), 'anthropic', now, none);
+  assert.ok(late.projected < 100); assert.equal(late.level, 2);
+  assert.equal(levelOf({ used: 40, projected: 120 }), 2);
+  assert.equal(levelOf({ used: 34, projected: 300 }), 1);
+  assert.equal(levelOf({ used: 50, projected: 99 }), 0);
+  assert.equal(levelOf({ used: 90 }), 2);
+  assert.equal(levelOf({ used: 89 }), 0);
 });

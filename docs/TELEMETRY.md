@@ -35,6 +35,45 @@ Deploying changed plugins requires updating any locally maintained release-integ
 manifest. Preserve the existing financial guard and use a planned reload compatible
 with your runtime; do not bypass required-plugin checks to make a plugin load.
 
+## File rotation (Unreleased)
+
+`execution-timing.jsonl`, `requests.jsonl`, `quota-throttle.jsonl`, `task-outcomes.jsonl`
+and `permission-park.jsonl` are written through one size-capped helper
+(`plugins/v2/telemetry-append.mjs`). When the next append would push a file past the
+cap (default 8 MiB, `HARNESS_TELEMETRY_MAX_BYTES` overrides), the file is renamed to
+`<file>.1`, replacing any older `.1`, so each stream keeps at most two files. Files are
+created 0600 in a 0700 directory, and an existing file is tightened to 0600 on the next
+append (before this, `quota-throttle.jsonl` was created 0644). Readers that need the full
+history should read `<file>.1` before `<file>`. `cache-drift.jsonl` (16 MiB),
+`compression-diagnostics.jsonl` (2 MiB) and `token-saving.jsonl` (8 MiB) keep their own
+rotation, which already worked the same way.
+
+## Quota used per session burst (Unreleased)
+
+`telemetry/session-quota.jsonl` holds one `phase: "start"` row when a session makes its first model
+step after being idle (or first seen) and one `phase: "idle"` row at the next `session.idle`:
+`{v, at, event: "session_quota", phase, sessionID, parentID, rootID, agent, provider, model,
+burstMs (idle only), weeklyUsed, weeklyResetsAt, sessionUsed, quotaCheckedAt, quotaStale?}`.
+Used percents come from the local Claude quota cache (no network call; the subscription guard
+refreshes it on each Anthropic request), so they can be up to a minute old; non-Anthropic sessions
+have null gauges. The difference between a burst's two rows is an upper bound on its cost: other
+clients of the same subscription count too. `parentID`/`rootID` are null when the lineage is not yet
+known to the process.
+
+Completion ledger rows (`completions.sqlite3`, `record_json`) now also carry `variant`,
+`parent_id` and `root_id` (null when unknown).
+
+## Identical reruns (Unreleased)
+
+When `task_dispatch` admits a prompt whose hash (role + the caller's prompt text, whitespace
+normalized; not the harness wrapper) matches an earlier dispatch in the same root that ended
+`paused`, `not_started`, `denied`, `cancelled`, `failed`, `timeout`, `awaiting_recovery` or parked,
+the dispatch still proceeds, and the result gains a line
+`Dispatch note: identical rerun: this <agent> prompt (sha256 <12 hex>) already ran as {...} and ended <state>; ...`
+(also `metadata.dispatchNotes`). One `{event: "identical_rerun", rootID, taskId, workKey, agent,
+promptHash, prior: {taskId, workKey, childID, generation, outcome}}` row goes to
+`telemetry/dispatch-warnings.jsonl`. No prompt text is logged.
+
 ## Worker progress in OpenChamber
 
 Foreground `task_dispatch` waits now publish a rate-limited activity summary to

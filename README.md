@@ -452,7 +452,7 @@ Version 0.3.0 adds four token-saving strategies. All four are on by default. The
 {
   "cacheKeep":          { "enabled": true, "warmMs": 300000, "parentWarmMs": 3600000, "rerouteAfterCompaction": true },
   "parentCacheTtl":     { "enabled": true, "ttlSeconds": 3600, "roles": ["router", "coordinator"] },
-  "observationMasking": { "enabled": true, "triggerTokens": 80000, "minBatchTokens": 30000, "keepRecentTurns": 8, "minResultChars": 1200 },
+  "observationMasking": { "enabled": true, "triggerTokens": 80000, "minBatchTokens": 30000, "keepRecentTurns": 8, "minResultChars": 1200, "useObservedUsage": true, "estimateCalibration": 1.7, "compactionMargin": 0.75 },
   "effort":             { "enabled": true, "roles": { "scout": "low", "quick-builder": "low" },
                           "tiers": { "STRONG": "high", "MAXIMUM": "high" },
                           "complexity": { "routine": "low", "complex": "high" } }
@@ -493,7 +493,7 @@ After 24 hours the 1h TTL is tried again. To retry sooner, delete `ttl-breaker.j
 
 ### 3. Batched observation masking
 
-**What it does:** Once the prepared context of a harness session is estimated (at about 4 characters per token) above `triggerTokens`, old tool *results* are replaced in batches. A result is replaced only if it comes before the last `keepRecentTurns` assistant turns and is at least `minResultChars` long. The placeholder reads:
+**What it does:** Once the context of a harness session is above the trigger, old tool *results* are replaced in batches. The context size is the real prompt size of the session's last completed model step (input + cache read + cache write, from `session.step.ended`) when known (`useObservedUsage`); otherwise it is the 4-characters-per-token estimate multiplied by `estimateCalibration` (default 1.7: live data showed the raw estimate under-counts real context about 1.7x). The trigger is `triggerTokens`, capped at `compactionMargin` (default 0.75) times the compaction threshold (`HARNESS_COMPACTION_TOKENS`, default 120000), so masking fires before native compaction. The observation is dropped after a mask batch or a compaction. A result is replaced only if it comes before the last `keepRecentTurns` assistant turns and is at least `minResultChars` long. The placeholder reads:
 
 `[harness cleared old tool result: <tool> call <args digest>; N chars. Original: native read <path> offset=1 limit=3 …]`
 
@@ -508,7 +508,7 @@ A batch is applied only when it frees at least `minBatchTokens`. The masked set 
 - Simple observation masking matched LLM summarization's solve rate at about 52% lower cost ([JetBrains Research, arXiv 2508.21433](https://arxiv.org/abs/2508.21433)).
 - Clearing on every turn would break the cache each time ([write-up](https://abhimanyuaryan.github.io/ai-bytes/2026-04-11-why-i-dont-like-opencode)), which is why masking works in large batches.
 
-**Telemetry (0.3.1):** each batch logs `observation_mask_batch` with `session`, `agent`, `results` (results masked), `charsRemoved`, `tokensRemoved` (estimated at 4 chars per token; `tokensCleared` is the same value under its 0.3.0 name), `tokensBefore` (the estimate that triggered it) and the thresholds in effect (`triggerTokens`, `minBatchTokens`, `keepRecentTurns`). When masking stops for a session it logs `observation_mask_stopped` once per session: `reason: "id_cap"` means the session has 5000 masked results, and `reason: "store_cap"` means the store reached 256 MiB.
+**Telemetry (0.3.1):** each batch logs `observation_mask_batch` with `session`, `agent`, `results` (results masked), `charsRemoved`, `tokensRemoved` (estimated at 4 chars per token; `tokensCleared` is the same value under its 0.3.0 name), `tokensBefore` (the context size that triggered it), `tokenBasis` (`observed_usage` or `calibrated_estimate`), `estimatedTokens` (the raw chars/4 estimate) and the thresholds in effect (`triggerTokens` is the effective trigger, `configuredTriggerTokens` the configured one, `minBatchTokens`, `keepRecentTurns`). When masking stops for a session it logs `observation_mask_stopped` once per session: `reason: "id_cap"` means the session has 5000 masked results, and `reason: "store_cap"` means the store reached 256 MiB.
 
 **Pruning (0.3.1):** whole sessions are evicted, meaning the state file plus all of the session's originals, so a placeholder in a live context never loses its original. Pruning runs at startup, at most every 6 hours, and early (at most once per 10 minutes) when the store is full. It evicts:
 - sessions idle for more than 7 days (the state file mtime is refreshed while a session is in use);

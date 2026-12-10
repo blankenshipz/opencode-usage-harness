@@ -122,3 +122,37 @@ copied implementation. Pinned source references and attribution are in NOTICE.
 Further source-scoped retrieval authorization requires a native permission API;
 arbitrary MCP compression, semantic pruning and automated history rewriting
 remain outside this implementation.
+
+## Compaction and the prompt cache (Unreleased)
+
+The Dec 8 cost review (b1 H3) found that native compactions write their whole input to the
+cache fresh (about 76k cache-write tokens each, 22% of all cache writes) and that the first step
+after a compaction rewrites the cache again. The harness **does not change the compaction
+request**, for these reasons:
+
+- **The runtime builds the request.** OpenCode 2.0.30 sends the summary request with the
+  compaction agent's system prompt and no tools. The cached prefix of a session is its own system
+  prompt plus its tool definitions, so the two requests share no prefix. The harness only
+  *admits* compactions (`ctx.session.compact` in `mid-run-compaction.mjs`, router idle compaction
+  in `task-dispatch.mjs`); it does not compose the summary request.
+- **The hooks cannot make it safe.** The `compaction` hook can add system text and edit
+  messages (masking and the mid-run preservation note use it), and `http.request` can rewrite the
+  body. Reusing the cached prefix would mean replacing the compaction system prompt with the
+  session's, adding the session's full tool list with tool use disabled, and moving the summary
+  instruction into a final user message, byte-identical to the session's last request up to its
+  cache breakpoint. That changes what the runtime's compaction processor receives and parses (a
+  tool-use block, a different instruction position) and would have to track every runtime change
+  to the summary prompt. It belongs in the runtime, as a reviewed patch, not in a plugin.
+- **"Summary + recent" is runtime-owned too.** How much recent history survives a compaction is
+  decided by the runtime after the summary returns; a plugin cannot cap it.
+
+What the harness does instead:
+
+- Masking now fires before compaction (see "Observation masking" in the README), so fewer
+  sessions reach the compaction threshold, and each compaction's input is the masked history.
+- `plugins/v2/compaction-cache-stats.mjs` logs `compaction_cache` rows to
+  `telemetry/token-saving.jsonl`: `phase: "request"` at the `compaction` hook (`estimatedTokens`,
+  `messages`, `systemParts`) and `phase: "step"` for the next two completed steps of that session
+  (`sequence`, `agent`, `input`, `cacheRead`, `cacheWrite`, `output`, `hitRate`,
+  `msSinceCompaction`). No message content is logged. These rows measure the cost the review
+  estimated and will show the effect of a future runtime fix.

@@ -16,6 +16,7 @@ import { statePath } from './paths.mjs';
 import { isNativeAgent } from './agent-mode.mjs';
 import { PROTECTED_TOOLS } from './context-compression.mjs';
 import { loadTokenSavingConfig, logOnce, logTokenSaving } from './token-saving.mjs';
+import { compactionTokenThreshold } from './work-checkpoint.mjs';
 
 const sha = text => crypto.createHash('sha256').update(text).digest('hex');
 const CHARS_PER_TOKEN = 4;
@@ -73,6 +74,31 @@ export function estimateTokens(event) {
     else for (const part of Array.isArray(message?.content) ? message.content : []) chars += partChars(part);
   }
   return Math.ceil(chars / CHARS_PER_TOKEN);
+}
+// dec10 (b1 H1): real prompt size of a completed step = input + cache read + cache write.
+// Accepts the V2 `session.step.ended` token shape ({input, cache: {read, write}}) and the
+// flat ledger variants. Unknown or empty usage returns undefined (never 0).
+export function contextTokensFromUsage(tokens) {
+  if (!tokens || typeof tokens !== 'object') return undefined;
+  const n = v => Number.isFinite(v) && v >= 0 ? v : 0;
+  const cache = tokens.cache && typeof tokens.cache === 'object' ? tokens.cache : {};
+  const total = n(tokens.input) + n(cache.read ?? tokens.cache_read ?? tokens.cacheRead) + n(cache.write ?? tokens.cache_write ?? tokens.cacheWrite);
+  return total > 0 ? Math.round(total) : undefined;
+}
+// The context size the trigger compares against, and where it came from.
+export function triggerContext(event, config, observed) {
+  const estimate = estimateTokens(event);
+  const calibrated = Math.ceil(estimate * (config.estimateCalibration ?? 1));
+  // The last completed step is a lower bound for this request (new results were appended since).
+  if (config.useObservedUsage !== false && Number.isFinite(observed) && observed > 0)
+    return { tokens: Math.max(observed, estimate), basis: 'observed_usage', estimate };
+  return { tokens: calibrated, basis: 'calibrated_estimate', estimate };
+}
+// Masking must win the race against compaction: cap the trigger below the compaction threshold.
+export function effectiveTriggerTokens(config, compactionThreshold = compactionTokenThreshold()) {
+  const margin = config.compactionMargin ?? 0.75;
+  const cap = Number.isFinite(compactionThreshold) && compactionThreshold > 0 ? Math.floor(compactionThreshold * margin) : Infinity;
+  return Math.max(1, Math.min(config.triggerTokens, cap));
 }
 // Index of the first message inside the protected recent window.
 export function protectionBoundary(messages, keepRecentTurns) {
@@ -309,9 +335,27 @@ export function resetMaskPruneSchedule() { lastPruneAt = 0; pruning = undefined;
 
 export async function installObservationMasking(ctx, { loadConfig = loadTokenSavingConfig, log = logTokenSaving, once = logOnce, saveOriginal = createMaskStore(),
   state = createStateStore(), onBatch = () => {}, storeRoot = statePath('tool-output-store'), prune = pruneMaskStore,
-  pruneOptions = {}, now = Date.now, setTimer = setInterval, clearTimer = clearInterval } = {}) {
+  pruneOptions = {}, now = Date.now, setTimer = setInterval, clearTimer = clearInterval, compactionThreshold = () => compactionTokenThreshold() } = {}) {
   if (typeof ctx?.session?.hook !== 'function') return () => {};
   const sessions = new Map(); // sessionID -> Map(id -> placeholder)
+  // dec10: real context of the last completed step per session (from session.step.ended).
+  const observedUsage = new Map();
+  const observe = event => {
+    if (event?.type === 'session.step.ended' && typeof event.data?.sessionID === 'string') {
+      const tokens = contextTokensFromUsage(event.data.tokens);
+      if (tokens === undefined) return;
+      observedUsage.delete(event.data.sessionID);
+      if (observedUsage.size >= 1024) observedUsage.delete(observedUsage.keys().next().value);
+      observedUsage.set(event.data.sessionID, tokens);
+    } else if ((event?.type === 'session.compacted' || event?.type === 'session.deleted') && typeof event.data?.sessionID === 'string') {
+      observedUsage.delete(event.data.sessionID); // the pre-compaction size no longer describes the context
+    }
+  };
+  const usageController = new AbortController();
+  if (typeof ctx.event?.subscribe === 'function') void (async () => {
+    try { for await (const event of ctx.event.subscribe({ signal: usageController.signal })) observe(event); }
+    catch { /* the calibrated estimate still applies */ }
+  })();
   const touched = new Map(); // sessionID -> last state touch
   let stopped = false, generation = pruneGeneration;
   // r32: prune at most once per interval per process; a full store asks for an early prune.
@@ -364,8 +408,10 @@ export async function installObservationMasking(ctx, { loadConfig = loadTokenSav
         touched.set(event.sessionID, now());
         try { await state.touch?.(event.sessionID); } catch { /* best effort */ }
       }
-      const tokens = estimateTokens(event);
-      if (tokens < config.triggerTokens) return;
+      const { tokens, basis: tokenBasis, estimate: estimatedTokens } = triggerContext(event, config, observedUsage.get(event.sessionID));
+      let compactionAt; try { compactionAt = compactionThreshold(); } catch {}
+      const triggerTokens = effectiveTriggerTokens(config, compactionAt);
+      if (tokens < triggerTokens) return;
       if (masked.size >= MAX_MASKED_PER_SESSION) {
         stoppedOnce(event.sessionID, event.agent, 'id_cap', { maskedTotal: masked.size, cap: MAX_MASKED_PER_SESSION, tokensBefore: tokens });
         return;
@@ -398,10 +444,11 @@ export async function installObservationMasking(ctx, { loadConfig = loadTokenSav
       applyMasks(event.messages, masked);
       try { await state.save(event.sessionID, masked); touched.set(event.sessionID, now()); } catch { /* in-memory set still applies */ }
       try { onBatch(event.sessionID); } catch {}
+      observedUsage.delete(event.sessionID); // the observed size predates this batch
       const tokensRemoved = Math.round(savedChars / CHARS_PER_TOKEN);
       log({ event: 'observation_mask_batch', session: event.sessionID, agent: event.agent, results: batch.size,
-        charsRemoved: savedChars, tokensRemoved, tokensCleared: tokensRemoved, tokensBefore: tokens,
-        triggerTokens: config.triggerTokens, minBatchTokens: config.minBatchTokens, keepRecentTurns: config.keepRecentTurns,
+        charsRemoved: savedChars, tokensRemoved, tokensCleared: tokensRemoved, tokensBefore: tokens, tokenBasis, estimatedTokens,
+        triggerTokens, configuredTriggerTokens: config.triggerTokens, minBatchTokens: config.minBatchTokens, keepRecentTurns: config.keepRecentTurns,
         maskedTotal: masked.size });
       if (masked.size >= MAX_MASKED_PER_SESSION) stoppedOnce(event.sessionID, event.agent, 'id_cap', { maskedTotal: masked.size, cap: MAX_MASKED_PER_SESSION, tokensBefore: tokens });
     } catch (error) {
@@ -411,9 +458,11 @@ export async function installObservationMasking(ctx, { loadConfig = loadTokenSav
   // Fable r30 #2: the native compaction request must see the same masked prefix (apply only, no new batch).
   await ctx.session.hook('compaction', async event => {
     if (stopped || !Array.isArray(event?.messages) || typeof event.sessionID !== 'string' || isNativeAgent(event.agent)) return;
+    observedUsage.delete(event.sessionID);
     try { if (loadConfig().observationMasking.enabled) applyMasks(event.messages, await masksFor(event.sessionID)); } catch { /* never block compaction */ }
   });
-  const stop = () => { stopped = true; sessions.clear(); touched.clear(); try { clearTimer(pruneTimer); } catch {} };
+  const stop = () => { stopped = true; sessions.clear(); touched.clear(); observedUsage.clear(); usageController.abort(); try { clearTimer(pruneTimer); } catch {} };
   stop.startup = startup; // for tests
+  stop.observe = observe; // for tests
   return stop;
 }

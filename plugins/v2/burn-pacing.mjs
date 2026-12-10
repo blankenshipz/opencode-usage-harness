@@ -5,16 +5,28 @@
 // pace, which drives the existing pace demotion. Observer only: it never blocks a dispatch.
 const WEEK_MINUTES = 10080;
 const TRAIL_MS = 3 * 3600_000, MIN_SPAN_MS = 30 * 60_000, MAX_WINDOWS = 64, MAX_SAMPLES = 64;
-const samples = new Map(); // windowKey -> [{at, used}]
+// dec10 (a3 H1): the provider's resets_at jitters by up to a second per fetch, so the key is the
+// window identity (provider + scope + duration), not the exact reset. The list remembers the
+// reset it belongs to; a reset that moves by more than RESET_TOLERANCE_MS is a new window and
+// starts a fresh list.
+export const RESET_TOLERANCE_MS = 3600_000;
+const samples = new Map(); // windowKey -> {resets, list: [{at, used}]}
 
 const ms = value => typeof value === 'number' ? (value > 1e12 ? value : value * 1000) : Date.parse(value);
 
 export function windowBurn(provider, window, now = Date.now(), store = samples) {
   const used = window?.used_percent, duration = window?.duration_minutes, resets = ms(window?.resets_at);
   if (!Number.isFinite(used) || !Number.isFinite(duration) || duration < WEEK_MINUTES || !Number.isFinite(resets) || resets <= now) return undefined;
-  const key = `${provider}\0${window.scope ?? ''}\0${duration}\0${resets}`;
-  let list = store.get(key);
-  if (!list) { if (store.size >= MAX_WINDOWS) store.delete(store.keys().next().value); list = []; store.set(key, list); }
+  const key = `${provider}\0${window.scope ?? ''}\0${duration}`;
+  let entry = store.get(key);
+  if (!entry || !Array.isArray(entry.list) || Math.abs(resets - entry.resets) > RESET_TOLERANCE_MS) {
+    if (!entry && store.size >= MAX_WINDOWS) store.delete(store.keys().next().value);
+    entry = { resets, list: [] }; store.set(key, entry);
+  }
+  entry.resets = resets;
+  const list = entry.list;
+  // A sample that goes backwards (used dropped by more than rounding) means a reset happened.
+  if (list.length && used < list.at(-1).used - 1) list.length = 0;
   if (!list.length || list.at(-1).at < now) list.push({ at: now, used });
   while (list.length && (list[0].at < now - TRAIL_MS || list.length > MAX_SAMPLES)) list.shift();
   const first = list[0], span = now - first.at;
