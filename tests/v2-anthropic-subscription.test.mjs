@@ -198,13 +198,13 @@ test('Anthropic hook admits stale disabled financial evidence through the 24-hou
   const unrelated = await setup({ usage: async () => ({ extra_usage: { is_enabled: false }, limits: [{ kind: 'weekly_scoped', scope: { model: { family: 'sonnet' } }, utilization: 100 }] }) });
   await unrelated.hooks.get('model.request')(event()); unrelated.cleanup();
   const fable = await setup({ usage: async () => ({ extra_usage: { is_enabled: false }, limits: [{ kind: 'weekly_scoped', scope: { model: { family: 'fable' } }, utilization: 100 }] }) });
-  await assert.rejects(fable.hooks.get('model.request')(event('anthropic', 'claude-fable-5-1')), /exhausted/); fable.cleanup();
+  await assert.rejects(fable.hooks.get('model.request')(event('anthropic', 'claude-fable-5-2')), /exhausted/); fable.cleanup();
   const scopeFamily = await setup({ usage: async () => ({ extra_usage: { is_enabled: false }, limits: [{ kind: 'weekly_scoped', scope: { model_family: 'fable' }, usedPercent: 100 }] }) });
-  await assert.rejects(scopeFamily.hooks.get('model.request')(event('anthropic', 'claude-fable-5-1')), /exhausted/); scopeFamily.cleanup();
+  await assert.rejects(scopeFamily.hooks.get('model.request')(event('anthropic', 'claude-fable-5-2')), /exhausted/); scopeFamily.cleanup();
   const displayFamily = await setup({ usage: async () => ({ extra_usage: { is_enabled: false }, limits: [{ kind: 'weekly_scoped', display_name: 'Fable', used_percent: 100 }] }) });
-  await assert.rejects(displayFamily.hooks.get('model.request')(event('anthropic', 'claude-fable-5-1')), /exhausted/); displayFamily.cleanup();
+  await assert.rejects(displayFamily.hooks.get('model.request')(event('anthropic', 'claude-fable-5-2')), /exhausted/); displayFamily.cleanup();
   const otherVersion = await setup({ usage: async () => ({ extra_usage: { is_enabled: false }, limits: [{ kind: 'weekly_scoped', model: 'claude-fable-4', used_percent: 100 }] }) });
-  await otherVersion.hooks.get('model.request')(event('anthropic', 'claude-fable-5-1')); otherVersion.cleanup();
+  await otherVersion.hooks.get('model.request')(event('anthropic', 'claude-fable-5-2')); otherVersion.cleanup();
 });
 
 test('explicit app-managed Claude credits rely on the provider app cap without a telemetry read', async () => {
