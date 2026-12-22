@@ -1,5 +1,35 @@
 # Changelog
 
+## 0.4.14 - 2026-12-22
+
+Guard pin checks, box-restore recovery, routing policy preservation, pacing fixes and current Claude model references (branches dec22-ha and dec22-hb). No hard-deny or permission decision changes: `plugins/v2/full-auto.mjs` and `plugins/v2/shell-guard.mjs` are byte-identical to 0.4.13. Combined suites: Node 881 tests, Python 340 tests, all passing.
+
+**Upgrade note.** `plugins/v2/anthropic-subscription.mjs` changed (a comment only), so its hash differs from 0.4.13. A bridge that pins `provider_guard_file_hashes.anthropic.subscription` to the 0.4.13 file makes deploy exit 7 until the reviewed release is accepted with `--repin-guard`; a rollback to 0.4.13 needs new pins too.
+
+### Deploy safety and recovery
+
+- **Guard pin check (H1, H2).** `deploy` and `rollback` (also with `--dry-run`) compare the guard hashes pinned in `workrelay-bridge.json` with the release and exit 7 naming the pins that differ. `--repin-guard` writes the new hashes in the same atomic replace as `guard_entry`; it is never automatic.
+- **Warm check covers the guard (H3).** After the switch, the pins are re-hashed against the bridge on disk and every project must have exactly one active `subscription.guard`; otherwise deploy exits 4 ("guard check failed") without rolling back.
+- **Permission repair (M3).** New `install.py repair-permissions` and `deploy --fix-permissions` remove group and other bits from the gateway's private paths, only when you own them and never through a symlink.
+- **Recovery script.** New `scripts/recover-live.sh` verifies the current release, repairs permissions and redeploys it with a restart after a box restore. `deploy-live.sh` and `rollback-live.sh` accept `--repin-guard` and `--fix-permissions`. See "After a box restore" in `docs/MAINTENANCE-RECOVERY.md`.
+- **Model validation.** With the service running, the deploy preflight checks the four tiers in `models.json` against `/api/model` and exits 7 when a provider, model or variant is missing. It only warns when the service is stopped, the catalog is unreadable, or the bridge `model` is not one of the tier references. New `src/model_validation.py`.
+- **Exit 9 message.** When a restore fails after the restart had begun, the message also says that the services may be stopped.
+
+### Configuration
+
+- **Routing policy survives `--replace`.** `configure.py --replace` re-validates and keeps an installed `routing-policy.json` (deploy runs it without policy flags, which used to remove the policy). An invalid installed policy is an error and nothing is changed. The new `--no-routing-policy` backs up and removes it.
+- **Backups.** Routing policy backups are 0600, and only the newest 10 `opencode.backup-*.json` files are kept.
+
+### Quota pacing
+
+- **Weekly window keys.** Anthropic weekly windows carry a `source` (`seven_day` or `limit:<index>`), so two windows with equal labels keep separate burn samples.
+- **Demotion target.** Throttle demotion checks the lower tier's scoped quota with or without routing policy v1, so a child is not moved to an exhausted pool.
+
+### Models, docs and fixes
+
+- **Claude model references.** The example routing policy, docs and tests use `claude-haiku-5-5`, `claude-sonnet-5-6`, `claude-opus-5-6` and `claude-fable-5-2`. `docs/SETUP.md` has an example Claude-only tier mapping and a model upgrade checklist. There are still no built-in model defaults; an installed `models.json` or routing policy is not changed by the upgrade.
+- **`harness-check` signal race.** The `running:` line is printed after the signal handlers are installed. A SIGTERM or Ctrl-C sent right after that line could kill the wrapper and leave its receipt at "running"; it also made `test_interrupt_retains_receipt_and_normalizes_signal_exit` flaky on a loaded host.
+
 ## 0.4.13 - 2026-12-10
 
 Fixes from the Fable review of 0.4.12 (SHIP WITH NOTES): the three Medium items and two Lows. No hard-deny or permission decision changes. Combined suites: Node 879 tests, Python 298 tests, all passing.

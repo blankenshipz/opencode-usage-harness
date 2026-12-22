@@ -114,7 +114,7 @@ test('C: role and tier mapping (scout low, STRONG high); unavailable variants an
 
 // ---- B: 1h TTL for parent sessions ----
 import { rewriteCacheTtl, parentTtlApplies, installParentCacheTtl } from '../plugins/v2/parent-cache-ttl.mjs';
-const anthropicBody = () => ({ model: 'claude-opus-5-5', tools: [{ name: 'a' }, { name: 'b', cache_control: { type: 'ephemeral' } }],
+const anthropicBody = () => ({ model: 'claude-opus-5-6', tools: [{ name: 'a' }, { name: 'b', cache_control: { type: 'ephemeral' } }],
   system: [{ type: 'text', text: 'base', cache_control: { type: 'ephemeral' } }, { type: 'text', text: 'proj', cache_control: { type: 'ephemeral' } }],
   messages: [{ role: 'user', content: [{ type: 'text', text: 'hi' }] }, { role: 'assistant', content: [{ type: 'text', text: 'ok', cache_control: { type: 'ephemeral' } }] }] });
 function hookCtx() {

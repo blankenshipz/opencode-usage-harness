@@ -589,7 +589,7 @@ class ConfigureTests(unittest.TestCase):
         # Agent system prompts are the cached prefix of every request: they must
         # not depend on time, run order or the state directory.
         tiers=('FAST','BALANCED','STRONG','MAXIMUM')
-        models_value={'FAST':'anthropic/claude-haiku-5-5#low','BALANCED':'anthropic/claude-sonnet-5-5#medium','STRONG':'anthropic/claude-opus-5-5#high','MAXIMUM':'anthropic/claude-opus-5-5#max'}
+        models_value={'FAST':'anthropic/claude-haiku-5-5#low','BALANCED':'anthropic/claude-sonnet-5-6#medium','STRONG':'anthropic/claude-opus-5-6#high','MAXIMUM':'anthropic/claude-fable-5-2#high'}
         first=json.dumps(profile(models_value),sort_keys=False)
         second=json.dumps(profile(copy.deepcopy(models_value)),sort_keys=False)
         self.assertEqual(first,second)

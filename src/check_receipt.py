@@ -290,7 +290,6 @@ def run(label: str, revision: str | None, command: list[str], reserve_bytes: int
         "heartbeat_at": started_at,
         "capacity": {"reserve_bytes": reserve, "checks": capacities},
     })
-    print(f"running: {receipt_path}", flush=True)
     child: subprocess.Popen[bytes] | None = None
     process_identity: str | None = None
     interrupted_by: int | None = None
@@ -310,6 +309,8 @@ def run(label: str, revision: str | None, command: list[str], reserve_bytes: int
     signal_name: str | None = None
     startup_error: str | None = None
     try:
+        # Announced only once the handlers are installed: a caller may signal as soon as it reads this.
+        print(f"running: {receipt_path}", flush=True)
         with open(stdout_path, "wb", opener=lambda path, flags: os.open(path, flags, 0o600)) as stdout, open(
             stderr_path, "wb", opener=lambda path, flags: os.open(path, flags, 0o600)
         ) as stderr:

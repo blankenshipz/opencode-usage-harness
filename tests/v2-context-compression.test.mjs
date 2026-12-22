@@ -224,7 +224,7 @@ test('structured shell commands are classified narrowly as search or git summari
 test('near-miss structured results are now prepared, with a retrieval marker; protected tools stay verbatim',async t=>{
  const f=await fixture(t), reasons=[], hooks={};
  await installContextCompression({tool:{hook:async(n,fn)=>{hooks[n]=fn;}}},{save:createOutputStore(f.directory),diagnostics:{record:e=>reasons.push([e.reason,e.strategy])}});
- const rows=Array.from({length:40},(_,i)=>`{"id":"dispatch_${i}_7c1e","status":"${i===12?'failed':'completed'}","agent":"harness-builder","model":"anthropic/claude-sonnet-5-5","tokens":${4000+i}${i===12?',"error":"provider quota exhausted: retry after 2026-11-19T18:00Z"':''}}`);
+ const rows=Array.from({length:40},(_,i)=>`{"id":"dispatch_${i}_7c1e","status":"${i===12?'failed':'completed'}","agent":"harness-builder","model":"anthropic/claude-sonnet-5-6","tokens":${4000+i}${i===12?',"error":"provider quota exhausted: retry after 2026-11-19T18:00Z"':''}}`);
  const status=`{"state":"ok","quota":{"remaining_percent":41,"reset_ms":1763577600000},"dispatches":[${rows.join(',')}]}`;
  const grep=Array.from({length:110},(_,i)=>`src/feature-${i%11}/handler.ts:${i+10}:  if (!request.session) throw new SessionError('missing session');`).join('\n');
  const git=['On branch main','Changes not staged for commit:',...Array.from({length:100},(_,i)=>`\tmodified:   plugins/v2/generated-file-${i}.mjs`),'',' 100 files changed, 900 insertions(+), 12 deletions(-)'].join('\n');

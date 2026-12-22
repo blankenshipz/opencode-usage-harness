@@ -92,10 +92,10 @@ harness-manage deploy 0.4.0 --dry-run --restart     # verify, print the plan, ch
    A problem exits 7, names each path and prints the fix. The check only uses
    `stat`/`lstat`: it never changes a mode and never opens a file under these
    paths (the bridge `state_dir` is read from `workrelay-bridge.json` beforehand).
-   Unreleased: `--fix-permissions` runs [`repair-permissions`](#after-a-box-restore)
+   0.4.14: `--fix-permissions` runs [`repair-permissions`](#after-a-box-restore)
    before this check (with `--dry-run` it only prints the changes).
 
-   Unreleased: the preflight also compares the guard hashes pinned in
+   0.4.14: the preflight also compares the guard hashes pinned in
    `workrelay-bridge.json` with the release's files. Workrelay's attestor refuses
    every managed session when one differs. The pins are
    `guard_file_hashes.{entry,implementation,financial}` and
@@ -138,7 +138,7 @@ harness-manage deploy 0.4.0 --dry-run --restart     # verify, print the plan, ch
    `workrelay-bridge.json` is not a JSON object, or when `--workrelay-dir` is not
    a git checkout with a readable HEAD; nothing is changed. It also exits 7 when
    the service is running and a tier in `models.json` names a provider, model or
-   variant that `/api/model` does not list. That check is a warning only when the
+   variant that `/api/model` does not list (0.4.14). That check is a warning only when the
    service is stopped or the catalog cannot be read. A bridge `model` that is not
    one of the four tier references is also a warning.
 3. Points `previous` at the old `current`, then `current` at the release (in
@@ -165,7 +165,7 @@ harness-manage deploy 0.4.0 --dry-run --restart     # verify, print the plan, ch
    HEAD where it was). A failed fetch or merge, or a HEAD that is not REF, fails the
    deploy *before any restart*: the switch is restored and deploy exits 5
    (previously only this step was aborted and deploy still exited 0).
-6. With `--restart`: stops the gateway (`gateway/gateway.pid`; unreleased: only
+6. With `--restart`: stops the gateway (`gateway/gateway.pid`; since 0.4.12 only
    when `/proc/<pid>/cmdline` shows the gateway, an `mcp.mjs` argument or a path
    inside the gateway directory, so a stale pid naming another process is never
    signalled; without `/proc` nothing is signalled), runs
@@ -202,7 +202,7 @@ harness-manage deploy 0.4.0 --dry-run --restart     # verify, print the plan, ch
    runs `opencode service status`; if the service is not running the warm check
    is skipped (it would start the service) and deploy exits 4 with a hint to use
    `--restart`.
-   Unreleased: the warm check also fails with exit 4 ("guard check failed") when a
+   0.4.14: the warm check also fails with exit 4 ("guard check failed") when a
    project does not have exactly one `subscription.guard` plugin with `state.status`
    `active` (polled within the same time limits), or when the pins in the bridge on
    disk do not match the release. The switch is not rolled back.
@@ -243,14 +243,14 @@ and loaded, but the post-restart resume hook failed or was unavailable (since
 0.4.7; nothing reverted, re-run the printed hook command); 7 gateway
 directory permissions (preflight: `<root>`, `<root>/gateway` and its private
 subdirectories, the bridge state directory or an ancestor have the wrong owner or
-mode; nothing changed, apply the printed `chmod`; unreleased: also an unreadable
+mode; nothing changed, apply the printed `chmod`; since 0.4.12 also an unreadable
 bridge config or `--workrelay-dir` HEAD, and a rollback with `--workrelay-dir`
-but no recorded workrelay HEAD); 8 (unreleased) a restart failed, the switch was
+but no recorded workrelay HEAD); 8 (0.4.12) a restart failed, the switch was
 restored, and restarting the restored release failed too: the OpenCode service
 and/or gateway are down, restart by hand (`harness-manage deploy <old> --restart`);
 9 (0.4.13) restoring the pre-deploy switch, config or workrelay HEAD itself failed:
 put back the files from the printed backup directory and the release named in
-its `harness-current.txt` by hand (unreleased: when the restart had begun, the
+its `harness-current.txt` by hand (0.4.14: when the restart had begun, the
 message also says that the service or gateway may be stopped; restart after
 putting the files back);
 128+n deploy was interrupted by signal n (switch restored).
@@ -304,7 +304,7 @@ is not touched, and since 0.4.13 rollback (and `rollback-live.sh`) prints a warn
 on stderr that workrelay was not rolled back. So a rollback restores the exact pre-deploy harness + workrelay
 pair, instead of the old harness with the new workrelay.
 
-**Guard pins in a rollback (unreleased).** Rollback runs the same pin check against
+**Guard pins in a rollback (0.4.14).** Rollback runs the same pin check against
 the previous release. When a pinned guard file changed between the two releases, it
 exits 7 until you pass `--repin-guard`.
 
@@ -360,7 +360,7 @@ scripts/rollback-live.sh --prefix <prefix> --dry-run [--workrelay-dir <dir>] <pr
 scripts/rollback-live.sh --prefix <prefix> [--workrelay-dir <dir> [--workrelay-ref <sha>]] <project>...
 ```
 
-Unreleased: both accept `--repin-guard` and `--fix-permissions` and pass them to the
+0.4.14: both accept `--repin-guard` and `--fix-permissions` and pass them to the
 installer. An installer older than these options rejects them with exit 2, before
 changing anything. `scripts/recover-live.sh` is described in
 [After a box restore](#after-a-box-restore).

@@ -4,6 +4,18 @@ Do not run this against an existing production profile without reviewing the dif
 
 1. Configure only the subscriptions you intend to use. For OpenAI, authenticate Codex CLI and OpenCode to the same ChatGPT account using browser/device OAuth. For Claude, install the reviewed [Claude OAuth adapter](CLAUDE-SUBSCRIPTION.md) and connect the subscription; Claude-only users do not need Codex CLI or an OpenAI account. For both pools, complete both paths. Never select API-key authentication.
 2. Discover your actual enabled-provider model IDs and reasoning variants from the runtime's catalog. Create a local JSON mapping with exactly `FAST`, `BALANCED`, `STRONG`, and `MAXIMUM`; each value must be an actual `openai/model#variant` or `anthropic/model#variant` reference. The generator checks syntax, not subscription availability.
+
+   Example for a Claude-only setup (current Claude models as of December 2026). There are no built-in defaults; use it only if your own catalog lists the same IDs and variants:
+
+   ```json
+   {
+     "FAST": "anthropic/claude-haiku-5-5#low",
+     "BALANCED": "anthropic/claude-sonnet-5-6#medium",
+     "STRONG": "anthropic/claude-opus-5-6#high",
+     "MAXIMUM": "anthropic/claude-fable-5-2#high"
+   }
+   ```
+
 3. Prepare the separate harness profile from the installed release:
 
 ```sh

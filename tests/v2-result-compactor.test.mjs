@@ -37,7 +37,7 @@ test('native grouped grep retains match text, line numbers and truncation notice
 });
 
 // ---- Structured projections below the 16 KiB search-preview floor ----------
-const taskRows = (n, failedAt) => Array.from({length:n},(_,i)=>`{"id":"task_${String(i).padStart(4,'0')}_9f8e7d6c","state":"${i===failedAt?'failed':i%3?'completed':'running'}","agent":"harness-builder","model":"anthropic/claude-sonnet-5-5","started_ms":${1763500000000+i},"outcome":"${i===failedAt?'error':'ok'}"${i===failedAt?',"error":"ENOENT: no such file or directory, open /workspace/src/missing.ts"':''},"workKey":"work-${i}"}`);
+const taskRows = (n, failedAt) => Array.from({length:n},(_,i)=>`{"id":"task_${String(i).padStart(4,'0')}_9f8e7d6c","state":"${i===failedAt?'failed':i%3?'completed':'running'}","agent":"harness-builder","model":"anthropic/claude-sonnet-5-6","started_ms":${1763500000000+i},"outcome":"${i===failedAt?'error':'ok'}"${i===failedAt?',"error":"ENOENT: no such file or directory, open /workspace/src/missing.ts"':''},"workKey":"work-${i}"}`);
 const statusJson = `{"status":"ok","generation":12345678901234567890,"counts":{"total":30,"running":10,"failed":1},"tasks":[${taskRows(30,17).join(',')}]}`;
 test('compact status JSON keeps ids, states, counts, raw numbers and error entries',()=>{
  assert.ok(statusJson.length>4096 && statusJson.length<16*1024);

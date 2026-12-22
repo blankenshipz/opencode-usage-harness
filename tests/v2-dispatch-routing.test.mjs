@@ -255,14 +255,14 @@ test('normalized versioned Anthropic candidates honor explicit scoped family met
 });
 test('unknown scoped labels block provider routing, while known other-family caps stay unrelated',()=>{
  const input={agent:'builder',routing:{complexity:'standard',risk:'normal'}};
- const q=multi();q.catalog.push({providerID:'anthropic',id:'claude-fable-5-2',variants:[{id:'high'}]},{providerID:'anthropic',id:'claude-opus-5-5',variants:[{id:'high'}]});
- q.routingPolicy={version:1,enabled:true,roles:{builder:[{ref:'anthropic/claude-opus-5-5#high'},{ref:'openai/sol#medium'}]}};
+ const q=multi();q.catalog.push({providerID:'anthropic',id:'claude-fable-5-2',variants:[{id:'high'}]},{providerID:'anthropic',id:'claude-opus-5-6',variants:[{id:'high'}]});
+ q.routingPolicy={version:1,enabled:true,roles:{builder:[{ref:'anthropic/claude-opus-5-6#high'},{ref:'openai/sol#medium'}]}};
  q.pools.anthropic.windows.push({...weekly(0,.5),scope:'model',model:'Fable',used_percent:100,remaining_percent:0});
- assert.equal(selectDispatchModel({...base,input,quota:q}).selected,'anthropic/claude-opus-5-5#high');
+ assert.equal(selectDispatchModel({...base,input,quota:q}).selected,'anthropic/claude-opus-5-6#high');
  q.pools.anthropic.windows.at(-1).model='Claude Opus';
  assert.equal(selectDispatchModel({...base,input,quota:q}).selected,'openai/sol#medium');
  q.routingPolicy={version:1,enabled:true,roles:{builder:[{ref:'anthropic/claude-fable-5-2#high'}]}};
- assert.throws(()=>selectDispatchModel({...base,agent:{model:'anthropic/claude-opus-5-5#high'},input,quota:q}),error=>error.code==='ROUTING_QUOTA_SCOPE_UNAVAILABLE');
+ assert.throws(()=>selectDispatchModel({...base,agent:{model:'anthropic/claude-opus-5-6#high'},input,quota:q}),error=>error.code==='ROUTING_QUOTA_SCOPE_UNAVAILABLE');
 });
 test('one available pool with an unknown reset falls back to the configured role',()=>{
  const q=multi();delete q.pools.anthropic;q.pools.openai.windows=[{scope:'account',used_percent:20,remaining_percent:80}];
