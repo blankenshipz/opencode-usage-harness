@@ -492,6 +492,54 @@ class LiveScriptTests(unittest.TestCase):
                           self.project)
         self.assertNotIn("workrelay is not rolled back", run.stderr)
 
+    def gateway(self):
+        for path in (self.root / "gateway", self.root / "gateway/issuer", self.root / "gateway/secrets"):
+            path.mkdir()
+            os.chmod(path, 0o755)
+        (self.root / "gateway/mcp.json").write_text("{}")
+        os.chmod(self.root / "gateway/mcp.json", 0o644)
+
+    def test_guard_and_permission_flags_reach_the_installer(self):
+        flags = ("--repin-guard", "--fix-permissions")
+        for name, tail in (("deploy-live.sh", ("9.9.8-a", self.project)), ("rollback-live.sh", (self.project,))):
+            run = self.script(name, "--dry-run", *flags, "--prefix", str(self.prefix), *tail)
+            self.assertEqual(run.returncode, 0, run.stderr)
+            self.assertIn("--dry-run --repin-guard --fix-permissions --resume-command ''", run.stdout)
+            run = self.script(name, "--dry-run", "--prefix", str(self.prefix), *tail)
+            self.assertNotIn("--repin-guard", run.stdout)
+
+    def test_recover_live_dry_run_plans_repair_and_same_release_restart(self):
+        self.gateway()
+        run = self.script("recover-live.sh", "--dry-run", "--prefix", str(self.prefix), self.project)
+        self.assertIn("releases/9.9.9-b/install.py --prefix %s repair-permissions --dry-run" % self.prefix, run.stdout)
+        self.assertIn("would chmod %s: 0755 -> 0700" % (self.root / "gateway"), run.stdout)
+        self.assertEqual((self.root / "gateway").stat().st_mode & 0o777, 0o755)
+        # /tmp itself is a group-writable ancestor the gateway refuses, so the repair cannot succeed here and the
+        # script stops before the deploy step.
+        self.assertEqual(run.returncode, 7, run.stderr)
+        self.assertNotIn(" deploy 9.9.9-b", run.stdout)
+
+    def test_recover_live_runs_verify_repair_then_deploy_of_current(self):
+        dump = self.root / "steps.py"
+        dump.write_text("# add_parser(\"repair-permissions\"\nimport json, os, sys\n"
+                        "print('STEP=' + json.dumps(sys.argv[3:]))\nassert 'LEAKED_SECRET_SENTINEL' not in os.environ\n"
+                        "sys.exit(7 if 'repair-permissions' in sys.argv and os.path.exists(%r) else 0)\n" % str(self.root / "fail"))
+        base = ("recover-live.sh", "--installer", str(dump), "--prefix", str(self.prefix))
+
+        def steps(run):
+            return [json.loads(line[5:]) for line in run.stdout.splitlines() if line.startswith("STEP=")]
+        run = self.script(*base, "--wait", "5", "--force", self.project)
+        self.assertEqual(run.returncode, 0, run.stderr)
+        self.assertEqual(steps(run), [["verify", "9.9.9-b"], ["repair-permissions"], [
+            "deploy", "9.9.9-b", "--restart", "--wait", "5", "--force", "--resume-command", "", "--project", self.project]])
+        run = self.script(*base, "--dry-run", self.project)
+        self.assertEqual(steps(run)[1:], [["repair-permissions", "--dry-run"], [
+            "deploy", "9.9.9-b", "--restart", "--dry-run", "--fix-permissions", "--resume-command", "", "--project", self.project]])
+        (self.root / "fail").touch()
+        run = self.script(*base, self.project)
+        self.assertEqual((run.returncode, len(steps(run))), (7, 2), "a failed repair stops before the restart")
+        self.assertEqual(self.script("recover-live.sh", "--prefix", str(self.prefix)).returncode, 2, "projects required")
+
     def test_scripts_run_the_installer_in_a_clean_environment(self):
         dump = self.root / "env-dump.py"
         dump.write_text("import json, os, sys\nprint('ENV=' + json.dumps(sorted(os.environ)))\nprint('ARGV=' + json.dumps(sys.argv[1:]))\n")
