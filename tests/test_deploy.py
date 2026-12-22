@@ -1,6 +1,7 @@
 import tests  # noqa: F401  isolation guard: fresh temp HARNESS_STATE_DIR, refuses a live one
 import argparse
 import contextlib
+import hashlib
 import importlib.util
 import io
 import json
@@ -25,6 +26,15 @@ def args(**overrides):
                 resume_command="", skip_validate=True)
     base.update(overrides)
     return argparse.Namespace(**base)
+
+
+def plugin_list(*entries):
+    return json.dumps({"data": list(entries)})
+
+
+def guard_plugin(release, status="active"):
+    path = "/p/releases/%s/plugins/v2/subscription-guard/index.mjs" % release
+    return {"id": "subscription.guard", "source": {"type": "local", "path": path}, "state": {"status": status}}
 
 
 class FakeRunner:
@@ -66,8 +76,8 @@ class FakeRunner:
                     self.stale_reports[project] -= 1
                 else:
                     self.stale_reports -= 1
-                return 0, '{"id":"x","path":"/p/releases/0.3.9/plugins"}'
-            return 0, '{"id":"x","path":"/p/releases/%s/plugins"}' % self.release
+                return 0, plugin_list(guard_plugin("0.3.9"))
+            return 0, plugin_list(guard_plugin(self.release))
         if "--help" in argv:
             return (0 if self.resume_available else 2), ""
         if "--all-interrupted" in argv or argv[-1:] == ["resume"]:
@@ -870,7 +880,7 @@ class DeployTests(unittest.TestCase):
         self.assertEqual(code, 4)
         self.assertIn("also loads plugins from release(s) 0.3.9 (mixed load)", err)
         self.assertIn("not loaded in: %s" % self.project, err)
-        clean = json.dumps([{"path": "/p/releases/0.4.0/plugins/v2/%s/index.mjs" % n} for n in "abcd"])
+        clean = plugin_list(guard_plugin("0.4.0"), *({"path": "/p/releases/0.4.0/plugins/v2/%s/index.mjs" % n} for n in "abc"))
         code, out, err, _ = self.run_deploy(lambda: {"busy": 0}, runner=FakeRunner(plugin_body=clean))
         self.assertEqual(code, 0, err)
         self.assertIn("4 plugin(s) from 0.4.0", out)
@@ -1104,7 +1114,7 @@ class RollbackTests(unittest.TestCase):
     def test_rollback_exit_4_says_switched_not_reverted(self):
         code, out, err = self.call(INSTALL.rollback, runner=ConfigureRunner(release="nothing"))
         self.assertEqual(code, 4)
-        self.assertIn("switched to 0.3.9 but it is not loaded in every project (exit 4); not reverted", err)
+        self.assertIn("switched to 0.3.9 but it is not loaded in every project or its guard check failed (exit 4); not reverted", err)
         self.assertNotIn("rollback: failed", err)
         self.assertEqual(self.links(), ("0.3.9", "0.4.0"))
 
@@ -1113,6 +1123,421 @@ class RollbackTests(unittest.TestCase):
                                               "--project", self.project])
         self.assertEqual((parsed.command, parsed.dry_run, parsed.restart, parsed.wait, parsed.project),
                          ("rollback", True, True, 30.0, [self.project]))
+
+
+PINNED = {pin: relative for paths in INSTALL.GUARD_PIN_PATHS.values() for pin, relative in paths.items()}
+
+
+def write_guard_files(release: Path, **contents):
+    """Every pinned file, same content in every release unless overridden by pin name."""
+    for pin, relative in PINNED.items():
+        path = release / relative
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(contents.get(pin, "// %s\n" % pin))
+
+
+def pins_of(release: Path):
+    guard, anthropic = ({pin: hashlib.sha256((release / relative).read_bytes()).hexdigest() for pin, relative in paths.items()}
+                        for paths in INSTALL.GUARD_PIN_PATHS.values())
+    return {"guard_file_hashes": guard, "provider_guard_file_hashes": {"anthropic": anthropic}}
+
+
+class GuardPinTests(unittest.TestCase):
+    """Dec 22 H1-H3: a release with changed guard files must not go live with the old pins in the bridge."""
+    def setUp(self):
+        temp = tempfile.TemporaryDirectory()
+        self.addCleanup(temp.cleanup)
+        self.root = Path(temp.name)
+        self.prefix = self.root / "harness"
+        self.old, self.new = (self.prefix / "releases" / name for name in ("0.3.9", "0.4.0"))
+        write_guard_files(self.old)
+        write_guard_files(self.new, implementation="// changed\n")
+        os.symlink(self.old, self.prefix / "current")
+        self.config = self.root / "state/config"
+        self.config.mkdir(parents=True)
+        self.project = str(self.root / "proj")
+        os.mkdir(self.project)
+        self.bridge = self.root / "workrelay-bridge.json"
+        self.write_bridge(pins_of(self.old))
+        floor = mock.patch.object(INSTALL, "ANCESTOR_FLOOR", self.root)
+        floor.start()
+        self.addCleanup(floor.stop)
+
+    def write_bridge(self, pins):
+        self.bridge.write_text(json.dumps({"guard_entry": "old", "other": 1, **pins}))
+        os.chmod(self.bridge, 0o600)
+
+    def pins(self):
+        data = json.loads(self.bridge.read_text())
+        return {key: data[key] for key in ("guard_file_hashes", "provider_guard_file_hashes") if key in data}
+
+    def call(self, function=INSTALL.deploy, runner=None, **kw):
+        out, err, clock = io.StringIO(), io.StringIO(), FakeClock()
+        with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
+            code = function(self.prefix, args(**{"project": [self.project], **kw}), probe=lambda: {"busy": 0},
+                            runner=runner or FakeRunner(), sleep=clock.sleep, clock=clock)
+        return code, out.getvalue(), err.getvalue()
+
+    def current(self):
+        return Path(os.readlink(self.prefix / "current")).name
+
+    def test_pin_table_names_workrelays_eight_files(self):
+        self.assertEqual(INSTALL.GUARD_PIN_PATHS, {
+            ("guard_file_hashes",): {
+                "entry": "plugins/v2/subscription-guard/index.mjs", "implementation": "plugins/v2/subscription-guard.mjs",
+                "financial": "config/guard-validation.mjs"},
+            ("provider_guard_file_hashes", "anthropic"): {
+                "subscription": "plugins/v2/anthropic-subscription.mjs",
+                "financial_policy": "plugins/v2/anthropic-financial-policy.mjs", "quota_cache": "plugins/v2/quota-cache.mjs",
+                "paths": "plugins/v2/paths.mjs", "auth_entry": "plugins/v2/claude-auth/index.mjs"}})
+        for relative in PINNED.values():
+            if "claude-auth" not in relative:  # vendored when a release is staged
+                self.assertTrue((ROOT / relative).is_file(), relative)
+
+    def test_mismatch_is_refused_naming_only_the_changed_pin_and_changes_nothing(self):
+        before = self.bridge.read_text()
+        for dry_run in (True, False):
+            with self.subTest(dry_run=dry_run):
+                runner = FakeRunner()
+                code, out, err = self.call(runner=runner, dry_run=dry_run)
+                self.assertEqual(code, 7)
+                self.assertIn("guard_file_hashes.implementation: pinned", err)
+                self.assertNotIn("guard_file_hashes.entry", err)
+                self.assertNotIn("anthropic", err)
+                self.assertIn("--repin-guard", err)
+                self.assertEqual((self.bridge.read_text(), self.current(), runner.calls), (before, "0.3.9", []))
+                self.assertFalse((self.root / "backups").exists())
+
+    def test_anthropic_pin_mismatch_is_refused(self):
+        write_guard_files(self.new, quota_cache="// changed\n")
+        code, out, err = self.call()
+        self.assertEqual(code, 7)
+        self.assertIn("provider_guard_file_hashes.anthropic.quota_cache", err)
+
+    def test_matching_pins_deploy_without_the_flag(self):
+        write_guard_files(self.new)
+        code, out, err = self.call()
+        self.assertEqual(code, 0, err)
+        self.assertNotIn("guard pins", out)
+
+    def test_repin_dry_run_reports_and_changes_nothing(self):
+        before = self.bridge.read_text()
+        code, out, err = self.call(dry_run=True, repin_guard=True)
+        self.assertEqual(code, 0, err)
+        self.assertIn("guard_file_hashes.implementation: pinned", out)
+        self.assertIn("re-pin the guard file hashes", out)
+        self.assertEqual(self.bridge.read_text(), before)
+
+    def test_repin_writes_pins_and_guard_entry_in_one_fsynced_replace(self):
+        real, bridge_writes, synced = INSTALL.atomic_write_bytes, [], []
+
+        def recording(target, data, mode=0o600):
+            if target == self.bridge:
+                bridge_writes.append(json.loads(data))
+                with mock.patch.object(INSTALL.os, "fsync", side_effect=synced.append):
+                    return real(target, data, mode)
+            return real(target, data, mode)
+        with mock.patch.object(INSTALL, "atomic_write_bytes", side_effect=recording):
+            code, out, err = self.call(repin_guard=True)
+        self.assertEqual(code, 0, err)
+        self.assertEqual((len(bridge_writes), len(synced)), (1, 1))
+        data = json.loads(self.bridge.read_text())
+        self.assertEqual(data, {"guard_entry": str(self.new / INSTALL.GUARD_ENTRY_PATH), "other": 1, **pins_of(self.new)})
+        self.assertEqual(self.bridge.stat().st_mode & 0o777, 0o600)
+
+    def test_only_present_pin_sets_are_checked_and_repinned(self):
+        self.write_bridge({})
+        self.assertEqual(self.call()[0], 0)
+        self.assertEqual(self.pins(), {})
+        self.write_bridge({"guard_file_hashes": pins_of(self.old)["guard_file_hashes"], "provider_guard_file_hashes": {"openai": {}}})
+        expected = {"guard_file_hashes": pins_of(self.new)["guard_file_hashes"], "provider_guard_file_hashes": {"openai": {}}}
+        (self.new / PINNED["auth_entry"]).unlink()  # not pinned here, so not needed
+        self.assertEqual(self.call()[0], 7)
+        self.assertEqual(self.call(repin_guard=True)[0], 0)
+        self.assertEqual(self.pins(), expected)
+
+    def test_malformed_pin_sets_are_refused_and_repin_writes_the_exact_set(self):
+        good = pins_of(self.new)["guard_file_hashes"]
+        cases = {"missing pin": {k: v for k, v in good.items() if k != "entry"}, "extra pin": {**good, "extra": "0" * 64},
+                 "not a hash": {**good, "financial": 5}, "not an object": None}
+        for name, value in cases.items():
+            with self.subTest(name):
+                self.write_bridge({"guard_file_hashes": value})
+                code, out, err = self.call()
+                self.assertEqual(code, 7)
+                self.assertIn("guard_file_hashes", err)
+                code, out, err = self.call(repin_guard=True)
+                self.assertEqual(code, 0, err)
+                self.assertEqual(self.pins(), {"guard_file_hashes": good})
+
+    def test_repin_cannot_accept_a_missing_file_or_a_broken_container(self):
+        (self.new / PINNED["auth_entry"]).unlink()
+        code, out, err = self.call(repin_guard=True)
+        self.assertEqual(code, 7)
+        self.assertIn("anthropic.auth_entry", err)
+        self.assertIn("cannot fix", err)
+        self.write_bridge({"provider_guard_file_hashes": []})
+        self.assertEqual(self.call(repin_guard=True)[0], 7)
+
+    def test_failed_deploy_restores_the_original_pins(self):
+        before = self.bridge.read_text()
+        seen = []
+        runner = StateRunner(self.prefix, self.config, configure_code=3, on_configure=lambda: seen.append(self.pins()))
+        code, out, err = self.call(runner=runner, repin_guard=True)
+        self.assertEqual(code, INSTALL.DEPLOY_FAILED_EXIT)
+        self.assertEqual(seen, [pins_of(self.new)], "the new pins were live when configure ran")
+        self.assertEqual((self.bridge.read_text(), self.current()), (before, "0.3.9"))
+        code, out, err = self.call(runner=StateRunner(self.prefix, self.config, start_fails=1), repin_guard=True, restart=True)
+        self.assertEqual(code, INSTALL.DEPLOY_FAILED_EXIT)
+        self.assertEqual((self.bridge.read_text(), self.current()), (before, "0.3.9"))
+
+    def test_rollback_across_a_changed_pinned_file_needs_repin(self):
+        self.assertEqual(self.call(repin_guard=True)[0], 0)
+        code, out, err = self.call(INSTALL.rollback, runner=FakeRunner(release="0.3.9"))
+        self.assertEqual(code, 7)
+        self.assertIn("guard_file_hashes.implementation", err)
+        self.assertEqual((self.current(), self.pins()), ("0.4.0", pins_of(self.new)))
+        code, out, err = self.call(INSTALL.rollback, runner=FakeRunner(release="0.3.9"), repin_guard=True)
+        self.assertEqual(code, 0, err)
+        self.assertEqual((self.current(), self.pins()), ("0.3.9", pins_of(self.old)))
+
+    # --- H3: warm check ------------------------------------------------------------------------------
+    def test_warm_check_requires_exactly_one_active_guard(self):
+        write_guard_files(self.new)
+        other = {"id": "other", "source": {"path": "/p/releases/0.4.0/plugins/v2/x"}, "state": {"status": "active"}}
+        no_state = {k: v for k, v in guard_plugin("0.4.0").items() if k != "state"}
+        cases = {"not loaded": [other], "not active (status failed)": [other, guard_plugin("0.4.0", "failed")],
+                 "not active (status unknown)": [no_state], "loaded 2 times": [guard_plugin("0.4.0"), guard_plugin("0.4.0")]}
+        for message, plugins in cases.items():
+            with self.subTest(message):
+                code, out, err = self.call(runner=FakeRunner(plugin_body=plugin_list(*plugins)))
+                self.assertEqual(code, 4)
+                self.assertIn("guard check failed", err)
+                self.assertIn("%s: subscription.guard is %s" % (self.project, message), err)
+                self.assertNotIn("release not loaded", err)
+                self.assertNotIn("deployed 0.4.0\n", out)
+
+    def test_warm_check_waits_for_a_guard_that_is_still_starting(self):
+        write_guard_files(self.new)
+        runner = FakeRunner(plugin_down=[(0, plugin_list(guard_plugin("0.4.0", "loading")))] * 3)
+        code, out, err = self.call(runner=runner)
+        self.assertEqual(code, 0, err)
+        self.assertEqual(runner.plugin_calls, 4)
+
+    def test_warm_check_checks_the_guard_in_every_project(self):
+        write_guard_files(self.new)
+        second = str(self.root / "proj2")
+
+        class OneBad(FakeRunner):
+            def __call__(self, argv, cwd=None, timeout=60):
+                if "/api/plugin" in argv and "x-opencode-directory:%s" % second in argv:
+                    return 0, plugin_list(guard_plugin("0.4.0", "failed"))
+                return super().__call__(argv, cwd=cwd, timeout=timeout)
+        code, out, err = self.call(runner=OneBad(), project=[self.project, second])
+        self.assertEqual(code, 4)
+        self.assertIn("%s: subscription.guard" % second, err)
+        self.assertNotIn("%s: subscription.guard" % self.project, err)
+
+    def test_warm_check_rehashes_the_bridge_on_disk(self):
+        write_guard_files(self.new)
+        test = self
+
+        class Tamper(FakeRunner):
+            def __call__(self, argv, cwd=None, timeout=60):
+                if "/api/plugin" in argv:  # after the preflight and the switch
+                    (test.new / PINNED["financial"]).write_text("// tampered\n")
+                return super().__call__(argv, cwd=cwd, timeout=timeout)
+        for repin in (False, True):
+            with self.subTest(repin=repin):
+                write_guard_files(self.new)
+                code, out, err = self.call(runner=Tamper(), repin_guard=repin)
+                self.assertEqual(code, 4)
+                self.assertIn("guard check failed", err)
+                self.assertIn("guard pin guard_file_hashes.financial: pinned", err)
+                self.assertEqual(self.pins(), pins_of_before(self.new, "financial"))
+
+    def test_file_changed_after_the_preflight_is_not_repinned(self):
+        original = pins_of(self.new)
+        runner = StateRunner(self.prefix, self.config)
+        real = INSTALL.backup_config
+
+        def tampering(*a, **kw):
+            (self.new / PINNED["entry"]).write_text("// tampered\n")
+            return real(*a, **kw)
+        with mock.patch.object(INSTALL, "backup_config", side_effect=tampering):
+            code, out, err = self.call(runner=runner, repin_guard=True)
+        self.assertEqual(code, 4)
+        self.assertIn("guard_file_hashes.entry", err)
+        self.assertEqual(self.pins(), original)
+
+
+def pins_of_before(release, pin):
+    """The pins from before `pin`'s file was tampered with (write_guard_files' default content)."""
+    pins = pins_of(release)
+    pins["guard_file_hashes"][pin] = hashlib.sha256(("// %s\n" % pin).encode()).hexdigest()
+    return pins
+
+
+class RepairPermissionsTests(unittest.TestCase):
+    """Dec 22 M3: opt-in repair of the modes a box restore resets, and the exit 9 message."""
+    def setUp(self):
+        temp = tempfile.TemporaryDirectory()
+        self.addCleanup(temp.cleanup)
+        self.root = Path(temp.name) / "box"
+        self.prefix = self.root / "harness"
+        for name in ("0.3.9", "0.4.0"):
+            (self.prefix / "releases" / name / "plugins/v2").mkdir(parents=True)
+        os.symlink(self.prefix / "releases/0.3.9", self.prefix / "current")
+        self.config = self.root / "state/config"
+        self.config.mkdir(parents=True)
+        self.project = str(self.root / "proj")
+        os.mkdir(self.project)
+        self.gateway = self.root / "gateway"
+        self.dirs = [self.root, self.gateway, *(self.gateway / n for n in ("issuer", "secrets", "managed")), self.root / "workrelay-state"]
+        for path in self.dirs[1:]:
+            path.mkdir()
+        self.capability = self.gateway / "managed/capability.json"
+        self.files = [self.gateway / "mcp.json", self.capability]
+        self.bystander = self.gateway / "issuer/key"
+        for path in (*self.files, self.bystander):
+            path.write_text("do-not-print")
+        self.bridge = self.root / "workrelay-bridge.json"
+        self.bridge.write_text(json.dumps({"guard_entry": "old", "managed_supervisor_file": str(self.capability)}))
+        for path in self.dirs:
+            os.chmod(path, 0o755)
+        for path in (*self.files, self.bystander):
+            os.chmod(path, 0o644)
+        floor = mock.patch.object(INSTALL, "ANCESTOR_FLOOR", self.root)
+        floor.start()
+        self.addCleanup(floor.stop)
+
+    def mode(self, path):
+        return path.stat().st_mode & 0o7777
+
+    def main(self, *argv):
+        out, err = io.StringIO(), io.StringIO()
+        with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
+            code = INSTALL.main(["--prefix", str(self.prefix), "repair-permissions", *argv])
+        return code, out.getvalue(), err.getvalue()
+
+    def deploy(self, runner=None, **kw):
+        out, err, clock = io.StringIO(), io.StringIO(), FakeClock()
+        with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
+            code = INSTALL.deploy(self.prefix, args(project=[self.project], **kw), probe=lambda: {"busy": 0},
+                                  runner=runner or FakeRunner(), sleep=clock.sleep, clock=clock)
+        return code, out.getvalue(), err.getvalue()
+
+    def test_repairs_exactly_the_private_paths_and_prints_each_change(self):
+        code, out, err = self.main()
+        self.assertEqual(code, 0, err)
+        self.assertEqual([self.mode(p) for p in self.dirs], [0o700] * len(self.dirs))
+        self.assertEqual([self.mode(p) for p in self.files], [0o600] * len(self.files))
+        for path in self.dirs:
+            self.assertIn("chmod %s: 0755 -> 0700" % path, out)
+        for path in self.files:
+            self.assertIn("chmod %s: 0644 -> 0600" % path, out)
+        self.assertEqual(self.mode(self.bystander), 0o644, "only the listed paths change")
+        self.assertNotIn("do-not-print", out + err)
+        code, out, err = self.main()
+        self.assertEqual((code, out), (0, "gateway permissions ok (0 change(s))\n"))
+
+    def test_dry_run_changes_nothing(self):
+        code, out, err = self.main("--dry-run")
+        self.assertEqual(code, 0, err)
+        self.assertIn("would chmod %s: 0755 -> 0700" % self.gateway, out)
+        self.assertEqual([self.mode(p) for p in self.dirs], [0o755] * len(self.dirs))
+
+    def test_never_loosens(self):
+        os.chmod(self.gateway / "issuer", 0o550)
+        os.chmod(self.gateway / "secrets", 0o500)
+        os.chmod(self.files[0], 0o444)
+        self.assertEqual(self.main()[0], 0)
+        self.assertEqual([self.mode(p) for p in (self.gateway / "issuer", self.gateway / "secrets", self.files[0])],
+                         [0o500, 0o500, 0o400])
+
+    def test_symlinks_are_refused_and_their_targets_untouched(self):
+        outside = self.root.parent / "outside"
+        (outside / "secrets").mkdir(parents=True)
+        (outside / "mcp.json").write_text("{}")
+        for path, mode in ((outside, 0o755), (outside / "secrets", 0o755), (outside / "mcp.json", 0o644)):
+            os.chmod(path, mode)
+        (self.gateway / "secrets").rmdir()
+        os.symlink(outside / "secrets", self.gateway / "secrets")
+        self.files[0].unlink()
+        os.symlink(outside / "mcp.json", self.files[0])
+        code, out, err = self.main()
+        self.assertEqual(code, 7)
+        self.assertIn("%s is a symlink; not changed" % (self.gateway / "secrets"), err)
+        self.assertIn("%s is a symlink; not changed" % self.files[0], err)
+        self.assertEqual((self.mode(outside / "secrets"), self.mode(outside / "mcp.json")), (0o755, 0o644))
+        # A symlinked gateway directory: nothing below it is changed either.
+        shutil.rmtree(self.gateway)
+        os.symlink(outside, self.gateway)
+        code, out, err = self.main()
+        self.assertEqual(code, 7)
+        self.assertIn("%s is below the symlink %s; not changed" % (self.gateway / "secrets", self.gateway), err)
+        self.assertEqual((self.mode(outside), self.mode(outside / "secrets")), (0o755, 0o755))
+
+    def test_paths_of_another_owner_are_not_changed(self):
+        with mock.patch.object(INSTALL.os, "getuid", return_value=os.getuid() + 1), \
+                mock.patch.object(INSTALL.os, "fchmod", side_effect=AssertionError("changed a mode")):
+            code, out, err = self.main()
+        self.assertEqual(code, 7)
+        self.assertIn("not by you; not changed", err)
+        self.assertEqual(self.mode(self.gateway), 0o755)
+
+    def test_no_gateway_means_nothing_to_repair(self):
+        shutil.rmtree(self.gateway)
+        code, out, err = self.main()
+        self.assertEqual(code, 0)
+        self.assertIn("no gateway configured", out)
+        self.assertEqual(self.mode(self.root), 0o755)
+
+    def test_deploy_fix_permissions_is_opt_in(self):
+        code, out, err = self.deploy()
+        self.assertEqual(code, 7)
+        self.assertIn("--fix-permissions", err)
+        self.assertEqual(self.mode(self.gateway), 0o755)
+        code, out, err = self.deploy(fix_permissions=True, dry_run=True)
+        self.assertEqual(code, 0, err)
+        self.assertIn("would chmod %s" % self.gateway, out)
+        self.assertEqual(self.mode(self.gateway), 0o755)
+        code, out, err = self.deploy(fix_permissions=True)
+        self.assertEqual(code, 0, err)
+        self.assertEqual([self.mode(p) for p in self.dirs], [0o700] * len(self.dirs))
+
+    def test_deploy_fix_permissions_still_refuses_what_it_cannot_fix(self):
+        target = self.root / "real-secrets"
+        (self.gateway / "secrets").rename(target)
+        os.symlink(target, self.gateway / "secrets")
+        code, out, err = self.deploy(fix_permissions=True)
+        self.assertEqual(code, 7)
+        self.assertIn("Only the permission changes listed above were made", err)
+        self.assertEqual(self.mode(target), 0o755)
+        self.assertEqual(Path(os.readlink(self.prefix / "current")).name, "0.3.9")
+
+    def test_other_preflight_refusals_come_before_the_permission_changes(self):
+        self.bridge.write_text("{broken")
+        code, out, err = self.deploy(fix_permissions=True)
+        self.assertEqual(code, 7)
+        self.assertIn("nothing was changed", err)
+        self.assertEqual(self.mode(self.gateway), 0o755)
+
+    def test_failed_restore_says_services_may_be_down_only_once_restarting(self):
+        self.assertEqual(self.main()[0], 0)
+        broken = mock.patch.object(INSTALL, "restore_switch", side_effect=OSError(28, "No space left on device"))
+        note = "the service or gateway may be stopped, run `harness-manage deploy 0.3.9 --restart`"
+        with broken:
+            code, out, err = self.deploy(runner=StateRunner(self.prefix, self.config, start_fails=1), restart=True)
+        self.assertEqual(code, 9)
+        self.assertIn("restore FAILED", err)
+        self.assertIn(note, err)
+        os.unlink(self.prefix / "current")
+        os.symlink(self.prefix / "releases/0.3.9", self.prefix / "current")
+        with broken:
+            code, out, err = self.deploy(runner=StateRunner(self.prefix, self.config, configure_code=3), restart=True)
+        self.assertEqual(code, 9)
+        self.assertNotIn("may be stopped", err)
 
 
 @unittest.skipUnless(shutil.which("git"), "git required")
