@@ -1070,7 +1070,9 @@ class RollbackTests(unittest.TestCase):
         self.assertIn("switch current -> releases/0.3.9", out)
         self.assertIn("releases/0.3.9/configure.py", out)
         self.assertIn("opencode service stop", out)
-        self.assertEqual(runner.calls, [])
+        # Only the read-only model preflight talks to the service; nothing is started, stopped or written.
+        for call in runner.calls:
+            self.assertTrue(call[-3:] == ["opencode", "service", "status"] or ["api", "GET", "/api/model"] == call[call.index("opencode") + 1:][:3], call)
         self.assertEqual(self.links(), ("0.4.0", "0.3.9"))
         self.assertEqual(((self.root / "state/config/opencode.json").read_text(), self.bridge.read_text()), before)
 

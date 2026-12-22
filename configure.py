@@ -469,12 +469,30 @@ def atomic_write_text(target,text):
         except FileNotFoundError: pass
         raise
 
+KEEP_PROFILE_BACKUPS = 10
+
+def backup_routing_policy(policy_path):
+    """Copy the installed policy to a private (0600) timestamped backup; tighten older backups too."""
+    for old in policy_path.parent.glob('routing-policy.backup-*.json'):
+        if old.is_file() and not old.is_symlink(): old.chmod(0o600)
+    atomic_write_text(policy_path.with_name(f'routing-policy.backup-{time.time_ns()}.json'),policy_path.read_text())
+
+def prune_profile_backups(directory,keep=KEEP_PROFILE_BACKUPS):
+    """Keep the newest `keep` opencode.backup-<time_ns>.json files; other names are never touched."""
+    found=[]
+    for path in directory.iterdir():
+        match=re.fullmatch(r'opencode\.backup-(\d+)\.json',path.name)
+        if match and path.is_file() and not path.is_symlink(): found.append((int(match[1]),path))
+    for _,path in sorted(found,reverse=True)[keep:]: path.unlink(missing_ok=True)
+
 def main():
     p=argparse.ArgumentParser(description=__doc__)
     p.add_argument('--models',type=Path,required=True,help='JSON FAST/BALANCED/STRONG/MAXIMUM references from your actual catalog')
     p.add_argument('--state-dir',type=Path,default=Path(os.environ.get('HARNESS_STATE_DIR',str(Path.home()/'.local/state/opencode-usage-harness'))))
     p.add_argument('--replace',action='store_true',help='Back up and replace this generated profile explicitly')
-    p.add_argument('--routing-policy',type=Path,help='Explicit reviewed candidate policy; requires separately installed/authenticated subscription plugins')
+    policy_group=p.add_mutually_exclusive_group()
+    policy_group.add_argument('--routing-policy',type=Path,help='Explicit reviewed candidate policy; requires separately installed/authenticated subscription plugins. Without it, --replace re-validates and keeps an installed policy')
+    policy_group.add_argument('--no-routing-policy',action='store_true',help='Back up and remove the installed routing policy')
     p.add_argument('--shell-policy',choices=SHELL_POLICIES,help=f'Shell permission policy: allowlist (ask for unlisted commands) or permissive (allow all except dangerous commands). Defaults to the previously persisted choice, else {DEFAULT_SHELL_POLICY}')
     p.add_argument('--claude-auth-plugin',type=Path,help='Built, patched opencode-claude-auth 3.0.0 plugin directory (persisted). Default: previously persisted path, else <release>/plugins/v2/claude-auth, else <prefix>/vendor/claude-auth')
     p.add_argument('--allow-tmp-scratch',action=argparse.BooleanOptionalAction,default=None,help='Allow agents to use /tmp/* outside the workspace without an external_directory prompt (persisted; --no-allow-tmp-scratch turns it off). Default: previously persisted choice, else off')
@@ -486,6 +504,14 @@ def main():
     a=p.parse_args(); routing=json.loads(a.routing_policy.read_text()) if a.routing_policy else None
     state_dir=a.state_dir.expanduser().resolve();directory=state_dir/'config';target=directory/'opencode.json'
     choices_path=directory/'configure-choices.json'
+    policy_path=directory/'routing-policy.json'
+    # Deploy runs --replace without policy flags, so an installed policy must survive that.
+    preserve_policy=a.replace and a.routing_policy is None and not a.no_routing_policy and policy_path.exists()
+    if preserve_policy:
+        try:
+            routing=json.loads(policy_path.read_text());validate_routing_policy(routing)
+        except (OSError,ValueError,TypeError,AttributeError) as error:
+            p.error(f'installed {policy_path} is invalid ({error}); nothing was changed. Pass --routing-policy FILE to replace it or --no-routing-policy to remove it')
     choices=load_choices(choices_path)
     shell_policy=a.shell_policy or choices.get('shell_policy') or DEFAULT_SHELL_POLICY
     tmp_scratch=a.allow_tmp_scratch if a.allow_tmp_scratch is not None else choices.get('tmp_scratch',False)
@@ -516,14 +542,15 @@ def main():
     if full_auto or 'full_auto_projects' in choices: new_choices['full_auto_projects']=full_auto
     if a.claude_auth_plugin is not None: new_choices['claude_auth_plugin']=str(claude_auth)
     atomic_write_text(choices_path,json.dumps(new_choices,indent=2)+'\n')
-    policy_path=directory/'routing-policy.json'
-    if routing is not None:
-        if policy_path.exists():
-            policy_path.with_name(f'routing-policy.backup-{time.time_ns()}.json').write_bytes(policy_path.read_bytes())
-        policy_path.write_text(json.dumps(routing,indent=2)+'\n');policy_path.chmod(0o600)
+    if preserve_policy:
+        policy_path.chmod(0o600)
+    elif routing is not None:
+        if policy_path.exists(): backup_routing_policy(policy_path)
+        atomic_write_text(policy_path,json.dumps(routing,indent=2)+'\n')
     elif policy_path.exists():
-        policy_path.with_name(f'routing-policy.backup-{time.time_ns()}.json').write_bytes(policy_path.read_bytes())
+        backup_routing_policy(policy_path)
         policy_path.unlink()
+    prune_profile_backups(directory)
     financial=directory/'financial-verification.json'
     if 'openai' in result['enabled_providers'] and not financial.exists():
         financial.write_text(json.dumps({'auto_top_up_off':False,'automatic_reload_off':False,'purchased_credit_balance_ui':None,'verified_at':None},indent=2)+'\n');financial.chmod(0o600)
@@ -533,6 +560,7 @@ def main():
     print(f'Shell policy: {shell_policy}.')
     print(f'/tmp scratch (external_directory /tmp/*): {"allowed" if tmp_scratch else "ask"}.')
     print(f'Check receipts (external_directory {state_dir}/check-receipts/*): allowed.')
+    print(f'Routing policy: {"kept (re-validated)" if preserve_policy else "installed" if routing is not None else "none"}.')
     print(f'Full-auto projects: {", ".join(entry["directory"] for entry in full_auto) or "none"}.')
     print(f'Compaction token threshold: {compaction_tokens} (or 80% of a smaller known window).')
     if 'anthropic' in result['enabled_providers']:

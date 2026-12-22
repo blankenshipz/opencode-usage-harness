@@ -59,7 +59,7 @@
         }
       },
       {
-        "ref": "anthropic/claude-sonnet-5-5#medium",
+        "ref": "anthropic/claude-sonnet-5-6#medium",
         "profile": "claude-sonnet",
         "taskFit": {
           "implementation": {
@@ -81,7 +81,7 @@
         }
       },
       {
-        "ref": "anthropic/claude-opus-5-5#medium",
+        "ref": "anthropic/claude-opus-5-6#medium",
         "profile": "claude-opus",
         "taskFit": {
           "implementation": {
@@ -103,7 +103,7 @@
         }
       },
       {
-        "ref": "anthropic/claude-opus-5-5#medium",
+        "ref": "anthropic/claude-opus-5-6#medium",
         "profile": "claude-opus",
         "taskFit": {
           "debugging": {
@@ -125,7 +125,7 @@
         }
       },
       {
-        "ref": "anthropic/claude-opus-5-5#high",
+        "ref": "anthropic/claude-opus-5-6#high",
         "profile": "claude-opus",
         "taskFit": {
           "debugging": {
@@ -147,7 +147,7 @@
         }
       },
       {
-        "ref": "anthropic/claude-opus-5-5#high",
+        "ref": "anthropic/claude-opus-5-6#high",
         "profile": "claude-opus",
         "taskFit": {
           "architecture": {
@@ -169,7 +169,7 @@
         }
       },
       {
-        "ref": "anthropic/claude-opus-5-5#high",
+        "ref": "anthropic/claude-opus-5-6#high",
         "profile": "claude-opus",
         "taskFit": {
           "review": {
@@ -191,7 +191,7 @@
         }
       },
       {
-        "ref": "anthropic/claude-fable-5-1#high",
+        "ref": "anthropic/claude-fable-5-2#high",
         "profile": "claude-fable",
         "requiresScopedQuota": true,
         "taskFit": {
@@ -214,7 +214,7 @@
         }
       },
       {
-        "ref": "anthropic/claude-opus-5-5#medium",
+        "ref": "anthropic/claude-opus-5-6#medium",
         "profile": "claude-opus",
         "taskFit": {
           "general": {
@@ -279,7 +279,7 @@
       "guidance": "Keep the task acceptance contract stable. Evaluate tool reliability, scope discipline, verification, concise handoffs and long-task completion on this model version; do not infer behavior from provider brand or equal effort labels."
     },
     "claude-sonnet": {
-      "model": "claude-sonnet-5-5",
+      "model": "claude-sonnet-5-6",
       "evidence_status": "example_unvalidated",
       "measure": [
         "accepted_validation",
@@ -292,7 +292,7 @@
       "guidance": "Keep the task acceptance contract stable. Evaluate tool reliability, scope discipline, verification, concise handoffs and long-task completion on this model version; do not infer behavior from provider brand or equal effort labels."
     },
     "claude-opus": {
-      "model": "claude-opus-5-5",
+      "model": "claude-opus-5-6",
       "evidence_status": "example_unvalidated",
       "measure": [
         "accepted_validation",
@@ -305,7 +305,7 @@
       "guidance": "Keep the task acceptance contract stable. Evaluate tool reliability, scope discipline, verification, concise handoffs and long-task completion on this model version; do not infer behavior from provider brand or equal effort labels."
     },
     "claude-fable": {
-      "model": "claude-fable-5-1",
+      "model": "claude-fable-5-2",
       "evidence_status": "example_unvalidated",
       "measure": [
         "accepted_validation",

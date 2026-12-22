@@ -185,8 +185,9 @@ export function throttleDemotion({ input, routing, agents, quota, requested, now
   if (!(brake.level >= 1)) return undefined;
   const target = modelReference((agents ?? []).find(a => harnessRoleIDs(tierRole).includes(a?.id ?? a?.name))?.model);
   if (!target || target.split('/')[0] !== provider || target === routing.selected) return undefined;
-  // 0.4.13 (M3): the lower tier must pass the availability checks selectDispatchModel applies.
-  if (routeUnavailableReason(target, { input, quota })) return undefined;
+  // 0.4.13 (M3): the lower tier must pass the availability checks selectDispatchModel applies; its
+  // scoped quota is checked with or without routing policy v1.
+  if (routeUnavailableReason(target, { input, quota, enforceScopedQuota: true })) return undefined;
   return { from: routing.selected, to: target, role, tierRole, level: brake.level, projected: brake.projected, used: brake.used, reason: `weekly_brake_level_${brake.level}` };
 }
 

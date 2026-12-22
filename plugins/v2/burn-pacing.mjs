@@ -12,6 +12,8 @@ const TRAIL_MS = 3 * 3600_000, MIN_SPAN_MS = 30 * 60_000, MAX_WINDOWS = 64, MAX_
 // 0.4.13 (Fable 0.4.12 M1): the identity also carries the window's kind, name, bucket and model
 // labels, so two weekly windows of one provider with the same scope and duration (several Codex
 // buckets, a second Anthropic account-scope weekly limit) keep separate sample lists.
+// Anthropic weekly windows also carry a source ("seven_day" or "limit:<index>"), which separates
+// two windows whose labels are all equal.
 export const RESET_TOLERANCE_MS = 3600_000;
 const samples = new Map(); // windowKey -> {resets, list: [{at, used}]}
 
@@ -19,7 +21,7 @@ const ms = value => typeof value === 'number' ? (value > 1e12 ? value : value * 
 
 const label = value => typeof value === 'string' || typeof value === 'number' ? String(value) : '';
 export function windowKey(provider, window) {
-  return [provider, window?.scope, window?.duration_minutes, window?.kind, window?.bucket, window?.name, window?.model, window?.model_family].map(label).join('\0');
+  return [provider, window?.scope, window?.duration_minutes, window?.kind, window?.bucket, window?.name, window?.model, window?.model_family, window?.source].map(label).join('\0');
 }
 
 export function windowBurn(provider, window, now = Date.now(), store = samples) {

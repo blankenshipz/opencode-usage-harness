@@ -209,11 +209,12 @@ for the related boundaries.
 ## Changing back to one pool
 
 Supply all four tier references from the retained provider, then run
-`configure.py --models /absolute/path/to/models.json --replace` without
-`--routing-policy`. This backs up the prior generated profile and any existing
+`configure.py --models /absolute/path/to/models.json --replace
+--no-routing-policy`. This backs up the prior generated profile and any existing
 managed routing policy, then removes that policy so it cannot silently restore
 old dual-pool routing. It does not delete account credentials or change a running
-service; review and activate the generated profile separately.
+service; review and activate the generated profile separately. Without
+`--no-routing-policy`, `--replace` keeps an installed policy.
 
 Claude-only admission requires its reviewed OAuth adapter and disabled usage
 credits; no Codex login or OpenAI financial-verification file is required. OpenAI

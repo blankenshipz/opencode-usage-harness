@@ -251,21 +251,73 @@ class ConfigureTests(unittest.TestCase):
         for invalid in ('other/model#medium','openai/model','openai/model#','anthropic/model#'):
             with self.assertRaises(ValueError):profile({k:invalid for k in ('FAST','BALANCED','STRONG','MAXIMUM')})
 
-    def test_replace_without_policy_backs_up_and_removes_stale_policy(self):
-        tiers = ('FAST','BALANCED','STRONG','MAXIMUM')
+    def policy_fixture(self, tmp, policy):
+        root=Path(tmp); state=root/'state'; config=state/'config'; config.mkdir(parents=True)
+        models=root/'models.json'; models.write_text(json.dumps({k:'openai/fixture#medium' for k in ('FAST','BALANCED','STRONG','MAXIMUM')}))
+        (config/'opencode.json').write_text('{}')
+        (config/'routing-policy.json').write_text(policy)
+        def run(*extra):
+            return subprocess.run([sys.executable,'configure.py','--models',str(models),'--state-dir',str(state),'--replace',*extra],capture_output=True,text=True)
+        return config, run
+
+    def test_replace_without_policy_flag_preserves_installed_policy(self):
+        policy='{"version": 1, "enabled": true, "roles": {"builder": [{"ref": "anthropic/fixture#high"}]}}'
         with tempfile.TemporaryDirectory() as tmp:
-            root=Path(tmp)
-            models=root/'models.json'; models.write_text(json.dumps({k:'openai/fixture#medium' for k in tiers}))
-            state=root/'state'; config=state/'config'; config.mkdir(parents=True)
-            (config/'opencode.json').write_text('{}')
-            (config/'routing-policy.json').write_text('{"version": 1, "enabled": true}')
+            config,run=self.policy_fixture(tmp,policy)
+            for _ in range(2):  # survives repeated deploys
+                done=run(); self.assertEqual(done.returncode,0,done.stderr)
+                self.assertIn('Routing policy: kept',done.stdout)
+                self.assertEqual((config/'routing-policy.json').read_text(),policy)
+            self.assertEqual((config/'routing-policy.json').stat().st_mode&0o777,0o600)
+            self.assertEqual(list(config.glob('routing-policy.backup-*')),[])
+            # The kept policy reaches profile(): its enabled candidate's provider is enabled.
+            self.assertEqual(json.loads((config/'opencode.json').read_text())['enabled_providers'],['openai','anthropic'])
+
+    def test_replace_refuses_an_invalid_installed_policy_without_changes(self):
+        for policy in ('{"version": 1, "enabled": true}','not json','[]'):
+            with self.subTest(policy=policy), tempfile.TemporaryDirectory() as tmp:
+                config,run=self.policy_fixture(tmp,policy)
+                done=run()
+                self.assertEqual(done.returncode,2)
+                self.assertIn('--no-routing-policy',done.stderr)
+                self.assertEqual((config/'opencode.json').read_text(),'{}')
+                self.assertEqual((config/'routing-policy.json').read_text(),policy)
+                self.assertEqual(sorted(p.name for p in config.iterdir()),['opencode.json','routing-policy.json'])
+
+    def test_no_routing_policy_removes_with_private_backup(self):
+        policy='{"version": 1, "enabled": true}'
+        with tempfile.TemporaryDirectory() as tmp:
+            config,run=self.policy_fixture(tmp,policy)
+            old=config/'routing-policy.backup-1.json'; old.write_text('{}'); old.chmod(0o644)
             financial=config/'financial-verification.json'; financial.write_text('{"verified_at":"kept"}')
-            subprocess.run([sys.executable, 'configure.py', '--models', str(models), '--state-dir', str(state), '--replace'], check=True)
+            done=run('--no-routing-policy'); self.assertEqual(done.returncode,0,done.stderr)
             self.assertFalse((config/'routing-policy.json').exists())
             backups=list(config.glob('routing-policy.backup-*.json'))
-            self.assertEqual(len(backups), 1)
-            self.assertEqual(backups[0].read_text(), '{"version": 1, "enabled": true}')
-            self.assertEqual(financial.read_text(), '{"verified_at":"kept"}')
+            self.assertEqual(sorted(p.read_text() for p in backups),sorted(['{}',policy]))
+            self.assertEqual({p.stat().st_mode&0o777 for p in backups},{0o600})
+            self.assertEqual(financial.read_text(),'{"verified_at":"kept"}')
+
+    def test_new_policy_replaces_installed_one_with_private_backup(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            config,run=self.policy_fixture(tmp,'{"version":1,"roles":{}}')
+            chosen=Path(tmp)/'new.json'; chosen.write_text('{"version":1,"enabled":false,"roles":{}}')
+            done=run('--routing-policy',str(chosen)); self.assertEqual(done.returncode,0,done.stderr)
+            self.assertEqual(json.loads((config/'routing-policy.json').read_text()),json.loads(chosen.read_text()))
+            backup,=config.glob('routing-policy.backup-*.json')
+            self.assertEqual((backup.read_text(),backup.stat().st_mode&0o777),('{"version":1,"roles":{}}',0o600))
+            self.assertEqual(run('--routing-policy',str(chosen),'--no-routing-policy').returncode,2)
+
+    def test_replace_keeps_newest_ten_profile_backups(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            config,run=self.policy_fixture(tmp,'{"version":1,"roles":{}}')
+            for n in range(1,15): (config/f'opencode.backup-{n}.json').write_text(str(n))
+            (config/'opencode.backup-mine.json').write_text('hand made')
+            done=run(); self.assertEqual(done.returncode,0,done.stderr)
+            numbers=sorted(int(p.name.split('-')[1][:-5]) for p in config.glob('opencode.backup-*.json') if p.name!='opencode.backup-mine.json')
+            self.assertEqual(numbers[:9],list(range(6,15)))  # numeric order, not lexical
+            self.assertEqual(len(numbers),10)
+            self.assertEqual((config/f'opencode.backup-{numbers[-1]}.json').read_text(),'{}')
+            self.assertTrue((config/'opencode.backup-mine.json').exists())
 
     def test_orphaned_policy_is_backed_up_without_existing_profile(self):
         with tempfile.TemporaryDirectory() as tmp:

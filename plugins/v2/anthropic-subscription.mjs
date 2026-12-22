@@ -125,7 +125,7 @@ export function anthropicUsageExhausted(value, modelID) {
     if (typeof scoped === 'string' && id === scoped.toLowerCase()) return true;
     const family = (typeof scope === 'object' ? scope.family : undefined) ?? limit?.scope?.model_family ?? limit?.model_family;
     // Match only the explicit provider family segment (for example
-    // claude-fable-5-1), never an arbitrary substring or unknown label.
+    // claude-fable-5-2), never an arbitrary substring or unknown label.
     const selectedFamily = /^claude-([a-z0-9]+)(?:-\d|$)/i.exec(id)?.[1]?.toLowerCase();
     const labels = [family, typeof scope === 'object' ? scope.id : scope, typeof scope === 'object' ? scope.display_name : undefined,
       limit?.display_name, limit?.model_display_name].filter(value => typeof value === 'string').map(value => value.toLowerCase());

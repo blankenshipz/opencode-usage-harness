@@ -1657,6 +1657,19 @@ def gateway_preflight(context: DeployContext, fix: bool = False, dry_run: bool =
     return True
 
 
+def model_preflight(context: DeployContext, runner, sleep=time.sleep) -> bool:
+    """Configured tiers exist in the running service's /api/model (src/model_validation.py)."""
+    before = sys.dont_write_bytecode
+    sys.dont_write_bytecode = True  # never write bytecode into a release
+    try:
+        spec = importlib.util.spec_from_file_location("harness_model_validation", Path(__file__).resolve().parent / "src/model_validation.py")
+        module = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(module)
+    finally:
+        sys.dont_write_bytecode = before
+    return module.preflight(context, runner, service_running, sleep=sleep)
+
+
 def deploy(prefix: Path, args, probe=None, runner=default_runner, sleep=time.sleep, clock=time.monotonic) -> int:
     if not VERSION_RE.fullmatch(args.release):
         fail("invalid release name")
@@ -1683,6 +1696,8 @@ def deploy(prefix: Path, args, probe=None, runner=default_runner, sleep=time.sle
     if context.workrelay_dir and context.workrelay_ref and not git_rev(runner, context.workrelay_dir):
         print("deploy refused: %s is not a git checkout with a readable HEAD; its HEAD could not be recorded for a "
               "restore. Nothing was changed." % context.workrelay_dir, file=sys.stderr)
+        return DEPLOY_PREFLIGHT_EXIT
+    if not model_preflight(context, runner, sleep=sleep):
         return DEPLOY_PREFLIGHT_EXIT
     # Last, because --fix-permissions changes modes: every refusal above can still say nothing was changed.
     if not gateway_preflight(context, fix=bool(getattr(args, "fix_permissions", False)), dry_run=bool(args.dry_run)):
