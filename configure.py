@@ -469,6 +469,16 @@ def atomic_write_text(target,text):
         except FileNotFoundError: pass
         raise
 
+# What reading, parsing and validating a user-supplied JSON file can raise.
+INPUT_ERRORS = (OSError,ValueError,TypeError,KeyError,AttributeError,RecursionError)
+
+def describe_error(error):
+    return f'missing key {error}' if isinstance(error,KeyError) else str(error) or type(error).__name__
+
+def load_routing_policy(path):
+    policy=json.loads(path.read_text());validate_routing_policy(policy)
+    return policy
+
 KEEP_PROFILE_BACKUPS = 10
 
 def backup_routing_policy(policy_path):
@@ -501,18 +511,22 @@ def main():
     p.add_argument('--no-full-auto-project',action='append',default=[],metavar='DIR',help='Remove a directory from the persisted full-auto projects (repeatable)')
     p.add_argument('--full-auto-no-deploy',action='append',default=[],metavar='DIR',help='No-op since 0.4.0 (auto-approve: pushes and deploys are allowed in every project). Still accepted and persisted as no_push_deploy for back-compat')
     p.add_argument('--full-auto-allow-deploy',action='append',default=[],metavar='DIR',help='Remove no_push_deploy from a full-auto project')
-    a=p.parse_args(); routing=json.loads(a.routing_policy.read_text()) if a.routing_policy else None
+    a=p.parse_args(); routing=None
+    if a.routing_policy:
+        try: routing=load_routing_policy(a.routing_policy)
+        except INPUT_ERRORS as error: p.error(f'--routing-policy {a.routing_policy} is invalid ({describe_error(error)}); nothing was changed')
     state_dir=a.state_dir.expanduser().resolve();directory=state_dir/'config';target=directory/'opencode.json'
     choices_path=directory/'configure-choices.json'
     policy_path=directory/'routing-policy.json'
     # Deploy runs --replace without policy flags, so an installed policy must survive that.
-    preserve_policy=a.replace and a.routing_policy is None and not a.no_routing_policy and policy_path.exists()
+    # A symlink counts as installed even when it dangles: reading it then fails here, before any write.
+    preserve_policy=a.replace and a.routing_policy is None and not a.no_routing_policy and (policy_path.exists() or policy_path.is_symlink())
     if preserve_policy:
-        try:
-            routing=json.loads(policy_path.read_text());validate_routing_policy(routing)
-        except (OSError,ValueError,TypeError,AttributeError) as error:
-            p.error(f'installed {policy_path} is invalid ({error}); nothing was changed. Pass --routing-policy FILE to replace it or --no-routing-policy to remove it')
-    choices=load_choices(choices_path)
+        try: routing=load_routing_policy(policy_path)
+        except INPUT_ERRORS as error:
+            p.error(f'installed {policy_path} is invalid ({describe_error(error)}); nothing was changed. Pass --routing-policy FILE to replace it or --no-routing-policy to remove it')
+    try: choices=load_choices(choices_path)
+    except INPUT_ERRORS as error: p.error(f'{choices_path} is not readable JSON ({describe_error(error)}); nothing was changed')
     shell_policy=a.shell_policy or choices.get('shell_policy') or DEFAULT_SHELL_POLICY
     tmp_scratch=a.allow_tmp_scratch if a.allow_tmp_scratch is not None else choices.get('tmp_scratch',False)
     compaction_tokens=a.compaction_tokens if a.compaction_tokens is not None else choices.get('compaction_tokens',DEFAULT_COMPACTION_TOKENS)
@@ -529,7 +543,10 @@ def main():
             p.error(f'persisted claude_auth_plugin {choices["claude_auth_plugin"]} is missing or invalid; pass --claude-auth-plugin')
     else:
         claude_auth=find_claude_auth_plugin() or previous_claude_auth_plugin(target)
-    result=profile(json.loads(a.models.read_text()),routing_policy=routing,shell_policy=shell_policy,claude_auth_plugin=claude_auth,tmp_scratch=tmp_scratch,state_dir=state_dir)
+    try: models=json.loads(a.models.read_text())
+    except INPUT_ERRORS as error: p.error(f'--models {a.models} is not readable JSON ({describe_error(error)}); nothing was changed')
+    try: result=profile(models,routing_policy=routing,shell_policy=shell_policy,claude_auth_plugin=claude_auth,tmp_scratch=tmp_scratch,state_dir=state_dir)
+    except ValueError as error: p.error(f'{error}; nothing was changed')
     replacing = target.exists()
     if replacing and not a.replace:
         p.error('profile exists; use --replace only after reviewing changes')
@@ -543,13 +560,15 @@ def main():
     if a.claude_auth_plugin is not None: new_choices['claude_auth_plugin']=str(claude_auth)
     atomic_write_text(choices_path,json.dumps(new_choices,indent=2)+'\n')
     if preserve_policy:
-        policy_path.chmod(0o600)
+        # chmod follows symlinks: a policy linked from elsewhere (a dotfiles checkout, say) keeps its target's mode.
+        if policy_path.is_symlink(): print(f'WARNING: {policy_path} is a symlink; the mode of its target was not changed.')
+        else: policy_path.chmod(0o600)
     elif routing is not None:
         if policy_path.exists(): backup_routing_policy(policy_path)
         atomic_write_text(policy_path,json.dumps(routing,indent=2)+'\n')
-    elif policy_path.exists():
-        backup_routing_policy(policy_path)
-        policy_path.unlink()
+    elif policy_path.exists() or policy_path.is_symlink():
+        if policy_path.exists(): backup_routing_policy(policy_path)
+        policy_path.unlink()  # a symlink itself, never its target
     prune_profile_backups(directory)
     financial=directory/'financial-verification.json'
     if 'openai' in result['enabled_providers'] and not financial.exists():

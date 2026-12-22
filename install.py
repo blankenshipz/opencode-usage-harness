@@ -899,6 +899,22 @@ def atomic_write_bytes(target: Path, data: bytes, mode: int = 0o600) -> None:
     except BaseException:
         temporary.unlink(missing_ok=True)
         raise
+    fsync_directory(target.parent)
+
+
+def fsync_directory(directory: Path) -> None:
+    """Make a rename in `directory` durable.  Best effort: the new file is already in place, and some platforms
+    and filesystems cannot open or fsync a directory, so an OSError here must not fail the deploy."""
+    try:
+        fd = os.open(directory, os.O_RDONLY | getattr(os, "O_DIRECTORY", 0))
+    except OSError:
+        return
+    try:
+        os.fsync(fd)
+    except OSError:
+        pass
+    finally:
+        os.close(fd)
 
 
 def workrelay_checkout_dir(context: DeployContext) -> Path | None:
@@ -1487,6 +1503,8 @@ def gateway_permission_problems(context: DeployContext, assume_repaired: frozens
         mode = stat.S_IMODE(info.st_mode)
         if mode & 0o077 and path not in assume_repaired:
             problems.append("%s: mode %04o has group/other bits, must be 0700 (fix: chmod 700 %s)" % (path, mode, quoted))
+        if not mode & 0o100:  # the repair never adds a bit, so 0070 becomes 0000, not 0700
+            problems.append("%s: mode %04o gives you (the owner) no access, must be 0700 (fix: chmod 700 %s)" % (path, mode, quoted))
     config = context.gateway / "mcp.json"
     try:
         info = os.lstat(config)
@@ -1502,6 +1520,8 @@ def gateway_permission_problems(context: DeployContext, assume_repaired: frozens
             problems.append("%s: owned by uid %d, must be owned by you (uid %d)" % (config, info.st_uid, uid))
         elif mode & 0o077 and config not in assume_repaired:
             problems.append("%s: mode %04o has group/other bits, must be 0600 (fix: chmod 600 %s)" % (config, mode, shlex.quote(str(config))))
+        if stat.S_ISREG(info.st_mode) and info.st_uid == uid and not mode & 0o400:
+            problems.append("%s: mode %04o is not readable by you (the owner), must be 0600 (fix: chmod 600 %s)" % (config, mode, shlex.quote(str(config))))
     capability = context.managed_capability
     if capability is not None:
         try:
@@ -1519,6 +1539,8 @@ def gateway_permission_problems(context: DeployContext, assume_repaired: frozens
                 problems.append("%s: owned by uid %d, must be owned by you (uid %d)" % (capability, info.st_uid, uid))
             elif mode & 0o077 and capability not in assume_repaired:
                 problems.append("%s: mode %04o has group/other bits, must be 0600 (fix: chmod 600 %s)" % (capability, mode, shlex.quote(str(capability))))
+            if stat.S_ISREG(info.st_mode) and info.st_uid == uid and not mode & 0o400:
+                problems.append("%s: mode %04o is not readable by you (the owner), must be 0600 (fix: chmod 600 %s)" % (capability, mode, shlex.quote(str(capability))))
     # Fable L2: <root> and the gateway's parent are stat()ed through links above, so the ancestor walk
     # lstat()s them too (a user-owned symlinked <root> is refused, as mcp.mjs does).
     problems += ancestor_problems(present, (set(present) - {context.root, context.gateway.parent}) | assume_repaired)
@@ -1578,6 +1600,41 @@ def symlink_reason(path: Path) -> str | None:
     return None
 
 
+def chmod_verified(path: Path, info: os.stat_result, mode: int) -> None:
+    """chmod `path` only if it is still the file or directory `info` (an lstat) describes.  Never follows a symlink.
+
+    The mode is changed through a descriptor whose device, inode, owner and type were compared with `info`, so
+    a path swapped since the lstat is never changed.  Raises OSError when it is not changed."""
+    def check(found: os.stat_result) -> None:
+        if ((found.st_dev, found.st_ino, found.st_uid, stat.S_IFMT(found.st_mode))
+                != (info.st_dev, info.st_ino, info.st_uid, stat.S_IFMT(info.st_mode))):
+            raise OSError("it changed while being checked")
+
+    kind = os.O_NOFOLLOW | (os.O_DIRECTORY if stat.S_ISDIR(info.st_mode) else 0)
+    by_proc = False
+    try:
+        fd = os.open(path, os.O_RDONLY | os.O_NONBLOCK | kind)
+    except PermissionError:
+        # No owner-read bit (0040, 0070).  O_PATH needs no permission on the object itself; fchmod() rejects such
+        # a descriptor, but its /proc link leads to exactly the inode that was checked.
+        if hasattr(os, "O_PATH"):
+            fd, by_proc = os.open(path, os.O_PATH | kind), True
+        elif os.chmod in os.supports_follow_symlinks:
+            check(os.lstat(path))
+            os.chmod(path, mode, follow_symlinks=False)
+            return
+        else:
+            raise
+    try:
+        check(os.fstat(fd))
+        if by_proc:
+            os.chmod("/proc/self/fd/%d" % fd, mode)
+        else:
+            os.fchmod(fd, mode)
+    finally:
+        os.close(fd)
+
+
 def repair_permissions(context: DeployContext, dry_run: bool = False) -> frozenset[Path]:
     """Remove group/other bits (0700 directories, 0600 files) from the gateway's private paths: gateway_private_dirs,
     gateway/mcp.json and the managed capability file.  Only paths owned by the caller, never through a symlink;
@@ -1607,16 +1664,8 @@ def repair_permissions(context: DeployContext, dry_run: bool = False) -> frozens
             continue
         new = old & (0o700 if directory else 0o600)
         if not dry_run:
-            # O_NOFOLLOW and the inode check: a path swapped since the lstat is never changed.
             try:
-                fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK | (os.O_DIRECTORY if directory else 0))
-                try:
-                    opened = os.fstat(fd)
-                    if (opened.st_dev, opened.st_ino, opened.st_uid) != (info.st_dev, info.st_ino, info.st_uid):
-                        raise OSError("it changed while being checked")
-                    os.fchmod(fd, new)
-                finally:
-                    os.close(fd)
+                chmod_verified(path, info, new)
             except OSError as error:
                 print("permissions: %s: not changed (%s)" % (path, error.strerror or error), file=sys.stderr)
                 continue
@@ -1657,8 +1706,9 @@ def gateway_preflight(context: DeployContext, fix: bool = False, dry_run: bool =
     return True
 
 
-def model_preflight(context: DeployContext, runner, sleep=time.sleep) -> bool:
-    """Configured tiers exist in the running service's /api/model (src/model_validation.py)."""
+def model_preflight(context: DeployContext, runner, sleep=time.sleep, warn_only: bool = False) -> bool:
+    """Configured tiers exist in the running service's /api/model (src/model_validation.py).  `warn_only`: a
+    missing tier is reported but does not refuse (rollback and --allow-missing-models)."""
     before = sys.dont_write_bytecode
     sys.dont_write_bytecode = True  # never write bytecode into a release
     try:
@@ -1667,7 +1717,7 @@ def model_preflight(context: DeployContext, runner, sleep=time.sleep) -> bool:
         spec.loader.exec_module(module)
     finally:
         sys.dont_write_bytecode = before
-    return module.preflight(context, runner, service_running, sleep=sleep)
+    return module.preflight(context, runner, service_running, sleep=sleep, warn_only=warn_only)
 
 
 def deploy(prefix: Path, args, probe=None, runner=default_runner, sleep=time.sleep, clock=time.monotonic) -> int:
@@ -1697,7 +1747,7 @@ def deploy(prefix: Path, args, probe=None, runner=default_runner, sleep=time.sle
         print("deploy refused: %s is not a git checkout with a readable HEAD; its HEAD could not be recorded for a "
               "restore. Nothing was changed." % context.workrelay_dir, file=sys.stderr)
         return DEPLOY_PREFLIGHT_EXIT
-    if not model_preflight(context, runner, sleep=sleep):
+    if not model_preflight(context, runner, sleep=sleep, warn_only=bool(getattr(args, "allow_missing_models", False))):
         return DEPLOY_PREFLIGHT_EXIT
     # Last, because --fix-permissions changes modes: every refusal above can still say nothing was changed.
     if not gateway_preflight(context, fix=bool(getattr(args, "fix_permissions", False)), dry_run=bool(args.dry_run)):
@@ -1916,7 +1966,8 @@ def rollback(prefix: Path, args, probe=None, runner=default_runner, sleep=time.s
         swap_pointers(prefix, validate=validate)
         print("rolled back to %s (pointers only: no bridge, generated config or gateway under %s)" % (previous.name, context.root))
         return 0
-    overrides = {"release": previous.name}
+    # The running release may be the broken one, so its model catalog cannot veto the way back.
+    overrides = {"release": previous.name, "allow_missing_models": True}
     if context.workrelay_dir:
         # Fable dec8 a2 H2: restore the exact pre-deploy pair.  The workrelay HEAD recorded when `current` was
         # deployed over `previous` (or an explicit --workrelay-ref) is checked out detached; `merge --ff-only`
@@ -2055,6 +2106,9 @@ def add_deploy_options(command: argparse.ArgumentParser) -> None:
                               "with exit %d when they differ)" % DEPLOY_PREFLIGHT_EXIT)
     command.add_argument("--fix-permissions", action="store_true",
                          help="run repair-permissions before the gateway permission check")
+    command.add_argument("--allow-missing-models", action="store_true",
+                         help="only warn when the running service's /api/model lacks a tier of models.json (deploy default: "
+                              "refuse with exit %d; rollback always only warns)" % DEPLOY_PREFLIGHT_EXIT)
     command.add_argument("--wait", type=float, default=0, metavar="SECONDS", help="poll until idle for up to SECONDS")
     command.add_argument("--restart", action="store_true", help="stop gateway, restart opencode service, start gateway")
     command.add_argument("--dry-run", action="store_true", help="print the plan only")

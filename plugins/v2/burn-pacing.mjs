@@ -12,10 +12,13 @@ const TRAIL_MS = 3 * 3600_000, MIN_SPAN_MS = 30 * 60_000, MAX_WINDOWS = 64, MAX_
 // 0.4.13 (Fable 0.4.12 M1): the identity also carries the window's kind, name, bucket and model
 // labels, so two weekly windows of one provider with the same scope and duration (several Codex
 // buckets, a second Anthropic account-scope weekly limit) keep separate sample lists.
-// Anthropic weekly windows also carry a source ("seven_day" or "limit:<index>"), which separates
-// two windows whose labels are all equal.
+// Anthropic weekly windows also carry a source built from the limit entry's own labels
+// (provider-quota.mjs), never its array position.
+// 0.4.15 (Fable 0.4.14 L4): windows whose labels are all equal share a windowKey and are told apart by
+// their reset (within the tolerance), so neither their order nor one of them missing from a poll mixes
+// or drops samples.
 export const RESET_TOLERANCE_MS = 3600_000;
-const samples = new Map(); // windowKey -> {resets, list: [{at, used}]}
+const samples = new Map(); // windowKey + '\0' + n -> {key, resets, list: [{at, used}]}
 
 const ms = value => typeof value === 'number' ? (value > 1e12 ? value : value * 1000) : Date.parse(value);
 
@@ -24,14 +27,31 @@ export function windowKey(provider, window) {
   return [provider, window?.scope, window?.duration_minutes, window?.kind, window?.bucket, window?.name, window?.model, window?.model_family, window?.source].map(label).join('\0');
 }
 
+// The sample list of this window among those sharing its key. Two windows of one poll (same `now`) with
+// different usage are never the same window, even when their resets are close.
+function findEntry(store, key, { used, resets, duration, now }) {
+  let best, distance = Infinity;
+  for (const [id, entry] of store) {
+    if (entry.key !== key) continue;
+    // Over, or a full window older than this one, so the two cannot be open at the same time.
+    if (entry.resets <= now || resets - entry.resets >= duration * 60_000 - RESET_TOLERANCE_MS) { store.delete(id); continue; }
+    const last = entry.list.at(-1), apart = Math.abs(last.used - used);
+    if (Math.abs(resets - entry.resets) > RESET_TOLERANCE_MS || (last.at === now && apart > 1)) continue;
+    if (apart < distance) { best = entry; distance = apart; }
+  }
+  return best;
+}
+
 export function windowBurn(provider, window, now = Date.now(), store = samples) {
   const used = window?.used_percent, duration = window?.duration_minutes, resets = ms(window?.resets_at);
   if (!Number.isFinite(used) || !Number.isFinite(duration) || duration < WEEK_MINUTES || !Number.isFinite(resets) || resets <= now) return undefined;
   const key = windowKey(provider, window);
-  let entry = store.get(key);
-  if (!entry || !Array.isArray(entry.list) || Math.abs(resets - entry.resets) > RESET_TOLERANCE_MS) {
-    if (!entry && store.size >= MAX_WINDOWS) store.delete(store.keys().next().value);
-    entry = { resets, list: [] }; store.set(key, entry);
+  let entry = findEntry(store, key, { used, resets, duration, now });
+  if (!entry) {
+    if (store.size >= MAX_WINDOWS) store.delete(store.keys().next().value);
+    let n = 0;
+    while (store.has(`${key}\0${n}`)) n++;
+    entry = { key, resets, list: [] }; store.set(`${key}\0${n}`, entry);
   }
   entry.resets = resets;
   const list = entry.list;

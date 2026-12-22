@@ -90,8 +90,11 @@ def _read_object(path: Path) -> dict | None:
     return value if isinstance(value, dict) else None
 
 
-def preflight(context, runner, service_running, sleep=time.sleep) -> bool:
+def preflight(context, runner, service_running, sleep=time.sleep, warn_only: bool = False) -> bool:
     """False when the running service's catalog lacks a configured tier; otherwise True.
+
+    `warn_only` (rollback, recover-live.sh, --allow-missing-models): a missing tier is a warning too. The
+    running release may be the broken one (its provider failed to load), so it must not veto the way back.
 
     What cannot be checked (service stopped or status unknown, catalog unreadable) is a warning:
     `opencode api` would start a stopped service, and deploy may be the fix for a broken one."""
@@ -128,9 +131,16 @@ def preflight(context, runner, service_running, sleep=time.sleep) -> bool:
     if problems is None:
         warn("/api/model did not return a readable catalog; model references not checked")
         return True
+    if warn_only:
+        warn("%s names models the running service does not offer; continuing, because a rollback or recovery must "
+             "not depend on the running release's catalog. Check /api/model after the restart:" % context.models)
+        for line in problems:
+            print("  %s" % line, file=sys.stderr)
+        return True
     print("deploy refused: %s names models the running service does not offer. Nothing was changed; fix the "
           "references (docs/SETUP.md, Model upgrade checklist). A provider the current profile does not enable "
-          "must be enabled with configure.py --replace and a service restart first:" % context.models, file=sys.stderr)
+          "must be enabled with configure.py --replace and a service restart first. To recover a broken service, use "
+          "rollback or --allow-missing-models:" % context.models, file=sys.stderr)
     for line in problems:
         print("  %s" % line, file=sys.stderr)
     return False

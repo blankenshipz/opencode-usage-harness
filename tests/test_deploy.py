@@ -1061,6 +1061,17 @@ class RollbackTests(unittest.TestCase):
         self.assertEqual(self.links(), ("0.4.0", "0.3.9"))
         self.assertTrue(all("/releases/0.4.0/plugins/v2/" in p for p in self.plugin_paths()))
 
+    def test_invalid_installed_policy_fails_deploy_and_is_restored(self):
+        policy = self.root / "state/config/routing-policy.json"
+        policy.write_text('{"version": 1, "enabled": true}')
+        before = (self.root / "state/config/opencode.json").read_text(), self.bridge.read_text()
+        code, out, err = self.call(INSTALL.deploy, release="0.3.9", runner=ConfigureRunner(release="0.3.9"))
+        self.assertEqual(code, 5)
+        self.assertIn("configure.py exit 2; rolled back to 0.4.0", err)
+        self.assertEqual(self.links()[0], "0.4.0")
+        self.assertEqual(((self.root / "state/config/opencode.json").read_text(), self.bridge.read_text()), before)
+        self.assertEqual(policy.read_text(), '{"version": 1, "enabled": true}', "never dropped")
+
     def test_rollback_dry_run_changes_nothing(self):
         before = (self.root / "state/config/opencode.json").read_text(), self.bridge.read_text()
         runner = ConfigureRunner(release="0.3.9")
@@ -1242,10 +1253,44 @@ class GuardPinTests(unittest.TestCase):
         with mock.patch.object(INSTALL, "atomic_write_bytes", side_effect=recording):
             code, out, err = self.call(repin_guard=True)
         self.assertEqual(code, 0, err)
-        self.assertEqual((len(bridge_writes), len(synced)), (1, 1))
+        # Two fsyncs: the temp file before the replace, its directory after it.
+        self.assertEqual((len(bridge_writes), len(synced)), (1, 2))
         data = json.loads(self.bridge.read_text())
         self.assertEqual(data, {"guard_entry": str(self.new / INSTALL.GUARD_ENTRY_PATH), "other": 1, **pins_of(self.new)})
         self.assertEqual(self.bridge.stat().st_mode & 0o777, 0o600)
+
+    def test_bridge_replace_fsyncs_the_parent_directory_afterwards(self):
+        seen, real = [], INSTALL.fsync_directory
+
+        def recording(directory):
+            seen.append((directory, json.loads(self.bridge.read_text())["guard_entry"]))
+            return real(directory)
+        with mock.patch.object(INSTALL, "fsync_directory", side_effect=recording):
+            INSTALL.write_bridge_guard_entry(self.bridge, self.new)
+        self.assertEqual(seen, [(self.bridge.parent, str(self.new / INSTALL.GUARD_ENTRY_PATH))])
+
+    def test_directory_fsync_reaches_the_directory_and_tolerates_unsupported_filesystems(self):
+        synced, real = [], os.fsync
+
+        def recording(fd):
+            synced.append(os.fstat(fd).st_ino)
+            return real(fd)
+        with mock.patch.object(INSTALL.os, "fsync", side_effect=recording):
+            INSTALL.fsync_directory(self.root)
+        self.assertEqual(synced, [self.root.stat().st_ino])
+        with mock.patch.object(INSTALL.os, "fsync", side_effect=OSError(22, "Invalid argument")):
+            INSTALL.fsync_directory(self.root)
+        INSTALL.fsync_directory(self.root / "missing")
+        # A directory that cannot be opened does not undo or fail the write.
+        target, real_open = self.root / "file", os.open
+
+        def no_directories(path, flags, *rest):
+            if Path(path) == self.root:
+                raise PermissionError(13, "Permission denied")
+            return real_open(path, flags, *rest)
+        with mock.patch.object(INSTALL.os, "open", side_effect=no_directories):
+            INSTALL.atomic_write_bytes(target, b"new")
+        self.assertEqual(target.read_bytes(), b"new")
 
     def test_only_present_pin_sets_are_checked_and_repinned(self):
         self.write_bridge({})
@@ -1479,6 +1524,53 @@ class RepairPermissionsTests(unittest.TestCase):
         self.assertEqual(code, 7)
         self.assertIn("%s is below the symlink %s; not changed" % (self.gateway / "secrets", self.gateway), err)
         self.assertEqual((self.mode(outside), self.mode(outside / "secrets")), (0o755, 0o755))
+
+    def test_paths_without_owner_read_are_tightened_and_still_reported(self):
+        secrets, config = self.gateway / "secrets", self.files[0]
+        # Before the TemporaryDirectory cleanup of setUp (cleanups run last in, first out).
+        self.addCleanup(os.chmod, config, 0o600)
+        self.addCleanup(os.chmod, secrets, 0o700)
+        os.chmod(secrets, 0o070)
+        os.chmod(config, 0o040)
+        code, out, err = self.main("--dry-run")
+        self.assertEqual((code, self.mode(secrets), self.mode(config)), (7, 0o070, 0o040))
+        code, out, err = self.main()
+        self.assertNotIn("not changed", err)
+        self.assertIn("chmod %s: 0070 -> 0000" % secrets, out)
+        self.assertIn("chmod %s: 0040 -> 0000" % config, out)
+        self.assertEqual((self.mode(secrets), self.mode(config)), (0, 0), "bits are only removed")
+        # The owner still has no access: that needs a bit added, so it is left to the operator.
+        self.assertEqual(code, 7)
+        self.assertIn("%s: mode 0000 gives you (the owner) no access, must be 0700 (fix: chmod 700" % secrets, err)
+        self.assertIn("%s: mode 0000 is not readable by you (the owner), must be 0600 (fix: chmod 600" % config, err)
+
+    def test_path_without_owner_read_swapped_for_a_symlink_or_other_file_is_not_changed(self):
+        target = self.root / "victim"
+        target.write_text("x")
+        os.chmod(target, 0o644)
+        config = self.files[0]
+        info = os.lstat(config)
+        config.unlink()
+        os.symlink(target, config)
+        denied = PermissionError(13, "Permission denied")
+        real_open = os.open
+
+        def no_read(path, flags, *rest):  # as for a 0040 file, whatever the test's uid
+            if not flags & os.O_PATH:
+                raise denied
+            return real_open(path, flags, *rest)
+        with mock.patch.object(INSTALL.os, "open", side_effect=no_read):
+            with self.assertRaises(OSError):
+                INSTALL.chmod_verified(config, info, 0)
+            config.unlink()
+            config.write_text("another file")
+            os.chmod(config, 0o644)
+            other = mock.Mock(wraps=info, st_dev=info.st_dev, st_ino=info.st_ino + 1, st_uid=info.st_uid, st_mode=info.st_mode)
+            with self.assertRaisesRegex(OSError, "changed while being checked"):
+                INSTALL.chmod_verified(config, other, 0)
+            self.assertEqual(self.mode(config), 0o644)
+            INSTALL.chmod_verified(config, os.lstat(config), 0o600)
+        self.assertEqual((self.mode(config), self.mode(target)), (0o600, 0o644))
 
     def test_paths_of_another_owner_are_not_changed(self):
         with mock.patch.object(INSTALL.os, "getuid", return_value=os.getuid() + 1), \

@@ -214,7 +214,10 @@ Supply all four tier references from the retained provider, then run
 managed routing policy, then removes that policy so it cannot silently restore
 old dual-pool routing. It does not delete account credentials or change a running
 service; review and activate the generated profile separately. Without
-`--no-routing-policy`, `--replace` keeps an installed policy.
+`--no-routing-policy`, `--replace` keeps an installed policy. An invalid one is an
+error (exit 2, nothing written), so `harness-manage deploy` fails, restores the previous
+release and exits 5 instead of dropping the policy. A `routing-policy.json` that is a
+symlink is kept as it is and its target's mode is not changed.
 
 Claude-only admission requires its reviewed OAuth adapter and disabled usage
 credits; no Codex login or OpenAI financial-verification file is required. OpenAI

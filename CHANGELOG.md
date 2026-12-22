@@ -1,5 +1,28 @@
 # Changelog
 
+## [Unreleased]
+
+Fixes from the Fable pre-deploy review of 0.4.14 (one Medium, five Lows and a nit). No hard-deny or permission decision changes: `plugins/v2/full-auto.mjs` and `plugins/v2/shell-guard.mjs` are byte-identical to 0.4.14, and no file pinned by the workrelay bridge changed. Combined suites: Node 883 tests, Python 351 tests, all passing.
+
+### Deploy safety and recovery
+
+- **Model validation no longer blocks rollback or recovery (M1).** `rollback` only warns when the running service's `/api/model` lacks a configured tier, because the running release may be the broken one. New `deploy --allow-missing-models` does the same, and `scripts/recover-live.sh` passes it when the installer supports it. A normal deploy still exits 7. `docs/MAINTENANCE-RECOVERY.md` documents "stop the service, then roll back" for the 0.4.14 installer.
+- **Permission repair without the owner-read bit (L3).** `repair-permissions` tightens paths such as a 0040 file or a 0070 directory, which it could not open before. It uses an `O_PATH` descriptor checked against device, inode, owner and type, and never follows a symlink. It still only removes bits, so such a path ends at 0000. The gateway permission check now reports a directory or file its owner cannot access (exit 7) instead of accepting 0000.
+- **Directory fsync (L7).** The parent directory is fsynced after the atomic replace of the bridge config and of the other files deploy writes. It is best effort where a filesystem does not support it.
+
+### Configuration
+
+- **Symlinked `routing-policy.json` (L5).** `configure.py --replace` keeps the link and no longer changes the mode of its target. `--no-routing-policy` removes the link only. A dangling link is an error, not a missing policy.
+- **Invalid input files (L6).** A malformed or invalid installed policy, `--routing-policy` file, `--models` file or `configure-choices.json` exits 2 with one message and no traceback, before any write. **Deploy effect, since 0.4.14:** an invalid installed `routing-policy.json` makes deploy fail cleanly (restore, exit 5); it used to be dropped silently. Fix the file, or run `configure.py` with `--routing-policy FILE` or `--no-routing-policy`.
+
+### Quota pacing
+
+- **Stable weekly window keys (L4).** The `source` of an Anthropic weekly window is built from the limit's own kind, model and name fields instead of `limit:<index>` or `seven_day`. Reordering `limits`, or a poll without `seven_day`, no longer resets or mixes burn samples. Windows with equal labels are told apart by their reset time. Samples are kept in memory only, so there is nothing to migrate.
+
+### Docs
+
+- **README.** Without a gateway only the permission checks are skipped; guard pins are still checked.
+
 ## 0.4.14 - 2026-12-22
 
 Guard pin checks, box-restore recovery, routing policy preservation, pacing fixes and current Claude model references (branches dec22-ha and dec22-hb). No hard-deny or permission decision changes: `plugins/v2/full-auto.mjs` and `plugins/v2/shell-guard.mjs` are byte-identical to 0.4.13. Combined suites: Node 881 tests, Python 340 tests, all passing.
@@ -17,7 +40,7 @@ Guard pin checks, box-restore recovery, routing policy preservation, pacing fixe
 
 ### Configuration
 
-- **Routing policy survives `--replace`.** `configure.py --replace` re-validates and keeps an installed `routing-policy.json` (deploy runs it without policy flags, which used to remove the policy). An invalid installed policy is an error and nothing is changed. The new `--no-routing-policy` backs up and removes it.
+- **Routing policy survives `--replace`.** `configure.py --replace` re-validates and keeps an installed `routing-policy.json` (deploy runs it without policy flags, which used to remove the policy). An invalid installed policy is an error and nothing is changed, so a deploy over one fails (restore, exit 5) instead of silently dropping it. The new `--no-routing-policy` backs up and removes it.
 - **Backups.** Routing policy backups are 0600, and only the newest 10 `opencode.backup-*.json` files are kept.
 
 ### Quota pacing

@@ -1,6 +1,9 @@
 import tests  # noqa: F401  isolation guard: fresh temp HARNESS_STATE_DIR, refuses a live one
+import contextlib
+import io
 import re
 import unittest
+from unittest import mock
 import copy
 import json
 import os
@@ -9,6 +12,7 @@ import subprocess
 import tempfile
 import sys
 sys.path.insert(0,str(Path(__file__).resolve().parents[1]))
+import configure
 from configure import profile, namespace_harness_agents, DANGEROUS_SHELL_ASK, SECRET_SHELL_ASK, DANGEROUS_COMMAND_ASK, WRAPPED_COMMAND_ASK, ENV_TEMPLATE_SHELL_ALLOW, SECRET_CODE_SHELL_ALLOW, SECRET_REASSERT_SHELL_ASK, ALLOWLIST_SHELL_ALLOW, BUILDER_FILE_WRITE_GUIDANCE, atomic_write_text
 
 class ConfigureTests(unittest.TestCase):
@@ -274,15 +278,67 @@ class ConfigureTests(unittest.TestCase):
             self.assertEqual(json.loads((config/'opencode.json').read_text())['enabled_providers'],['openai','anthropic'])
 
     def test_replace_refuses_an_invalid_installed_policy_without_changes(self):
-        for policy in ('{"version": 1, "enabled": true}','not json','[]'):
+        for policy in ('{"version": 1, "enabled": true}','not json','[]','{"version":1,"roles":{"builder":[{}]}}',
+                       '{"version":1,"roles":{"builder":[{"ref":"openai/fixture#high","taskFit":{"testing":{"band":[]}}}]}}','['*100000):
             with self.subTest(policy=policy), tempfile.TemporaryDirectory() as tmp:
                 config,run=self.policy_fixture(tmp,policy)
                 done=run()
                 self.assertEqual(done.returncode,2)
                 self.assertIn('--no-routing-policy',done.stderr)
+                self.assertNotIn('Traceback',done.stderr)
                 self.assertEqual((config/'opencode.json').read_text(),'{}')
                 self.assertEqual((config/'routing-policy.json').read_text(),policy)
                 self.assertEqual(sorted(p.name for p in config.iterdir()),['opencode.json','routing-policy.json'])
+
+    def test_unexpected_validation_errors_exit_2_without_traceback(self):
+        policy='{"version":1,"roles":{}}'
+        for error in (KeyError('roles'),TypeError('unhashable'),ValueError('bad'),AttributeError('get')):
+            for extra in ([],['--routing-policy']):
+                with self.subTest(error=error,extra=extra), tempfile.TemporaryDirectory() as tmp:
+                    config,_=self.policy_fixture(tmp,policy)
+                    if extra: extra=[*extra,str(config/'routing-policy.json')]
+                    argv=['configure.py','--models',str(Path(tmp)/'models.json'),'--state-dir',str(Path(tmp)/'state'),'--replace',*extra]
+                    stderr=io.StringIO()
+                    with mock.patch.object(sys,'argv',argv), mock.patch.object(configure,'validate_routing_policy',side_effect=error), \
+                            contextlib.redirect_stderr(stderr), self.assertRaises(SystemExit) as stopped:
+                        configure.main()
+                    self.assertEqual(stopped.exception.code,2)
+                    self.assertIn('nothing was changed',stderr.getvalue())
+                    if isinstance(error,KeyError): self.assertIn("missing key 'roles'",stderr.getvalue())
+                    self.assertEqual(sorted(p.name for p in config.iterdir()),['opencode.json','routing-policy.json'])
+
+    def test_malformed_input_files_exit_2_without_traceback(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            config,run=self.policy_fixture(tmp,'{"version":1,"roles":{}}')
+            bad=Path(tmp)/'bad.json'; bad.write_text('{')
+            cases=[('--routing-policy',str(bad)),('--routing-policy',str(Path(tmp)/'missing.json')),('--models',str(bad)),('--models',str(config/'routing-policy.json'))]
+            for extra in cases:
+                done=run(*extra); self.assertEqual(done.returncode,2,extra); self.assertNotIn('Traceback',done.stderr)
+            (config/'configure-choices.json').write_text('{')
+            done=run(); self.assertEqual(done.returncode,2); self.assertNotIn('Traceback',done.stderr)
+            self.assertEqual((config/'opencode.json').read_text(),'{}')
+
+    def test_symlinked_policy_is_kept_without_changing_its_target(self):
+        policy='{"version":1,"roles":{}}'
+        with tempfile.TemporaryDirectory() as tmp:
+            config,run=self.policy_fixture(tmp,policy)
+            link=config/'routing-policy.json'; target=Path(tmp)/'shared-policy.json'
+            link.unlink(); target.write_text(policy); target.chmod(0o644); link.symlink_to(target)
+            done=run(); self.assertEqual(done.returncode,0,done.stderr)
+            self.assertIn('Routing policy: kept',done.stdout); self.assertIn('is a symlink',done.stdout)
+            self.assertTrue(link.is_symlink())
+            self.assertEqual((target.read_text(),target.stat().st_mode&0o777),(policy,0o644))
+            # Removing (or replacing) the policy affects the link only.
+            done=run('--no-routing-policy'); self.assertEqual(done.returncode,0,done.stderr)
+            self.assertFalse(link.is_symlink())
+            self.assertEqual((target.read_text(),target.stat().st_mode&0o777),(policy,0o644))
+            backup,=config.glob('routing-policy.backup-*.json'); self.assertEqual(backup.stat().st_mode&0o777,0o600)
+            # A dangling link is an unreadable policy, not a missing one.
+            target.unlink(); link.symlink_to(target); before=(config/'opencode.json').read_text()
+            done=run(); self.assertEqual(done.returncode,2); self.assertNotIn('Traceback',done.stderr)
+            self.assertEqual((config/'opencode.json').read_text(),before)
+            done=run('--no-routing-policy'); self.assertEqual(done.returncode,0,done.stderr)
+            self.assertFalse(link.is_symlink())
 
     def test_no_routing_policy_removes_with_private_backup(self):
         policy='{"version": 1, "enabled": true}'

@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { windowBurn, burnAhead, resetBurnSamples } from '../plugins/v2/burn-pacing.mjs';
+import { windowBurn, windowKey, burnAhead, resetBurnSamples } from '../plugins/v2/burn-pacing.mjs';
 import { quotaPace } from '../plugins/v2/dispatch-routing.mjs';
 
 const H = 3600_000, t0 = Date.parse('2026-11-20T09:00:00Z'), resets = new Date(t0 + 99 * H).toISOString();
@@ -101,8 +101,50 @@ test('two Anthropic account weekly windows of the same kind produce independent 
       .windows.filter(w => w.duration_minutes === 10080);
     rates = windows.map(w => windowBurn('anthropic', w, at, store));
   }
-  assert.deepEqual(windows.map(w => [w.kind, w.scope, w.source]), [['weekly_all', 'account', 'seven_day'], ['weekly_all', 'account', 'limit:1']]);
+  assert.deepEqual(windows.map(w => [w.kind, w.scope, w.source]), [['weekly_all', 'account', 'weekly_all'], ['weekly_all', 'account', 'weekly_all']]);
   assert.equal(store.size, 2);
   assert.ok(Math.abs(rates[0]?.ratePerHour - 3) < 0.01 && rates[0].ahead, `seven_day rate ${rates[0]?.ratePerHour}`);
   assert.ok(Math.abs(rates[1]?.ratePerHour - 0.3) < 0.01 && !rates[1].ahead, `limit rate ${rates[1]?.ratePerHour}`);
+});
+
+const at = hours => new Date(Date.parse(resets) + hours * H).toISOString();
+async function weeklyWindows(now, seven_day, limits) {
+  const { normalizeClaudeQuota } = await import('../plugins/v2/provider-quota.mjs');
+  return normalizeClaudeQuota({ checked_at: new Date(now).toISOString(), extra_usage: { is_enabled: false }, seven_day, limits }, { now })
+    .windows.filter(w => w.duration_minutes === 10080);
+}
+
+test('0.4.15 L4: window keys do not depend on the order of limits', async () => {
+  const limits = [{ kind: 'session', percent: 1, resets_at: new Date(t0 + 4 * H).toISOString() },
+    { kind: 'weekly_all', percent: 10, resets_at: at(0) },
+    { kind: 'weekly_scoped', scope: { model: { id: 'claude-opus-5-6', display_name: 'Opus' } }, percent: 20, resets_at: at(0) },
+    { kind: 'weekly_scoped', scope: { model: { id: 'claude-sonnet-5-6', display_name: 'Sonnet' } }, percent: 30, resets_at: at(0) }];
+  const keys = async list => Object.fromEntries((await weeklyWindows(t0, undefined, list)).map(w => [w.used_percent, windowKey('anthropic', w)]));
+  const base = await keys(limits);
+  assert.equal(new Set(Object.values(base)).size, 3, 'one key per limit');
+  assert.deepEqual(await keys([...limits].reverse()), base);
+  assert.deepEqual(await keys(limits.slice(1)), base, 'an entry removed in front');
+  // The same account limit reported by seven_day instead of limits.
+  const [viaSevenDay] = await weeklyWindows(t0, { utilization: 10, resets_at: at(0) }, []);
+  assert.equal(windowKey('anthropic', viaSevenDay), base[10]);
+});
+
+test('0.4.15 L4: reordered limits and a toggling seven_day neither reset nor mix burn samples', async () => {
+  // Two account limits with equal labels: `fast` burns 3 pts/h, `slow` 0.3 pts/h. With separate resets, then with one reset.
+  for (const offset of [30, 0]) {
+    const store = new Map();
+    const rates = {};
+    for (let i = 0; i <= 6; i++) {
+      const now = t0 + i * 10 * 60_000;
+      const fast = { kind: 'weekly_all', percent: 40 + i * 0.5, resets_at: at(0) }, slow = { kind: 'weekly_all', percent: 10 + i * 0.05, resets_at: at(offset + 0.0001) };
+      const asSevenDay = i % 3 === 0;
+      const limits = asSevenDay ? [slow] : i % 2 ? [fast, slow] : [slow, fast];
+      for (const w of await weeklyWindows(now, asSevenDay ? { utilization: fast.percent, resets_at: fast.resets_at } : undefined, limits))
+        rates[w.used_percent > 30 ? 'fast' : 'slow'] = windowBurn('anthropic', w, now, store);
+    }
+    assert.equal(store.size, 2, `offset ${offset}`);
+    assert.deepEqual([...store.values()].map(e => e.list.length), [7, 7]);
+    assert.ok(Math.abs(rates.fast.ratePerHour - 3) < 0.01 && rates.fast.ahead);
+    assert.ok(Math.abs(rates.slow.ratePerHour - 0.3) < 0.01 && !rates.slow.ahead);
+  }
 });

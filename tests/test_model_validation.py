@@ -1,4 +1,6 @@
 import tests  # noqa: F401  isolation guard: fresh temp HARNESS_STATE_DIR, refuses a live one
+import contextlib
+import io
 import json
 import os
 import unittest
@@ -115,6 +117,52 @@ class ModelPreflightTests(td.DeployTests):
         code, _, err, _ = self.run_deploy(lambda: {"busy": 0}, runner=CatalogRunner(CATALOG), dry_run=True)
         self.assertEqual(code, 0)
         self.assertIn("bridge model anthropic/old#high is not one of", err)
+
+    def test_allow_missing_models_warns_and_deploys(self):
+        for dry_run in (True, False):
+            code, _, err, _ = self.run_deploy(lambda: {"busy": 0}, runner=CatalogRunner(CATALOG[:2]), dry_run=dry_run,
+                                              allow_missing_models=True)
+            self.assertEqual(code, 0, err)
+            self.assertIn("deploy: warning:", err)
+            self.assertIn("STRONG anthropic/big#high", err)
+            self.assertNotIn("deploy refused", err)
+        self.assertEqual(self.current(), "0.4.0")
+
+    def rollback(self, runner, **kw):
+        out, err, clock = io.StringIO(), io.StringIO(), td.FakeClock()
+        with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
+            code = td.INSTALL.rollback(self.prefix, td.args(project=[self.project], **kw), probe=lambda: {"busy": 0},
+                                       runner=runner, sleep=clock.sleep, clock=clock)
+        return code, out.getvalue(), err.getvalue()
+
+    def test_rollback_is_not_blocked_by_a_missing_tier_of_the_running_service(self):
+        # 0.4.0 is live with a provider that failed to load: its catalog lacks the anthropic tiers.
+        self.assertEqual(self.run_deploy(lambda: {"busy": 0}, runner=CatalogRunner(CATALOG))[0], 0)
+        self.assertEqual(self.current(), "0.4.0")
+        for catalog in (CATALOG[:2], []):
+            code, _, err = self.rollback(CatalogRunner(catalog, release="0.3.9"), dry_run=True, restart=True)
+            self.assertEqual(code, 0, err)
+            self.assertEqual(self.current(), "0.4.0")
+        code, out, err = self.rollback(CatalogRunner(CATALOG[:2], release="0.3.9"), restart=True)
+        self.assertEqual(code, 0, err)
+        self.assertIn("provider anthropic has no models", err)
+        self.assertIn("rolled back to 0.3.9", out)
+        self.assertEqual(self.current(), "0.3.9")
+
+    def test_recovery_redeploy_of_current_under_a_missing_tier(self):
+        # The command recover-live.sh runs: deploy CURRENT --restart --allow-missing-models.
+        parsed = td.INSTALL.parser().parse_args(["--prefix", str(self.prefix), "deploy", "0.3.9", "--restart", "--allow-missing-models"])
+        self.assertTrue(parsed.allow_missing_models)
+        strict = td.INSTALL.parser().parse_args(["--prefix", str(self.prefix), "deploy", "0.3.9"])
+        self.assertFalse(strict.allow_missing_models)
+        for allow, expected in ((False, INSTALL_EXIT), (True, 0)):
+            runner = CatalogRunner(CATALOG[:2], release="0.3.9")
+            code, _, err, _ = self.run_deploy(lambda: {"busy": 0}, runner=runner, release="0.3.9", restart=True,
+                                              allow_missing_models=allow)
+            self.assertEqual(code, expected, err)
+            self.assertEqual(any(c[-2:] == ["service", "start"] for c in runner.calls), allow)
+            self.assertIn("STRONG anthropic/big#high", err)
+        self.assertEqual(self.current(), "0.3.9")
 
 
 INSTALL_EXIT = td.INSTALL.DEPLOY_PREFLIGHT_EXIT

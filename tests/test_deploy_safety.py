@@ -535,6 +535,15 @@ class LiveScriptTests(unittest.TestCase):
         run = self.script(*base, "--dry-run", self.project)
         self.assertEqual(steps(run)[1:], [["repair-permissions", "--dry-run"], [
             "deploy", "9.9.9-b", "--restart", "--dry-run", "--fix-permissions", "--resume-command", "", "--project", self.project]])
+        # This installer has no --allow-missing-models (0.4.14 and older): it is not passed, and the way out is named.
+        self.assertIn("has no --allow-missing-models", run.stderr)
+        self.assertIn("opencode service stop", run.stderr)
+        plain = dump.read_text()
+        dump.write_text('# add_argument("--allow-missing-models"\n' + plain)
+        run = self.script(*base, self.project)
+        self.assertEqual(steps(run)[2], ["deploy", "9.9.9-b", "--restart", "--allow-missing-models", "--resume-command", "",
+                                         "--project", self.project])
+        self.assertNotIn("has no --allow-missing-models", run.stderr)
         (self.root / "fail").touch()
         run = self.script(*base, self.project)
         self.assertEqual((run.returncode, len(steps(run))), (7, 2), "a failed repair stops before the restart")

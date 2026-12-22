@@ -139,7 +139,10 @@ harness-manage deploy 0.4.0 --dry-run --restart     # verify, print the plan, ch
    a git checkout with a readable HEAD; nothing is changed. It also exits 7 when
    the service is running and a tier in `models.json` names a provider, model or
    variant that `/api/model` does not list (0.4.14). That check is a warning only when the
-   service is stopped or the catalog cannot be read. A bridge `model` that is not
+   service is stopped or the catalog cannot be read, in a `rollback`, or with
+   `--allow-missing-models` (see
+   [Rollback when the running service lacks models](#rollback-when-the-running-service-lacks-models)).
+   A bridge `model` that is not
    one of the four tier references is also a warning.
 3. Points `previous` at the old `current`, then `current` at the release (in
    that order, so an interruption between the two leaves `current` on the old
@@ -308,6 +311,30 @@ pair, instead of the old harness with the new workrelay.
 the previous release. When a pinned guard file changed between the two releases, it
 exits 7 until you pass `--repin-guard`.
 
+### Rollback when the running service lacks models
+
+The running release can be the broken one: when its provider fails to load, `/api/model`
+no longer lists the tiers in `models.json`. A normal `deploy` refuses that with exit 7.
+After 0.4.14, `rollback` (and `rollback-live.sh`) only warns and continues, and
+`recover-live.sh` passes `--allow-missing-models` to its same-release deploy. Use that
+flag by hand only to deploy a release that fixes the catalog.
+
+The 0.4.14 installer has no such flag, and `rollback-live.sh` runs the installer of the
+`current` release. If it exits 7 because of missing models, stop the service, then roll
+back:
+
+1. Check that no session is working. A stopped service has no pending asks to report,
+   and stopping it cuts off running sessions.
+2. Stop the service in the deployment's environment:
+   `(. <root>/env.sh && opencode service stop)`. With the service stopped the model
+   check is only a warning.
+3. `scripts/rollback-live.sh --prefix <prefix> <project>...`. It restarts the service
+   and the gateway on the previous release.
+4. Check `opencode api GET /api/model` for the configured tiers.
+
+The same applies to `recover-live.sh` when it says that the installer has no
+`--allow-missing-models`.
+
 ### After a box restore
 
 A restore can reset the gateway's private directories to 0755 and leave the service
@@ -328,10 +355,13 @@ and gateway stopped. From the source checkout:
 If it stops:
 
 - **Exit 7, permissions:** the remaining paths are ones the repair must not change
-  (missing, a symlink, another owner, or a writable ancestor). Fix them by hand.
+  (missing, a symlink, another owner, a writable ancestor, or no owner access). Fix
+  them by hand.
 - **Exit 7, guard pins:** the restored release and `workrelay-bridge.json` do not
   belong together. Find out why first. Only if the release is the reviewed one, run
   `scripts/deploy-live.sh --repin-guard` with the current release.
+- **Exit 7, models:** only with an installer of 0.4.14. See
+  [Rollback when the running service lacks models](#rollback-when-the-running-service-lacks-models).
 - **Exit 3, busy:** sessions cut off by the restore can look busy for up to 6 hours.
   Use `--wait SECONDS`, or `--force` once you know that nothing is running.
 
@@ -339,7 +369,9 @@ If it stops:
 [--gateway-dir DIR]` removes group and other bits from the directories listed in step 0
 of the deploy preflight, `gateway/mcp.json` and the managed capability file. It changes
 only paths you own and never goes through a symlink (except a root-owned ancestor). It
-never adds a bit, changes an owner or touches an ancestor, and it prints each change. It
+never adds a bit, changes an owner or touches an ancestor, and it prints each change. A
+path without owner access (0040, 0070) therefore becomes 0000 and is still reported, with
+the `chmod` that fixes it. It
 does nothing when no gateway is configured. It exits 0 when the gateway would accept the
 result and 7 when something remains.
 
