@@ -1,6 +1,6 @@
 # Changelog
 
-## [Unreleased]
+## 0.4.15 - 2026-12-22
 
 Fixes from the Fable pre-deploy review of 0.4.14 (one Medium, five Lows and a nit). No hard-deny or permission decision changes: `plugins/v2/full-auto.mjs` and `plugins/v2/shell-guard.mjs` are byte-identical to 0.4.14, and no file pinned by the workrelay bridge changed. Combined suites: Node 883 tests, Python 351 tests, all passing.
 
