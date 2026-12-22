@@ -122,7 +122,11 @@ harness-manage deploy 0.4.0 --dry-run --restart     # verify, print the plan, ch
    change) are never pruned.
    Before this step (and in `--dry-run`) deploy refuses with exit 7 when
    `workrelay-bridge.json` is not a JSON object, or when `--workrelay-dir` is not
-   a git checkout with a readable HEAD; nothing is changed.
+   a git checkout with a readable HEAD; nothing is changed. It also exits 7 when
+   the service is running and a tier in `models.json` names a provider, model or
+   variant that `/api/model` does not list. That check is a warning only when the
+   service is stopped or the catalog cannot be read. A bridge `model` that is not
+   one of the four tier references is also a warning.
 3. Points `previous` at the old `current`, then `current` at the release (in
    that order, so an interruption between the two leaves `current` on the old
    release), then rewrites `guard_entry` in `workrelay-bridge.json` atomically
