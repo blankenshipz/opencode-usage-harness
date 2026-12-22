@@ -228,3 +228,24 @@ test('0.4.13 M3: throttle demotion is skipped when the lower tier is not usable'
   assert.equal(routeUnavailableReason('anthropic/fixture-sonnet#medium', { input, quota: quota([scoped('fixture-sonnet', 99)]) }), 'scoped_quota_unavailable');
   assert.equal(routeUnavailableReason('anthropic/fixture-sonnet#medium', { input, quota: quota([]) }), undefined);
 });
+
+test('throttle demotion checks the lower tier scoped quota without routing policy v1', async () => {
+  const { throttleDemotion } = await import('../plugins/v2/quota-throttle.mjs');
+  const { routeUnavailableReason } = await import('../plugins/v2/dispatch-routing.mjs');
+  const now = Date.now(), resets_at = new Date(now + 48 * 3600_000).toISOString();
+  const agents = [{ id: 'builder', model: 'anthropic/fixture-sonnet#medium' }, { id: 'senior-builder', model: 'anthropic/fixture-opus#high' }];
+  const catalog = [{ providerID: 'anthropic', id: 'fixture-opus' }, { providerID: 'anthropic', id: 'fixture-sonnet' }];
+  const quota = (used, routingPolicy) => ({ routingPolicy, catalog, pools: { anthropic: { checked_at: new Date(now).toISOString(), windows: [
+    { scope: 'account', used_percent: 20, duration_minutes: 10080, burn_rate_per_hour: 2, resets_at },
+    { scope: 'model', kind: 'weekly_scoped', model: 'fixture-sonnet', used_percent: used, duration_minutes: 10080, resets_at }] } } });
+  for (const policy of [undefined, { version: 1, enabled: false, roles: {} }])
+    for (const routing of [undefined, { complexity: 'standard', risk: 'normal' }]) {
+      const input = { agent: 'senior-builder', ...(routing ? { routing } : {}) };
+      const call = used => throttleDemotion({ input, routing: { selected: 'anthropic/fixture-opus#high' }, agents, quota: quota(used, policy), now, env: {} });
+      assert.equal(call(100), undefined, 'exhausted lower tier: not demoted');
+      assert.equal(call(98), undefined, 'default reserve 2');
+      assert.equal(call(97)?.to, 'anthropic/fixture-sonnet#medium');
+      // Without the flag the check still follows policy v1, as selectDispatchModel does.
+      assert.equal(routeUnavailableReason('anthropic/fixture-sonnet#medium', { input, quota: quota(100, policy) }), undefined);
+    }
+});

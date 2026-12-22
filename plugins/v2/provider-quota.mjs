@@ -124,7 +124,9 @@ function claudeWindow(kind, source, raw, now, share) {
     && (raw.locked_reason === null || raw.locked_reason === undefined)
     && (resetSource === null || resetSource === undefined)
     && !hasModelScopeHint && (explicitAccountScope || unscopedFiveHour);
-  const window = { kind, duration_minutes: duration, duration_source: durationSource, used_percent: used, remaining_percent: used === null ? null : 100 - used, resets_at: reset, reset_state: idleUnstarted ? 'unstarted' : null, is_active: raw.is_active === false || raw.active === false ? false : raw.is_active === true || raw.active === true ? true : null, locked_reason: typeof raw.locked_reason === 'string' ? raw.locked_reason : null, scope, model_family: typeof modelFamily === 'string' ? modelFamily : null, model: typeof model === 'string' ? model : null, allowance_percent_of_weekly: allowance, used_percent_of_weekly: usedWeekly };
+  // Weekly windows name the payload entry they came from: two account limits of one kind have no
+  // other stable difference (burn-pacing.mjs windowKey).
+  const window = { kind, ...(kind === 'weekly_all' || kind === 'weekly_scoped' ? { source } : {}), duration_minutes: duration, duration_source: durationSource, used_percent: used, remaining_percent: used === null ? null : 100 - used, resets_at: reset, reset_state: idleUnstarted ? 'unstarted' : null, is_active: raw.is_active === false || raw.active === false ? false : raw.is_active === true || raw.active === true ? true : null, locked_reason: typeof raw.locked_reason === 'string' ? raw.locked_reason : null, scope, model_family: typeof modelFamily === 'string' ? modelFamily : null, model: typeof model === 'string' ? model : null, allowance_percent_of_weekly: allowance, used_percent_of_weekly: usedWeekly };
   return { ...window, ...paceFields(window, now), _key: `${kind}|${scope}|${window.model ?? ''}|${window.model_family ?? ''}|${reset ?? ''}|${idleUnstarted ? 'unstarted' : ''}` };
 }
 
@@ -147,7 +149,7 @@ export function normalizeClaudeQuota(raw, { now = Date.now(), maxAgeMs = DEFAULT
   add('weekly_all', 'seven_day', raw.seven_day);
   for (const [index, item] of (Array.isArray(raw.limits) ? raw.limits : []).entries()) {
     const kind = ['session','weekly_all','weekly_scoped'].includes(item?.kind) ? item.kind : item?.scope || item?.model || item?.display_name ? 'weekly_scoped' : item?.kind;
-    if (kind === 'session' || kind === 'weekly_all' || kind === 'weekly_scoped') add(kind, 'limit', item, index);
+    if (kind === 'session' || kind === 'weekly_all' || kind === 'weekly_scoped') add(kind, `limit:${index}`, item, index);
   }
   pool.windows = windows.map(({ _key, ...w }) => w);
   const accountWindows = windows.filter(w => w.scope === 'account');

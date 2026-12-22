@@ -175,15 +175,17 @@ export function quotaPace(quota, now=Date.now(), provider='openai') {
 // must pass the same admission checks selectDispatchModel applies to its own fallback route:
 // a strict task fit admits only supported preferred candidates, and with routing policy v1 enabled
 // a scoped quota that is ambiguous, exhausted, locked or past its reset makes the route unusable.
+// enforceScopedQuota applies the scoped-quota check without policy v1 or routing metadata too: a
+// caller that swaps a working model for this one must not land on an exhausted pool.
 // Returns undefined when usable, else the reason.
-export function routeUnavailableReason(ref, { input, quota } = {}) {
+export function routeUnavailableReason(ref, { input, quota, enforceScopedQuota = false } = {}) {
   const target=modelReference(ref);
   if (!target) return 'invalid_reference';
   const policy=quota?.routingPolicy;
   const fitContext=taskFitContext({input:input ?? {},policy});
   if (fitContext.strict && !fitContext.supportedPreferred.includes(target)) return 'task_fit_strict';
-  if (input?.routing && policy?.version===1 && policy.enabled===true
-    && scopedQuotaUnavailable(target,quota,Number.isFinite(policy.reservePercent) ? policy.reservePercent : 2)) return 'scoped_quota_unavailable';
+  if ((enforceScopedQuota || (input?.routing && policy?.version===1 && policy.enabled===true))
+    && scopedQuotaUnavailable(target,quota,Number.isFinite(policy?.reservePercent) ? policy.reservePercent : 2)) return 'scoped_quota_unavailable';
   return undefined;
 }
 // Model selection does not grant provider access or bypass the subscription guard.

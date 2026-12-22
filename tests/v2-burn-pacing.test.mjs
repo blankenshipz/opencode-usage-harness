@@ -87,3 +87,22 @@ test('0.4.13 M1: normalized Codex windows carry bucket and window names', async 
     { name: 'codex_other', windows: [{ name: 'secondary', kind: 'weekly', duration_minutes: 10080, used_percent: 10, resets_at: new Date(now + 80 * H).toISOString() }] }] }, { now });
   assert.deepEqual(pool.windows.map(w => [w.bucket, w.name]), [['codex', 'secondary'], ['codex_other', 'secondary']]);
 });
+
+test('two Anthropic account weekly windows of the same kind produce independent burn rates', async () => {
+  const { normalizeClaudeQuota } = await import('../plugins/v2/provider-quota.mjs');
+  const store = new Map();
+  let windows, rates;
+  for (let i = 0; i <= 6; i++) {
+    const at = t0 + i * 10 * 60_000;
+    windows = normalizeClaudeQuota({ checked_at: new Date(at).toISOString(), extra_usage: { is_enabled: false },
+      seven_day: { utilization: 40 + i * 0.5, resets_at: resets },
+      limits: [{ kind: 'session', percent: 1, resets_at: new Date(t0 + 4 * H).toISOString() },
+        { kind: 'weekly_all', percent: 10 + i * 0.05, resets_at: new Date(Date.parse(resets) + 30 * H).toISOString() }] }, { now: at })
+      .windows.filter(w => w.duration_minutes === 10080);
+    rates = windows.map(w => windowBurn('anthropic', w, at, store));
+  }
+  assert.deepEqual(windows.map(w => [w.kind, w.scope, w.source]), [['weekly_all', 'account', 'seven_day'], ['weekly_all', 'account', 'limit:1']]);
+  assert.equal(store.size, 2);
+  assert.ok(Math.abs(rates[0]?.ratePerHour - 3) < 0.01 && rates[0].ahead, `seven_day rate ${rates[0]?.ratePerHour}`);
+  assert.ok(Math.abs(rates[1]?.ratePerHour - 0.3) < 0.01 && !rates[1].ahead, `limit rate ${rates[1]?.ratePerHour}`);
+});
