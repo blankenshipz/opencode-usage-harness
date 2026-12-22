@@ -92,6 +92,20 @@ harness-manage deploy 0.4.0 --dry-run --restart     # verify, print the plan, ch
    A problem exits 7, names each path and prints the fix. The check only uses
    `stat`/`lstat`: it never changes a mode and never opens a file under these
    paths (the bridge `state_dir` is read from `workrelay-bridge.json` beforehand).
+   Unreleased: `--fix-permissions` runs [`repair-permissions`](#after-a-box-restore)
+   before this check (with `--dry-run` it only prints the changes).
+
+   Unreleased: the preflight also compares the guard hashes pinned in
+   `workrelay-bridge.json` with the release's files. Workrelay's attestor refuses
+   every managed session when one differs. The pins are
+   `guard_file_hashes.{entry,implementation,financial}` and
+   `provider_guard_file_hashes.anthropic.{subscription,financial_policy,quota_cache,paths,auth_entry}`;
+   only sets present in the bridge are checked. On a mismatch deploy (and
+   `--dry-run`) exits 7 and names the pins. If the change is expected, because the
+   release was reviewed, pass `--repin-guard`: the new hashes are written in the same
+   atomic replace as `guard_entry`, and a failed deploy restores the old ones. It is
+   never automatic, because the pins exist to detect tampering. A missing release file
+   or one not owned by you is refused even with `--repin-guard`.
 
 1. Idle check: no pending permission asks (`opencode api GET /api/permission/request`
    per project, JSON parsed; since 0.4.5 only after `opencode service status`
@@ -184,6 +198,10 @@ harness-manage deploy 0.4.0 --dry-run --restart     # verify, print the plan, ch
    runs `opencode service status`; if the service is not running the warm check
    is skipped (it would start the service) and deploy exits 4 with a hint to use
    `--restart`.
+   Unreleased: the warm check also fails with exit 4 ("guard check failed") when a
+   project does not have exactly one `subscription.guard` plugin with `state.status`
+   `active` (polled within the same time limits), or when the pins in the bridge on
+   disk do not match the release. The switch is not rolled back.
 8. Resume hook, only after `--restart` (since 0.4.7; without `--restart` nothing
    was interrupted and it is skipped): by default `python3 -m workrelay.cli --config <bridge>
    resume-interrupted --owner <owner> --restart-id deploy-<stamp>-<release>
@@ -228,7 +246,9 @@ restored, and restarting the restored release failed too: the OpenCode service
 and/or gateway are down, restart by hand (`harness-manage deploy <old> --restart`);
 9 (0.4.13) restoring the pre-deploy switch, config or workrelay HEAD itself failed:
 put back the files from the printed backup directory and the release named in
-its `harness-current.txt` by hand;
+its `harness-current.txt` by hand (unreleased: when the restart had begun, the
+message also says that the service or gateway may be stopped; restart after
+putting the files back);
 128+n deploy was interrupted by signal n (switch restored).
 
 0.4.7 in short: restarts (`--restart`, and the `opencode api` calls deploy makes)
@@ -280,6 +300,45 @@ is not touched, and since 0.4.13 rollback (and `rollback-live.sh`) prints a warn
 on stderr that workrelay was not rolled back. So a rollback restores the exact pre-deploy harness + workrelay
 pair, instead of the old harness with the new workrelay.
 
+**Guard pins in a rollback (unreleased).** Rollback runs the same pin check against
+the previous release. When a pinned guard file changed between the two releases, it
+exits 7 until you pass `--repin-guard`.
+
+### After a box restore
+
+A restore can reset the gateway's private directories to 0755 and leave the service
+and gateway stopped. From the source checkout:
+
+1. `scripts/recover-live.sh --prefix <prefix> --dry-run <project>...` prints the
+   permission changes and the restart plan and changes nothing.
+2. `scripts/recover-live.sh --prefix <prefix> <project>...` verifies the `current`
+   release, runs `install.py repair-permissions`, then deploys the same release with
+   `--restart --resume-command ''`. That includes the pin check, the idle check, a
+   backup and the warm check.
+3. Check that the gateway really runs: the pid in `<root>/gateway/gateway.pid` must
+   be the gateway (`tr '\0' ' ' < /proc/<pid>/cmdline`). The start script is local
+   and not part of a release; one that only tests `kill -0` accepts a reused pid and
+   starts nothing. If the pid names another process, remove `gateway.pid` and repeat
+   step 2.
+
+If it stops:
+
+- **Exit 7, permissions:** the remaining paths are ones the repair must not change
+  (missing, a symlink, another owner, or a writable ancestor). Fix them by hand.
+- **Exit 7, guard pins:** the restored release and `workrelay-bridge.json` do not
+  belong together. Find out why first. Only if the release is the reviewed one, run
+  `scripts/deploy-live.sh --repin-guard` with the current release.
+- **Exit 3, busy:** sessions cut off by the restore can look busy for up to 6 hours.
+  Use `--wait SECONDS`, or `--force` once you know that nothing is running.
+
+`install.py --prefix <prefix> repair-permissions [--dry-run] [--root DIR] [--bridge FILE]
+[--gateway-dir DIR]` removes group and other bits from the directories listed in step 0
+of the deploy preflight, `gateway/mcp.json` and the managed capability file. It changes
+only paths you own and never goes through a symlink (except a root-owned ancestor). It
+never adds a bit, changes an owner or touches an ancestor, and it prints each change. It
+does nothing when no gateway is configured. It exits 0 when the gateway would accept the
+result and 7 when something remains.
+
 ### Live scripts (0.4.12)
 
 `scripts/deploy-live.sh` and `scripts/rollback-live.sh` (in the source checkout,
@@ -296,6 +355,11 @@ scripts/deploy-live.sh --prefix <prefix> [--wait 1800] [--workrelay-dir <dir> --
 scripts/rollback-live.sh --prefix <prefix> --dry-run [--workrelay-dir <dir>] <project>...
 scripts/rollback-live.sh --prefix <prefix> [--workrelay-dir <dir> [--workrelay-ref <sha>]] <project>...
 ```
+
+Unreleased: both accept `--repin-guard` and `--fix-permissions` and pass them to the
+installer. An installer older than these options rejects them with exit 2, before
+changing anything. `scripts/recover-live.sh` is described in
+[After a box restore](#after-a-box-restore).
 
 `deploy-live.sh` runs `releases/<release>/install.py` by path after
 `install.py verify <release>`. `rollback-live.sh` does not use `harness-manage`

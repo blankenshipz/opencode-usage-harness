@@ -27,6 +27,7 @@ import threading
 import time
 import uuid
 from pathlib import Path, PurePosixPath
+from typing import NamedTuple
 
 
 PROGRAM = "opencode-usage-harness"
@@ -570,6 +571,25 @@ RESUME_EXIT_MEANINGS = {
     124: "timed out or could not be started",
 }
 RESUME_OK_STATUSES = {"resumed", "already_sent", "no_interrupted_children", "not_owned"}
+# Mirrors workrelay's attestor (src/workrelay/attestor.py: verify_guard_pins and ANTHROPIC_PIN_PATHS).  It refuses
+# every managed session unless each pin set in workrelay-bridge.json names exactly these files with their SHA-256.
+# {pin set (key path in the bridge config): {pin name: path inside the release}}
+GUARD_ENTRY_PATH = "plugins/v2/subscription-guard/index.mjs"
+GUARD_PIN_PATHS: dict[tuple[str, ...], dict[str, str]] = {
+    ("guard_file_hashes",): {
+        "entry": GUARD_ENTRY_PATH,
+        "implementation": "plugins/v2/subscription-guard.mjs",
+        "financial": "config/guard-validation.mjs",
+    },
+    ("provider_guard_file_hashes", "anthropic"): {
+        "subscription": "plugins/v2/anthropic-subscription.mjs",
+        "financial_policy": "plugins/v2/anthropic-financial-policy.mjs",
+        "quota_cache": "plugins/v2/quota-cache.mjs",
+        "paths": "plugins/v2/paths.mjs",
+        "auth_entry": "plugins/v2/claude-auth/index.mjs",
+    },
+}
+GUARD_PLUGIN_ID = "subscription.guard"
 COMMIT_HOOK_MARKER = "# harness: prepare-commit-msg attribution"
 
 
@@ -793,19 +813,75 @@ def wait_until_idle(probe_fn, wait: float, interval: float = 15, sleep=time.slee
         sleep(min(interval, max(0.1, deadline - clock())))
 
 
-def write_bridge_guard_entry(bridge: Path, release: Path) -> None:
+class PinMismatch(NamedTuple):
+    name: str         # dotted pin name, e.g. guard_file_hashes.implementation
+    detail: str
+    repairable: bool  # --repin-guard can fix it (the release file is usable and the pin set can be rewritten)
+
+
+def guard_pin_mismatches(bridge: dict, release: Path) -> tuple[list[PinMismatch], dict[tuple[str, ...], dict[str, str]]]:
+    """(mismatches, {pin set: hashes of the release's files}) for the pin sets present in the bridge config.
+
+    Follows workrelay's rules: a set must name exactly the expected files, and each file must be a regular
+    file owned by the caller with the pinned SHA-256.  A set the bridge does not have is neither checked nor
+    reported in the hashes, so --repin-guard never adds one."""
+    mismatches: list[PinMismatch] = []
+    hashes: dict[tuple[str, ...], dict[str, str]] = {}
+    for keys, paths in GUARD_PIN_PATHS.items():
+        label, parent = ".".join(keys), bridge
+        for depth, key in enumerate(keys[:-1], 1):
+            if key not in parent:
+                parent = {}
+                break
+            parent = parent[key]
+            if not isinstance(parent, dict):
+                mismatches.append(PinMismatch(".".join(keys[:depth]), "not a JSON object; fix it by hand", False))
+                parent = {}
+                break
+        if keys[-1] not in parent:
+            continue
+        pins = parent[keys[-1]]
+        if not isinstance(pins, dict):
+            mismatches.append(PinMismatch(label, "not a JSON object", True))
+            pins = None
+        else:
+            for name in sorted(set(pins) - set(paths)):
+                mismatches.append(PinMismatch("%s.%s" % (label, name), "unknown pin; workrelay refuses it", True))
+        hashes[keys] = {}
+        for name, relative in paths.items():
+            path, pin = release / relative, "%s.%s" % (label, name)
+            try:
+                if not path.is_file():
+                    mismatches.append(PinMismatch(pin, "%s is missing or not a file" % path, False))
+                    continue
+                if path.stat().st_uid != os.getuid():
+                    mismatches.append(PinMismatch(pin, "%s is not owned by you" % path, False))
+                    continue
+                actual = sha256(path)
+            except OSError as error:
+                mismatches.append(PinMismatch(pin, "%s is unreadable (%s)" % (path, error.strerror or error), False))
+                continue
+            hashes[keys][name] = actual
+            if pins is None:
+                continue
+            pinned = pins.get(name)
+            if pinned != actual:
+                known = isinstance(pinned, str) and re.fullmatch(r"[0-9a-f]{64}", pinned)
+                mismatches.append(PinMismatch(pin, "pinned %s, %s is %s" % (
+                    pinned[:12] if known else "nothing" if name not in pins else "an invalid value", relative, actual[:12]), True))
+    return mismatches, hashes
+
+
+def write_bridge_guard_entry(bridge: Path, release: Path, pins: dict[tuple[str, ...], dict[str, str]] | None = None) -> None:
+    """Point guard_entry at `release` and, with `pins` (--repin-guard), replace those pin sets, in one atomic write."""
     data = json.loads(bridge.read_text(encoding="utf-8"))
-    data["guard_entry"] = str(release / "plugins/v2/subscription-guard/index.mjs")
-    mode = stat.S_IMODE(bridge.stat().st_mode)
-    temporary = bridge.with_name(".%s.%s" % (bridge.name, uuid.uuid4().hex))
-    fd = os.open(temporary, os.O_WRONLY | os.O_CREAT | os.O_EXCL, mode)
-    try:
-        with os.fdopen(fd, "w", encoding="utf-8") as handle:
-            json.dump(data, handle, indent=2)
-        os.replace(temporary, bridge)
-    except BaseException:
-        temporary.unlink(missing_ok=True)
-        raise
+    data["guard_entry"] = str(release / GUARD_ENTRY_PATH)
+    for keys, hashes in (pins or {}).items():
+        parent = data
+        for key in keys[:-1]:
+            parent = parent[key]
+        parent[keys[-1]] = dict(hashes)
+    atomic_write_bytes(bridge, json.dumps(data, indent=2).encode("utf-8"), stat.S_IMODE(bridge.stat().st_mode))
 
 
 def atomic_write_bytes(target: Path, data: bytes, mode: int = 0o600) -> None:
@@ -986,7 +1062,7 @@ def deploy_plan(context: DeployContext, release: str, args) -> list[str]:
         "back up config files and the workrelay HEAD to %s/deploy-<stamp> (0700; keep the newest %s marked backups)"
         % (context.backups, context.keep_backups if context.keep_backups > 0 else "all"),
         "switch current -> releases/%s, previous -> old current" % release,
-        "update guard_entry in %s" % context.bridge,
+        "update guard_entry%s in %s" % (" and re-pin the guard file hashes" if getattr(args, "repin_guard", False) else "", context.bridge),
     ]
     if args.restart:
         plan += ["stop gateway (%s/gateway.pid, only if its command line is the gateway)" % context.gateway,
@@ -1109,21 +1185,68 @@ def loaded_count(code: int, out: str, release: str) -> tuple[int, list[str]]:
     return (0 if others else counts.get(release, 0)), others
 
 
+def guard_plugin_problem(out: str) -> str | None:
+    """Why workrelay would not accept the guard in this /api/plugin response: it needs exactly one plugin
+    `subscription.guard` whose state.status is "active" (attestor.verify, GUARD_PLUGIN_STATE)."""
+    try:
+        data = json.loads(out)
+    except ValueError:
+        return "/api/plugin did not return JSON"
+    plugins = data.get("data") if isinstance(data, dict) else None
+    if not isinstance(plugins, list):
+        return "/api/plugin has no plugin list"
+    guards = [p for p in plugins if isinstance(p, dict) and p.get("id") == GUARD_PLUGIN_ID]
+    if len(guards) != 1:
+        return "%s is %s" % (GUARD_PLUGIN_ID, "not loaded" if not guards else "loaded %d times" % len(guards))
+    state = guards[0].get("state")
+    status = state.get("status") if isinstance(state, dict) else None
+    if status != "active":
+        shown = status if isinstance(status, str) and re.fullmatch(r"[A-Za-z_-]{1,40}", status) else "unknown"
+        return "%s is not active (status %s)" % (GUARD_PLUGIN_ID, shown)
+    return None
+
+
+def bridge_pin_problems(context: DeployContext, release: Path) -> list[str]:
+    """Guard pin mismatches of the bridge config as it is on disk now; [] without a bridge config."""
+    if not context.bridge.exists() and not context.bridge.is_symlink():
+        return []
+    try:
+        data = json.loads(context.bridge.read_text(encoding="utf-8"))
+    except (OSError, ValueError) as error:
+        return ["%s is not readable JSON (%s)" % (context.bridge, type(error).__name__)]
+    if not isinstance(data, dict):
+        return ["%s is not a JSON object" % context.bridge]
+    return ["%s: %s" % (m.name, m.detail) for m in guard_pin_mismatches(data, release)[0]]
+
+
 def warm_and_verify(context: DeployContext, release: Path, runner, sleep=time.sleep, clock=time.monotonic,
                     wait: float = WARM_WAIT_SECONDS, interval: float = WARM_POLL_SECONDS,
-                    report_wait: float = WARM_REPORT_SECONDS, check_status: bool = False) -> dict[str, int]:
-    loaded: dict[str, int] = {}
+                    report_wait: float = WARM_REPORT_SECONDS, check_status: bool = False) -> tuple[dict[str, int], list[str]]:
+    """({project: plugins loaded from `release`}, guard problems).
+
+    A project can load the release and still have every managed session refused, so this also checks what
+    workrelay attests: the guard pins in the bridge on disk, and an active subscription.guard per project."""
+    loaded = warm_projects(context, release, runner, sleep, clock, wait, interval, report_wait, check_status)
+    guards = ["%s: %s" % (project, problem) for project, (count, problem) in loaded.items() if count and problem]
+    pins = ["guard pin %s" % problem for problem in bridge_pin_problems(context, release)]
+    return {project: count for project, (count, _) in loaded.items()}, guards + pins
+
+
+def warm_projects(context: DeployContext, release: Path, runner, sleep, clock, wait: float, interval: float,
+                  report_wait: float, check_status: bool) -> dict[str, tuple[int, str | None]]:
+    """{project: (plugins loaded from `release`, guard plugin problem)}."""
+    loaded: dict[str, tuple[int, str | None]] = {}
     try:
         stopped = check_status and bool(context.projects) and not service_running(context, runner)
     except InstallError as error:
         print("deploy: %s; warm check not run (it could start the service)." % error, file=sys.stderr)
-        return {project: 0 for project in context.projects}
+        return {project: (0, None) for project in context.projects}
     if stopped:
         # 0.4.5: without --restart deploy did not start the service, and `opencode api` would
         # auto-start it with this process's environment.  Report instead of starting it.
         print("deploy: opencode service is not running; warm check not run (it would start the service). "
               "Start it with `harness-manage deploy %s --restart`." % release.name, file=sys.stderr)
-        return {project: 0 for project in context.projects}
+        return {project: (0, None) for project in context.projects}
     deadline = clock() + max(0.0, wait)
 
     def pause(until: float) -> bool:
@@ -1135,7 +1258,7 @@ def warm_and_verify(context: DeployContext, release: Path, runner, sleep=time.sl
     for project in context.projects:
         def call() -> tuple[int, str]:
             return runner(context.clean_wrapped(["opencode", "api", "GET", "/api/plugin", "-H", "x-opencode-directory:%s" % project]), cwd=str(context.root), timeout=30)
-        loaded[project] = 0
+        loaded[project] = (0, None)
         waited = False
         while not plugin_response_ok(*call()):  # the service is not up yet
             if not waited:
@@ -1152,8 +1275,11 @@ def warm_and_verify(context: DeployContext, release: Path, runner, sleep=time.sl
             # and never less than report_wait.
             report_deadline = max(deadline, clock() + max(0.0, report_wait))
             while True:  # the first good call loads plugins, the next one reports them
-                loaded[project], others = loaded_count(*call(), release.name)
-                if loaded[project] or not pause(report_deadline):
+                code, out = call()
+                count, others = loaded_count(code, out, release.name)
+                problem = guard_plugin_problem(out) if count else None  # the guard may still be starting: poll it too
+                loaded[project] = (count, problem)
+                if (count and not problem) or not pause(report_deadline):
                     break
             if others:
                 print("deploy: %s also loads plugins from release(s) %s (mixed load)" % (project, ", ".join(others)), file=sys.stderr)
@@ -1278,8 +1404,9 @@ def restore_switch(context: DeployContext, prefix: Path, backup: Path, current: 
 #   - gateway/mcp.json: a regular file owned by you, no group/other bits (0600);
 #   - every ancestor of those (lexical and resolved): no group/other write, owned by you or root
 #     (a symlink ancestor must be root-owned).
-# Nothing is checked when no gateway is configured.  Deploy (and --dry-run) only calls lstat()/stat():
-# it never changes a mode and never opens a file.
+# Nothing is checked when no gateway is configured.  The check only calls
+# lstat()/stat(): it never changes a mode and never opens a file.  Changing modes is opt-in: `repair-permissions`
+# or `deploy --fix-permissions` (repair_permissions below).
 ANCESTOR_FLOOR: Path | None = None  # tests: stop the ancestor walk below this directory
 
 
@@ -1328,8 +1455,9 @@ def ancestor_problems(paths: list[Path], skip: set[Path]) -> list[str]:
     return problems
 
 
-def gateway_permission_problems(context: DeployContext) -> list[str]:
+def gateway_permission_problems(context: DeployContext, assume_repaired: frozenset[Path] = frozenset()) -> list[str]:
     """One line per path the gateway would refuse; [] when everything is private or no gateway is configured.
+    `assume_repaired` (dry runs): paths --fix-permissions would tighten; their modes are not reported.
 
     Configured means the gateway directory exists (or is a symlink) or --gateway-dir was given."""
     if not gateway_configured(context):
@@ -1357,7 +1485,7 @@ def gateway_permission_problems(context: DeployContext) -> list[str]:
         if info.st_uid != uid:
             problems.append("%s: owned by uid %d, must be owned by you (uid %d)" % (path, info.st_uid, uid))
         mode = stat.S_IMODE(info.st_mode)
-        if mode & 0o077:
+        if mode & 0o077 and path not in assume_repaired:
             problems.append("%s: mode %04o has group/other bits, must be 0700 (fix: chmod 700 %s)" % (path, mode, quoted))
     config = context.gateway / "mcp.json"
     try:
@@ -1372,7 +1500,7 @@ def gateway_permission_problems(context: DeployContext) -> list[str]:
             problems.append("%s: not a regular file (symlinks are refused)" % config)
         elif info.st_uid != uid:
             problems.append("%s: owned by uid %d, must be owned by you (uid %d)" % (config, info.st_uid, uid))
-        elif mode & 0o077:
+        elif mode & 0o077 and config not in assume_repaired:
             problems.append("%s: mode %04o has group/other bits, must be 0600 (fix: chmod 600 %s)" % (config, mode, shlex.quote(str(config))))
     capability = context.managed_capability
     if capability is not None:
@@ -1389,11 +1517,11 @@ def gateway_permission_problems(context: DeployContext) -> list[str]:
                 problems.append("%s: managed capability is not a regular file (symlinks are refused)" % capability)
             elif info.st_uid != uid:
                 problems.append("%s: owned by uid %d, must be owned by you (uid %d)" % (capability, info.st_uid, uid))
-            elif mode & 0o077:
+            elif mode & 0o077 and capability not in assume_repaired:
                 problems.append("%s: mode %04o has group/other bits, must be 0600 (fix: chmod 600 %s)" % (capability, mode, shlex.quote(str(capability))))
     # Fable L2: <root> and the gateway's parent are stat()ed through links above, so the ancestor walk
     # lstat()s them too (a user-owned symlinked <root> is refused, as mcp.mjs does).
-    problems += ancestor_problems(present, set(present) - {context.root, context.gateway.parent})
+    problems += ancestor_problems(present, (set(present) - {context.root, context.gateway.parent}) | assume_repaired)
     return problems
 
 
@@ -1412,12 +1540,117 @@ def bridge_preflight(context: DeployContext) -> bool:
     return True
 
 
-def gateway_preflight(context: DeployContext) -> bool:
-    problems = gateway_permission_problems(context)
+def guard_pin_preflight(context: DeployContext, release: Path, repin: bool) -> tuple[bool, dict[tuple[str, ...], dict[str, str]] | None]:
+    """(ok, pins to write).  A mismatch means workrelay refuses every managed session after the switch.
+
+    The pins detect tampering, so they change only on request (--repin-guard).  The hashes are taken here, right
+    after the release was verified, so a file changed later is not re-pinned (the warm check reports it).
+    Runs after bridge_preflight, so the bridge is a readable JSON object or absent."""
+    if not context.bridge.is_file():
+        return True, None
+    mismatches, hashes = guard_pin_mismatches(json.loads(context.bridge.read_text(encoding="utf-8")), release)
+    if not mismatches:
+        return True, None
+    blocked = [m for m in mismatches if not m.repairable]
+    if repin and not blocked:
+        print("guard pins to update from %s (--repin-guard):" % release.name)
+        for mismatch in mismatches:
+            print("  %s: %s" % (mismatch.name, mismatch.detail))
+        return True, hashes
+    print("deploy refused: guard pins in %s do not match release %s; workrelay would refuse every managed session. "
+          "Nothing was changed:" % (context.bridge, release.name), file=sys.stderr)
+    for mismatch in blocked if repin else mismatches:
+        print("  %s: %s" % (mismatch.name, mismatch.detail), file=sys.stderr)
+    print("--repin-guard cannot fix these; fix them by hand." if blocked else
+          "If the change is expected (reviewed release), run again with --repin-guard.", file=sys.stderr)
+    return False, None
+
+
+def symlink_reason(path: Path) -> str | None:
+    """Why `path` must not be chmodded (it, or an ancestor not owned by root, is a symlink), else None."""
+    for part in (path, *path.parents):
+        try:
+            info = os.lstat(part)
+        except OSError:
+            continue
+        if stat.S_ISLNK(info.st_mode) and (part == path or info.st_uid != 0):
+            return "is a symlink" if part == path else "is below the symlink %s" % part
+    return None
+
+
+def repair_permissions(context: DeployContext, dry_run: bool = False) -> frozenset[Path]:
+    """Remove group/other bits (0700 directories, 0600 files) from the gateway's private paths: gateway_private_dirs,
+    gateway/mcp.json and the managed capability file.  Only paths owned by the caller, never through a symlink;
+    never adds a bit, never chowns, never touches an ancestor.  Prints each change; returns the changed paths
+    (dry run: the paths it would change)."""
+    changed: set[Path] = set()
+    if not gateway_configured(context):
+        return frozenset()  # <root> may be a shared directory such as ~/.local/share
+    targets = [(path, True) for path, _ in gateway_private_dirs(context)] + [(context.gateway / "mcp.json", False)]
+    if context.managed_capability is not None:
+        targets.append((context.managed_capability, False))
+    for path, directory in targets:
+        try:
+            info = os.lstat(path)
+        except OSError:
+            continue  # missing or unreachable: the permission check reports it
+        reason = symlink_reason(path)
+        if reason is None and not (stat.S_ISDIR if directory else stat.S_ISREG)(info.st_mode):
+            reason = "is not a %s" % ("directory" if directory else "regular file")
+        if reason is None and info.st_uid != os.getuid():
+            reason = "is owned by uid %d, not by you" % info.st_uid
+        if reason is not None:
+            print("permissions: %s %s; not changed" % (path, reason), file=sys.stderr)
+            continue
+        old = stat.S_IMODE(info.st_mode)
+        if not old & 0o077:
+            continue
+        new = old & (0o700 if directory else 0o600)
+        if not dry_run:
+            # O_NOFOLLOW and the inode check: a path swapped since the lstat is never changed.
+            try:
+                fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK | (os.O_DIRECTORY if directory else 0))
+                try:
+                    opened = os.fstat(fd)
+                    if (opened.st_dev, opened.st_ino, opened.st_uid) != (info.st_dev, info.st_ino, info.st_uid):
+                        raise OSError("it changed while being checked")
+                    os.fchmod(fd, new)
+                finally:
+                    os.close(fd)
+            except OSError as error:
+                print("permissions: %s: not changed (%s)" % (path, error.strerror or error), file=sys.stderr)
+                continue
+        changed.add(path)
+        print("permissions: %s %s: %04o -> %04o" % ("would chmod" if dry_run else "chmod", path, old, new))
+    return frozenset(changed)
+
+
+def repair_permissions_command(prefix: Path, args) -> int:
+    """`repair-permissions`: exit 0 when nothing the gateway would refuse remains, else exit 7 and list it."""
+    context = DeployContext(prefix, args)
+    if not gateway_configured(context):
+        print("no gateway configured under %s; nothing to repair" % context.root)
+        return 0
+    changed = repair_permissions(context, args.dry_run)
+    problems = gateway_permission_problems(context, assume_repaired=changed if args.dry_run else frozenset())
+    if problems:
+        print("repair-permissions: these remain; fix them by hand:", file=sys.stderr)
+        for line in problems:
+            print("  %s" % line, file=sys.stderr)
+        return DEPLOY_PREFLIGHT_EXIT
+    print("gateway permissions %s (%d change(s))" % ("would be ok" if args.dry_run and changed else "ok", len(changed)))
+    return 0
+
+
+def gateway_preflight(context: DeployContext, fix: bool = False, dry_run: bool = False) -> bool:
+    changed = repair_permissions(context, dry_run) if fix else frozenset()
+    problems = gateway_permission_problems(context, assume_repaired=changed if dry_run else frozenset())
     if problems:
         print("deploy refused: the workrelay gateway would not start (\"private MCP configuration unavailable\") "
               "or managed control would be denied. Private directories must be 0700 and mcp.json 0600, owned by "
-              "you; ancestors must not be group/other-writable. Nothing was changed; fix them by hand:", file=sys.stderr)
+              "you; ancestors must not be group/other-writable. %s:" % (
+                  "Only the permission changes listed above were made; fix the rest by hand" if changed and not dry_run
+                  else "Nothing was changed; fix them by hand" + ("" if fix else " or use --fix-permissions")), file=sys.stderr)
         for line in problems:
             print("  %s" % line, file=sys.stderr)
         return False
@@ -1442,13 +1675,17 @@ def deploy(prefix: Path, args, probe=None, runner=default_runner, sleep=time.sle
         validate_release(release)
         link_target(prefix, "current")
         link_target(prefix, "previous")
-    if not gateway_preflight(context):
-        return DEPLOY_PREFLIGHT_EXIT
     if not bridge_preflight(context):
+        return DEPLOY_PREFLIGHT_EXIT
+    pins_ok, new_pins = guard_pin_preflight(context, release, bool(getattr(args, "repin_guard", False)))
+    if not pins_ok:
         return DEPLOY_PREFLIGHT_EXIT
     if context.workrelay_dir and context.workrelay_ref and not git_rev(runner, context.workrelay_dir):
         print("deploy refused: %s is not a git checkout with a readable HEAD; its HEAD could not be recorded for a "
               "restore. Nothing was changed." % context.workrelay_dir, file=sys.stderr)
+        return DEPLOY_PREFLIGHT_EXIT
+    # Last, because --fix-permissions changes modes: every refusal above can still say nothing was changed.
+    if not gateway_preflight(context, fix=bool(getattr(args, "fix_permissions", False)), dry_run=bool(args.dry_run)):
         return DEPLOY_PREFLIGHT_EXIT
     if args.dry_run:
         print("0. preflight: %s" % ("release, current and previous verified against their manifests" if not args.skip_validate else "release verification skipped (--skip-validate)"))
@@ -1522,11 +1759,17 @@ def deploy(prefix: Path, args, probe=None, runner=default_runner, sleep=time.sle
             if message:
                 print("deploy: %s" % message, file=sys.stderr)
 
+        restarting = False
+
+        def restart_note() -> str:
+            return ("; the restart had begun: the service or gateway may be stopped, run `harness-manage deploy %s --restart`"
+                    % old_name if restarting else "")
+
         def restore_failed_message(cause: str, failure: RestoreFailed) -> str:
             return ("deploy: %s and the restore FAILED (%s); backup %s holds the previous config, harness-current.txt "
-                    "the previous release (exit %d)" % (cause, failure, backup, DEPLOY_RESTORE_FAILED_EXIT))
+                    "the previous release (exit %d)%s" % (cause, failure, backup, DEPLOY_RESTORE_FAILED_EXIT,
+                                                          restart_note() + " after putting them back" if restarting else ""))
 
-        restarting = False
         # Fable dec8 a2 M1: from the first pointer change until the restart is done, any exception or
         # SIGTERM/SIGHUP (DeploySignal) restores the switch and config before it propagates.
         with signals_raise():
@@ -1537,8 +1780,8 @@ def deploy(prefix: Path, args, probe=None, runner=default_runner, sleep=time.sle
                 atomic_link(prefix / "current", release.absolute())
                 print("current -> %s (previous %s)" % (release.name, old_name))
                 if context.bridge.is_file():
-                    write_bridge_guard_entry(context.bridge, release.absolute())
-                    print("guard_entry updated")
+                    write_bridge_guard_entry(context.bridge, release.absolute(), new_pins)
+                    print("guard_entry updated%s" % ("; guard pins updated" if new_pins else ""))
                 code = run_configure(context, release, runner)
                 if code != 0:
                     restore()
@@ -1584,9 +1827,7 @@ def deploy(prefix: Path, args, probe=None, runner=default_runner, sleep=time.sle
                     try:
                         restore()
                         print("deploy interrupted (%s); switch and config restored to %s%s" % (
-                            type(error).__name__, old_name,
-                            "; the restart had begun: the service or gateway may be stopped, run `harness-manage deploy %s --restart`" % old_name
-                            if restarting else ""), file=sys.stderr)
+                            type(error).__name__, old_name, restart_note()), file=sys.stderr)
                     except RestoreFailed as failure:
                         print(restore_failed_message("deploy interrupted (%s)" % type(error).__name__, failure), file=sys.stderr)
                         if isinstance(error, Exception):
@@ -1596,7 +1837,7 @@ def deploy(prefix: Path, args, probe=None, runner=default_runner, sleep=time.sle
     finally:
         fcntl.flock(lock.fileno(), fcntl.LOCK_UN)
         lock.close()
-    loaded = warm_and_verify(context, release, runner, sleep=sleep, clock=clock, check_status=not args.restart)
+    loaded, guard_problems = warm_and_verify(context, release, runner, sleep=sleep, clock=clock, check_status=not args.restart)
     if not context.projects:
         print("deploy: warm check skipped: no projects (--force); plugin loading was not verified", file=sys.stderr)
     missing = [p for p, n in loaded.items() if n == 0]
@@ -1606,6 +1847,11 @@ def deploy(prefix: Path, args, probe=None, runner=default_runner, sleep=time.sle
     print("deploy: %s" % resume_message if resume_failed else resume_message, file=sys.stderr if resume_failed else sys.stdout)
     if missing:
         print("deploy: release not loaded in: %s" % ", ".join(missing), file=sys.stderr)
+    if guard_problems:
+        print("deploy: guard check failed for %s; workrelay will refuse managed sessions (exit 4, not rolled back):" % release.name, file=sys.stderr)
+        for problem in guard_problems:
+            print("  %s" % problem, file=sys.stderr)
+    if missing or guard_problems:
         return 4
     if resume_failed:
         print("deployed %s, but the resume hook failed (exit %d)" % (release.name, DEPLOY_RESUME_FAILED_EXIT), file=sys.stderr)
@@ -1681,7 +1927,7 @@ def rollback(prefix: Path, args, probe=None, runner=default_runner, sleep=time.s
     code = deploy(prefix, deploy_args, probe=probe, runner=runner, sleep=sleep, clock=clock)
     if code != 0 or args.dry_run:
         if code == 4:  # Fable L1: the switch happened; only the warm check failed
-            print("rollback: switched to %s but it is not loaded in every project (exit 4); not reverted. "
+            print("rollback: switched to %s but it is not loaded in every project or its guard check failed (exit 4); not reverted. "
                   "Restart with `harness-manage deploy %s --restart` while idle." % (previous.name, previous.name), file=sys.stderr)
         elif code == DEPLOY_RESUME_FAILED_EXIT:
             print("rollback: switched to %s and restarted, but the resume hook failed (exit %d); see above"
@@ -1771,21 +2017,35 @@ def parser() -> argparse.ArgumentParser:
     command.add_argument("release", help="staged release name under <prefix>/releases")
     add_deploy_options(command)
     add_deploy_options(rollback_command)
+    command = sub.add_parser("repair-permissions", help="remove group/other permission bits from the gateway's private "
+                             "directories, mcp.json and the capability file (only yours, never through symlinks)")
+    command.add_argument("--dry-run", action="store_true", help="print the changes only")
+    add_location_options(command)
+    command.set_defaults(env_file=None, opencode_db=None, backup_dir=None, project=None, resume_command="")
     command = sub.add_parser("install-commit-hook", help="install the prepare-commit-msg attribution hook into a repo")
     command.add_argument("repo", type=Path)
     return result
 
 
+def add_location_options(command: argparse.ArgumentParser) -> None:
+    command.add_argument("--root", help="deployment root (default: parent of --prefix)")
+    command.add_argument("--bridge", help="workrelay-bridge.json (default <root>/workrelay-bridge.json)")
+    command.add_argument("--gateway-dir", help="gateway directory (default <root>/gateway)")
+
+
 def add_deploy_options(command: argparse.ArgumentParser) -> None:
+    add_location_options(command)
+    command.add_argument("--repin-guard", action="store_true",
+                         help="update the guard file hashes in the bridge config to this release's files (default: refuse "
+                              "with exit %d when they differ)" % DEPLOY_PREFLIGHT_EXIT)
+    command.add_argument("--fix-permissions", action="store_true",
+                         help="run repair-permissions before the gateway permission check")
     command.add_argument("--wait", type=float, default=0, metavar="SECONDS", help="poll until idle for up to SECONDS")
     command.add_argument("--restart", action="store_true", help="stop gateway, restart opencode service, start gateway")
     command.add_argument("--dry-run", action="store_true", help="print the plan only")
     command.add_argument("--force", action="store_true", help="deploy even when busy")
     command.add_argument("--project", action="append", help="project directory to check/warm (repeatable; default $HARNESS_DEPLOY_PROJECTS)")
-    command.add_argument("--root", help="deployment root (default: parent of --prefix)")
     command.add_argument("--env-file", help="env file sourced for opencode commands (default <root>/env.sh)")
-    command.add_argument("--bridge", help="workrelay-bridge.json (default <root>/workrelay-bridge.json)")
-    command.add_argument("--gateway-dir", help="gateway directory (default <root>/gateway)")
     command.add_argument("--opencode-db", help="opencode.db for busy sessions (default <root>/xdg/data/opencode/opencode.db)")
     command.add_argument("--backup-dir", help="backup directory (default <root>/backups)")
     command.add_argument("--resume-command", default=None, help="resume-after-restart command; empty string disables (default $HARNESS_DEPLOY_RESUME_COMMAND or %s)" % DEFAULT_RESUME_COMMAND)
@@ -1827,6 +2087,8 @@ def main(argv: list[str] | None = None) -> int:
             print(json.dumps(status(prefix, state), sort_keys=True))
         elif args.command == "deploy":
             return deploy(prefix, args)
+        elif args.command == "repair-permissions":
+            return repair_permissions_command(prefix, args)
         elif args.command == "install-commit-hook":
             print(install_commit_hook(args.repo.expanduser()))
         elif args.command == "rollback":

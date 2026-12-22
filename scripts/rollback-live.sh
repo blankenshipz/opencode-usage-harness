@@ -2,6 +2,7 @@
 # Roll a live install back to its `previous` release with a clean environment.
 #
 #   scripts/rollback-live.sh --prefix PREFIX [--dry-run] [--no-restart] [--installer PATH]
+#                            [--repin-guard] [--fix-permissions]
 #                            [--workrelay-dir DIR [--workrelay-ref SHA]] PROJECT...
 #
 # The installer is --installer PATH, else the installer of the `current` release when it has `verify`
@@ -12,19 +13,23 @@
 # --resume-command ''` (resume hook disabled). With --workrelay-dir, the workrelay checkout is put back
 # at the HEAD recorded in the deploy backup (or --workrelay-ref SHA); without it, workrelay is NOT rolled
 # back (a warning says so). --dry-run prints the plan only.
+# --repin-guard updates the guard file hashes in workrelay-bridge.json to the previous release's files;
+# without it, a rollback across a changed guard file is refused (exit 7). --fix-permissions tightens the
+# gateway's private paths first. An installer older than these options rejects them (exit 2).
 set -euo pipefail
 . "$(dirname -- "${BASH_SOURCE[0]}")/live-common.sh"
 
-prefix='' dry=() restart=(--restart) installer='' workrelay=() workrelay_dir=''
+prefix='' dry=() restart=(--restart) installer='' guard=() workrelay=() workrelay_dir=''
 while (($#)); do
   case "$1" in
     --prefix) prefix=${2:?--prefix needs a value}; shift 2 ;;
     --dry-run) dry=(--dry-run); shift ;;
     --no-restart) restart=(); shift ;;
+    --repin-guard|--fix-permissions) guard+=("$1"); shift ;;
     --installer) installer=${2:?--installer needs a value}; shift 2 ;;
     --workrelay-dir) workrelay_dir=${2:?--workrelay-dir needs a value}; workrelay+=(--workrelay-dir "$workrelay_dir"); shift 2 ;;
     --workrelay-ref) workrelay+=(--workrelay-ref "${2:?--workrelay-ref needs a value}"); shift 2 ;;
-    -h|--help) sed -n '2,15p' "$0"; exit 0 ;;
+    -h|--help) sed -n '2,18p' "$0"; exit 0 ;;
     --) shift; break ;;
     -*) die "unknown option: $1" ;;
     *) break ;;
@@ -70,5 +75,5 @@ fi
 [[ -f $installer ]] || die "installer not found: $installer"
 printf 'rollback-live: installer %s (%s)\n' "$installer" "$choice"
 [[ -n $workrelay_dir ]] || printf 'rollback-live: warning: no --workrelay-dir, so workrelay is not rolled back (it stays on its current commit)\n' >&2
-run_clean python3 "$installer" --prefix "$prefix" rollback "${restart[@]}" "${dry[@]}" --resume-command '' \
+run_clean python3 "$installer" --prefix "$prefix" rollback "${restart[@]}" "${dry[@]}" "${guard[@]}" --resume-command '' \
   "${workrelay[@]}" "${projects[@]}"
