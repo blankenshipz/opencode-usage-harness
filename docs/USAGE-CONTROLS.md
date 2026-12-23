@@ -44,9 +44,14 @@ straight after a restart. The plugin runtime writes the file; `subscription-quot
 --gate` only reads it. Samples older than 3 hours and windows past their reset are
 dropped when it is loaded, and a file that is missing, corrupt, over 512 KiB, a symlink
 or readable by group or others is ignored. `HARNESS_BURN_PERSIST=off` disables loading
-and saving. Samples are not tied to an account: after switching to another account of
-the same provider whose weekly reset falls within an hour of the old one, the rate can
-mix both accounts for up to 3 hours. Delete the file and restart to clear it.
+and saving. Samples are not tied to an account. If the first reading after a restart is
+more than 2 points plus 5 points per hour of downtime above the last saved sample, the
+restored samples are dropped and the check needs 30 minutes of new ones; the
+projection and the 90% hold still apply meanwhile. A switch to another account of the
+same provider can still mix both accounts for up to 3 hours if its weekly reset falls
+within an hour of the old one and its usage is within that bound, or if it happens
+without a restart. To clear the samples, stop the runtime, delete the file and start it
+again.
 
 ## Background completion and review
 

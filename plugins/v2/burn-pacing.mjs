@@ -25,7 +25,13 @@ const MIN_GAP_MS = 2 * 60_000;
 // their reset (within the tolerance), so neither their order nor one of them missing from a poll mixes
 // or drops samples.
 export const RESET_TOLERANCE_MS = 3600_000;
-const samples = new Map(); // windowKey + '\0' + n -> {key, resets, list: [{at, used}]}
+// The saved samples carry no account identity. A first reading after a restart that is further above the
+// last saved sample than this allows (5%/h is about 8 times the sustainable weekly rate) is taken as
+// another account's, and the restored samples are dropped.
+export const RESTORED_JUMP_BASE = 2, RESTORED_JUMP_PER_HOUR = 5;
+// windowKey + '\0' + n -> {key, resets, list: [{at, used}], restored?}. `restored` marks an entry loaded
+// from disk and not yet compared with a new reading; it is never saved.
+const samples = new Map();
 
 // Persistence of the default store. Every process loads the saved samples on first use; only one that
 // called enableBurnPersistence() (the plugin runtime's quota sampler) writes them, so the gate CLI stays
@@ -38,7 +44,7 @@ export function enableBurnPersistence() { persist = true; }
 function load(now) {
   loaded = true;
   if (persistenceOff()) return;
-  readBurnSamples(sampleFile, now).forEach((entry, n) => samples.set(`${entry.key}\0${n}`, entry));
+  readBurnSamples(sampleFile, now).forEach((entry, n) => samples.set(`${entry.key}\0${n}`, { ...entry, restored: true }));
 }
 
 // One write per tick, however many windows a poll sampled.
@@ -106,6 +112,11 @@ export function windowBurn(provider, window, now = Date.now(), store = samples) 
   }
   entry.resets = resets;
   const list = entry.list;
+  if (entry.restored) {
+    entry.restored = false;
+    const last = list.at(-1), gapHours = Math.max(0, now - last.at) / 3600_000;
+    if (used - last.used > RESTORED_JUMP_BASE + RESTORED_JUMP_PER_HOUR * gapHours) list.length = 0;
+  }
   // A sample that goes backwards (used dropped by more than rounding) means a reset happened.
   if (list.length && used < list.at(-1).used - 1) list.length = 0;
   if (!list.length || now - list.at(-1).at >= MIN_GAP_MS) {

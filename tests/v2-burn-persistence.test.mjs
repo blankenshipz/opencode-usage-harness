@@ -131,6 +131,51 @@ test('a window written by another process after load survives the next save', as
   assert.equal(entries.find(e => e.key !== foreign.key).list.length, 2);
 });
 
+// 40 -> 42 over 40 minutes, saved; then a restart unless told otherwise.
+async function burst({ restarted = true } = {}) {
+  windowBurn('anthropic', weekly(40), t0);
+  windowBurn('anthropic', weekly(42), t0 + 40 * MIN); await flush();
+  if (restarted) restart();
+}
+
+test('restored samples are dropped when the first reading jumps implausibly (another account)', async () => {
+  await burst();
+  const at = t0 + 45 * MIN;
+  assert.equal(windowBurn('anthropic', weekly(60), at), undefined);
+  assert.equal(windowBurn('anthropic', weekly(60), at), undefined, 'a second call at the same time agrees');
+  await flush();
+  assert.deepEqual(saved().entries, [entry(windowKey('anthropic', weekly(0)), [{ at, used: 60 }])], 'only the new sample, and no in-memory flag, is saved');
+  assert.equal(windowBurn('anthropic', weekly(61), at + 30 * MIN).ratePerHour, 2, 'the guard warms up again from the new reading');
+  await flush();
+});
+
+test('a plausible rise after a restart keeps the restored samples', async () => {
+  await burst();
+  const burn = windowBurn('anthropic', weekly(43), t0 + 45 * MIN);
+  assert.equal(burn.ahead, true);
+  assert.equal(burn.ratePerHour, 4, 'measured from the restored first sample');
+  await flush();
+});
+
+test('the allowed rise grows with the downtime', async () => {
+  for (const [used, kept] of [[52, true], [55, false]]) { // 2 h: up to 12 points
+    fs.rmSync(directory, { recursive: true, force: true }); resetBurnSamples();
+    await burst();
+    assert.equal(windowBurn('anthropic', weekly(used), t0 + 40 * MIN + 2 * H) !== undefined, kept, String(used));
+    await flush();
+  }
+});
+
+test('the jump rule applies only to the first reading after a restart', async () => {
+  await burst({ restarted: false });
+  assert.equal(windowBurn('anthropic', weekly(60), t0 + 45 * MIN).ahead, true, 'no restart');
+  await flush();
+  restart();
+  windowBurn('anthropic', weekly(60), t0 + 47 * MIN);
+  assert.equal(windowBurn('anthropic', weekly(75), t0 + 50 * MIN).ahead, true, 'second reading after a restart');
+  await flush();
+});
+
 test('a reset during the downtime clears the restored samples', async () => {
   windowBurn('anthropic', weekly(58), t0);
   windowBurn('anthropic', weekly(60), t0 + 40 * MIN); await flush();
