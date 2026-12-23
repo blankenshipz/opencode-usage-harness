@@ -26,7 +26,8 @@
 - **Configuration check detection and message.** `--check` support is detected with either quote style, and the refusal message is printed without control characters.
 - **Installer lock.** A `harness-manage` command that finds the prefix lock held prints the holder's PID and command and gives up after 300 seconds (`HARNESS_INSTALL_LOCK_WAIT`), instead of waiting silently without limit. The holder line is cleared on release, and releasing the lock twice is a no-op. Releasing ignores only operating system errors; any other error is reported, and the lock is still released.
 - **Interrupted pointer-only rollback.** Ctrl-C, SIGTERM or SIGHUP while `rollback` swaps `current` and `previous` puts the original pair back. Before, both could end up on the same release, and the next rollback refused with "nothing to roll back to". A failed link replacement no longer leaves a temporary `.current.*` or `.previous.*` link behind.
-- **Backup pruning cannot stop a deploy.** An old backup that cannot be deleted is named in a warning and skipped, where it used to abort every deploy with a traceback.
+- **Backup pruning cannot stop a deploy.** An old backup that cannot be read or deleted (for example one left by another user) is named in a warning and skipped, where it used to abort every deploy with a traceback.
+- **Rollback with an unreadable backup.** `rollback --workrelay-dir` refuses with exit 7 when a backup it cannot read may be newer than the one that records the workrelay HEAD, instead of failing with a traceback. Pass `--workrelay-ref` to choose the commit.
 - **`CDPATH` is ignored.** `deploy-live.sh`, `rollback-live.sh` and `recover-live.sh` no longer resolve a relative `--prefix` to another directory when `CDPATH` is exported.
 
 ### Tests

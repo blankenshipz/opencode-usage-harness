@@ -460,6 +460,67 @@ class DeploySafetyTests(unittest.TestCase):
         self.assertIn("pruned old deploy backup deploy-20261210-000000", out)
         self.assertNotIn("pruned old deploy backup deploy-20261210-000001", out)
 
+    @contextlib.contextmanager
+    def unreadable(self, path):
+        """`path` at mode 0, as a backup left by another user looks; readable again afterwards for the cleanup."""
+        mode = path.stat().st_mode & 0o777
+        os.chmod(path, 0)
+        try:
+            yield
+        finally:
+            os.chmod(path, mode)
+
+    @unittest.skipIf(os.geteuid() == 0, "root ignores file modes")
+    def test_unreadable_backup_is_reported_and_does_not_stop_the_deploy(self):
+        self.assertEqual(self.deploy(self.runner(), release="0.4.0")[0], 0)
+        [old] = self.backups()
+        links = [("0.3.9", "0.4.0"), ("0.4.0", "0.3.9")]
+        # keep_backups=20: nothing is due for pruning, and the check alone used to abort the deploy.
+        for path, keep in ((old, 20), (old, 1), (old / INSTALL.BACKUP_MARKER, 20)):
+            with self.subTest(path=path.name, keep=keep), self.unreadable(path):
+                code, out, err = self.deploy(self.runner(), release=links[0][0], keep_backups=keep)
+                self.assertEqual(code, 0, err)
+                self.assertEqual(self.links(), links[0])
+                self.assertIn("deploy: could not check old backup %s for pruning: [Errno 13]" % old.name, err)
+                self.assertNotIn("pruned old deploy backup %s\n" % old.name, out)
+            self.assertTrue(old.is_dir())
+            links.reverse()
+
+    @unittest.skipIf(os.geteuid() == 0, "root ignores file modes")
+    def test_unlistable_backups_directory_does_not_stop_the_deploy(self):
+        self.assertEqual(self.deploy(self.runner(), release="0.4.0")[0], 0)
+        backups = self.root / "backups"
+        os.chmod(backups, 0o300)  # a new backup can be made, the old ones cannot be listed
+        try:
+            code, out, err = self.deploy(self.runner(), release="0.3.9")
+        finally:
+            os.chmod(backups, 0o700)
+        self.assertEqual(code, 0, err)
+        self.assertEqual(self.links(), ("0.3.9", "0.4.0"))
+        self.assertIn("deploy: could not check old backup backups for pruning: [Errno 13]", err)
+
+    @unittest.skipIf(os.geteuid() == 0, "root ignores file modes")
+    def test_rollback_does_not_use_a_recorded_head_that_an_unreadable_backup_may_supersede(self):
+        repo = GitFixture(self.root)
+        self.assertEqual(self.deploy(self.runner(), workrelay_dir=str(repo.work), workrelay_ref="origin/main")[0], 0)
+        [match] = self.backups()
+        other = self.root / "backups/deploy-other-user"
+        other.mkdir()
+        created = json.loads((match / INSTALL.BACKUP_MARKER).read_text())["created_ns"]
+        hour = 3600 * 10**9
+        os.utime(other, ns=(created + hour, created + hour))
+        with self.unreadable(other):
+            code, out, err = self.deploy(self.runner(), function=INSTALL.rollback, workrelay_dir=str(repo.work))
+            self.assertEqual(code, INSTALL.DEPLOY_PREFLIGHT_EXIT)
+            self.assertIn("could not be read: deploy-other-user ([Errno 13]", err)
+            self.assertIn("pass --workrelay-ref", err)
+            self.assertEqual((self.links(), repo.head()), (("0.4.0", "0.3.9"), repo.v2))
+            # One older than the match cannot supersede it.
+            os.utime(other, ns=(created - hour, created - hour))
+            code, out, err = self.deploy(self.runner(), function=INSTALL.rollback, workrelay_dir=str(repo.work))
+        self.assertEqual(code, 0, err)
+        self.assertEqual((self.links(), repo.head()), (("0.3.9", "0.4.0"), repo.v1))
+
     def test_same_second_backups_do_not_share_a_directory(self):
         with mock.patch.object(INSTALL.time, "strftime", return_value="20261210-000000"):
             for release in ("0.4.0", "0.3.9"):

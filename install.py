@@ -1048,36 +1048,50 @@ def backup_config(context: DeployContext, current: Path | None, previous: Path |
 
 
 def read_backup_marker(directory: Path) -> dict | None:
+    """The marker of a backup this tool made; None when there is no valid one.  Raises OSError when that cannot
+    be told (e.g. another user's 0700 backup).  Uses lstat: whether Path.is_*() raises depends on the Python version."""
     marker = directory / BACKUP_MARKER
-    if directory.is_symlink() or not directory.is_dir() or marker.is_symlink() or not marker.is_file():
-        return None
     try:
+        if not stat.S_ISDIR(directory.lstat().st_mode) or not stat.S_ISREG(marker.lstat().st_mode):
+            return None
         data = json.loads(marker.read_text(encoding="utf-8"))
-    except (OSError, ValueError):
+    except (FileNotFoundError, ValueError):
         return None
     return data if isinstance(data, dict) and isinstance(data.get("created_ns"), int) else None
 
 
-def marked_backups(context: DeployContext) -> list[tuple[dict, Path]]:
-    """Backups this tool created (marker present and valid), newest first.  Unmarked ones are never listed."""
-    if not context.backups.is_dir() or context.backups.is_symlink():
-        return []
-    found = []
-    for entry in context.backups.iterdir():
+def marked_backups(context: DeployContext) -> tuple[list[tuple[dict, Path]], list[tuple[Path, OSError]]]:
+    """Backups this tool created (marker present and valid), newest first, and the ones that could not be checked.
+    Unmarked ones are in neither list.  Never raises OSError: an unreadable backup must not stop a deploy."""
+    found, unreadable = [], []
+    try:
+        if not context.backups.is_dir() or context.backups.is_symlink():
+            return [], []
+        entries = sorted(context.backups.iterdir())
+    except OSError as error:
+        return [], [(context.backups, error)]
+    for entry in entries:
         if entry.name.startswith("deploy-"):
-            marker = read_backup_marker(entry)
+            try:
+                marker = read_backup_marker(entry)
+            except OSError as error:
+                unreadable.append((entry, error))
+                continue
             if marker is not None:
                 found.append((marker, entry))
-    return sorted(found, key=lambda item: item[0]["created_ns"], reverse=True)
+    return sorted(found, key=lambda item: item[0]["created_ns"], reverse=True), unreadable
 
 
 def prune_backups(context: DeployContext, keep: int, protect: Path) -> list[Path]:
     """Keep the newest `keep` marked backups; never touch unmarked (older, hand-made) ones.  keep <= 0: keep all.
-    One that cannot be deleted is reported and skipped: housekeeping never stops a deploy."""
+    One that cannot be read or deleted is reported and skipped: housekeeping never stops a deploy."""
     if keep <= 0:
         return []
     removed = []
-    for _, directory in marked_backups(context)[keep:]:
+    marked, unreadable = marked_backups(context)
+    for directory, error in unreadable:
+        print("deploy: could not check old backup %s for pruning: %s" % (directory.name, error), file=sys.stderr)
+    for _, directory in marked[keep:]:
         if directory == protect or directory.parent != context.backups:
             continue
         try:
@@ -2059,14 +2073,29 @@ def deployment_present(context: DeployContext) -> bool:
 
 def recorded_workrelay_head(context: DeployContext, current: str, previous: str) -> tuple[str | None, str]:
     """The workrelay HEAD from before `current` was deployed over `previous`: the newest marked backup whose
-    marker says from=previous, to=current, for the same workrelay checkout."""
+    marker says from=previous, to=current, for the same workrelay checkout.  Without one: None and the reason.
+    A backup that cannot be read and may be newer than the match is a reason too: the match could be stale."""
+    def maybe_newer(directory: Path, created_ns: int) -> bool:
+        try:
+            return directory.lstat().st_mtime_ns >= created_ns  # the marker is written last, so mtime is its age
+        except OSError:
+            return True
+
     wanted = str(context.workrelay_dir)
-    for marker, directory in marked_backups(context):
+    marked, unreadable = marked_backups(context)
+    for marker, directory in marked:
         head = marker.get("workrelay_head")
         if (marker.get("from") == previous and marker.get("to") == current and marker.get("workrelay_dir") == wanted
                 and isinstance(head, str) and GIT_SHA_RE.fullmatch(head)):
-            return head, "recorded in %s" % directory.name
-    return None, ""
+            unreadable = [item for item in unreadable if maybe_newer(item[0], marker["created_ns"])]
+            if not unreadable:
+                return head, "recorded in %s" % directory.name
+            break
+    if unreadable:
+        return None, "the workrelay HEAD from before %s replaced %s is uncertain, because these could not be read: %s" % (
+            current, previous, "; ".join("%s (%s)" % (directory.name, error) for directory, error in unreadable))
+    return None, "no deploy backup records the workrelay HEAD from before %s replaced %s (backups made by this tool carry %s)" % (
+        current, previous, BACKUP_MARKER)
 
 
 def rollback(prefix: Path, args, probe=None, runner=default_runner, sleep=time.sleep, clock=time.monotonic) -> int:
@@ -2103,9 +2132,8 @@ def rollback(prefix: Path, args, probe=None, runner=default_runner, sleep=time.s
         if not target:
             target, source = recorded_workrelay_head(context, current.name, previous.name)
         if not target:
-            print("rollback refused: no deploy backup records the workrelay HEAD from before %s replaced %s (backups made "
-                  "by this tool carry %s); pass --workrelay-ref <sha>, or omit --workrelay-dir to leave workrelay as is. "
-                  "Nothing was changed." % (current.name, previous.name, BACKUP_MARKER), file=sys.stderr)
+            print("rollback refused: %s; pass --workrelay-ref <sha>, or omit --workrelay-dir to leave workrelay as is. "
+                  "Nothing was changed." % source, file=sys.stderr)
             return DEPLOY_PREFLIGHT_EXIT
         print("rollback: workrelay %s will be checked out at %s (%s)" % (context.workrelay_dir, target, source))
         overrides.update(workrelay_ref=target, workrelay_checkout=True)

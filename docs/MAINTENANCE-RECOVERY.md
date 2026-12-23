@@ -148,8 +148,9 @@ harness-manage deploy 0.4.0 --dry-run --restart     # verify, print the plan, ch
    `.harness-deploy-backup` (written last) marks the backup as made by this tool;
    `--keep-backups N` (default 20, `0` keeps all) prunes the oldest *marked*
    backups only. Older backups without the marker (hand-made, or made before this
-   change) are never pruned. A backup that cannot be deleted is named in a warning
-   (`could not prune old backup ...`) and the deploy continues; delete it by hand.
+   change) are never pruned. A backup that cannot be read or deleted is named in a
+   warning (`could not check old backup ...` or `could not prune old backup ...`)
+   and the deploy continues; fix its permissions or delete it by hand.
    Before this step (and in `--dry-run`) deploy refuses with exit 7 when
    `workrelay-bridge.json` is not a JSON object, or when `--workrelay-dir` is not
    a git checkout with a readable HEAD; nothing is changed. It also exits 7 when
@@ -331,7 +332,8 @@ being rolled back (the newest marked backup whose marker says `from` =
 (never reset, stash or `--force`; a conflict with uncommitted changes fails the
 rollback before any restart and restores the switch). `--workrelay-ref SHA`
 overrides the recorded HEAD. With `--workrelay-dir` but no recorded HEAD and no
-`--workrelay-ref`, rollback refuses (exit 7). Without `--workrelay-dir`, workrelay
+`--workrelay-ref`, rollback refuses (exit 7); it also refuses when a backup it
+cannot read may be newer than the one that records the HEAD. Without `--workrelay-dir`, workrelay
 is not touched, and since 0.4.13 rollback (and `rollback-live.sh`) prints a warning
 on stderr that workrelay was not rolled back. So a rollback restores the exact pre-deploy harness + workrelay
 pair, instead of the old harness with the new workrelay.
