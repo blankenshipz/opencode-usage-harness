@@ -9,21 +9,24 @@
 - **Concurrent results are compressed.** Concurrent results in one process no longer skip compression with `store_busy`; they queue (at most 32).
 - **Projection digest.** Record metadata has a new `projected_digest`, the SHA-256 of the exact text given to the model.
 - **Leftover `.pending-*` directories** older than an hour are removed, at most 8 per write.
-- **Masks keep their originals (L-a).** When masking clears an already-compressed result, it copies the verified original into the mask store instead of pointing at the compression record. Evicting that record no longer changes the masked prefix after a restart. If the record is missing, fails verification or covers only one block of the result, the replaced text is saved instead. Masks made by earlier versions may still be dropped once.
+- **Masks keep their originals (L-a).** When masking clears an already-compressed result, it copies the verified original into the mask store instead of pointing at the compression record. Evicting that record no longer changes the masked prefix after a restart. If the record is missing, fails verification or covers only one block of the result, the replaced text is saved instead. A record is adopted only when its `projected_chars` (and `projected_digest`, when present) match the result text exactly; reads refuse symlinks, FIFOs and oversize files, and a symlinked store root. Masks made by earlier versions may still be dropped once.
 - **Abandoned mask-state temp files** older than an hour are pruned.
 - **Upgrade note.** A compression marker can now point to a missing original after one hour under load, rather than seven days.
 
 ### Telemetry
 
 - **Diagnostics.** New `store_eviction` and `original_read_failed` records; reads of masked originals are counted. `harness-metrics` adds `store_evictions`, `original_read_failures`, `masked_original_retrievals` and `observed_prepared`. Existing keys keep their meaning.
+- **Mask adoption.** `observation_mask_batch` adds `adopted`, `adoptedChars`, `adoptedForeignSession`, `adoptFallback` and `adoptFallbackReasons`; `harness-token-saving-report.mjs` sums `adopted` and `adoptFallback` per day.
 
 ### Tests
 
+- **Compression to masking.** New tests run the pipeline end to end and race adoption against eviction.
 - **Symlinks (L-c).** Tests cover symlinked compression records and files, and a symlinked mask store for both writing and pruning.
 
 ### Hardening
 
 - **Bounded store reads.** `metadata.json` and duplicate-snapshot reads refuse symlinks, FIFOs and oversize files. Records with such metadata are evicted first; a FIFO there used to block the writer while it held the lock.
+- **Bounded mask reads.** Mask-store metadata (4 KiB) and mask state (16 MiB) are read the same way, so a FIFO can no longer stall pruning or a session's requests.
 
 ### Documentation
 

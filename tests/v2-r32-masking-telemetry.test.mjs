@@ -204,7 +204,7 @@ test('r32 #1: the startup prune is logged, frees store space, and evicted sessio
 test('r32 #1: summary totals masking savings and 1h-TTL events per day; the CLI and daily rollup print them', () => {
   const at = (d, h) => new Date(2026, 10, d, h).toISOString();
   const records = [
-    { at: at(20, 9), event: 'observation_mask_batch', session: 's1', results: 10, charsRemoved: 400_000, tokensRemoved: 100_000 },
+    { at: at(20, 9), event: 'observation_mask_batch', session: 's1', results: 10, charsRemoved: 400_000, tokensRemoved: 100_000, adopted: 6, adoptFallback: 1 },
     { at: at(20, 10), event: 'observation_mask_batch', session: 's1', results: 5, tokensCleared: 50_000 },
     { at: at(20, 11), event: 'observation_mask_stopped', session: 's2', reason: 'store_cap' },
     { at: at(20, 12), event: 'observation_mask_pruned', sessions: 2, originals: 7, freedBytes: 9000 },
@@ -220,10 +220,12 @@ test('r32 #1: summary totals masking savings and 1h-TTL events per day; the CLI 
   assert.equal(d.masking.batches, 2); assert.equal(d.masking.results, 15); assert.equal(d.masking.estTokensRemoved, 150_000);
   assert.equal(d.masking.charsRemoved, 600_000); assert.equal(d.masking.sessions, 1); assert.deepEqual(d.masking.stopped, { store_cap: 1 });
   assert.equal(d.masking.prunedSessions, 2);
+  assert.equal(d.masking.adopted, 6); assert.equal(d.masking.adoptFallback, 1);
   assert.equal(d.parentTtl.applied, 1); assert.equal(d.parentTtl.breakerTrips, 1); assert.equal(d.parentTtl.fallbacks, 1);
   assert.deepEqual(s['2026-11-21'].parentTtl.unsupported, { after_subscription_adapter: 1 });
   assert.deepEqual(s['2026-11-21'].auth.recoveries, { retried: 1 });
   assert.match(formatTokenSaving(s), /2 batches, 15 results, ~150000 tokens/);
+  assert.match(formatTokenSaving(s), /originals adopted 6, fallback 1/);
 
   const state = fs.mkdtempSync(path.join(os.tmpdir(), 'ts-report-'));
   fs.mkdirSync(path.join(state, 'telemetry'));
