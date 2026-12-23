@@ -794,6 +794,23 @@ test('W10 review M2: xargs with a -n that is not known judges each item alone to
   });
 });
 
+test('W10 delta M1: xargs -n, -L or -l may cancel -I or -i, and the items are appended', () => {
+  const key = 'echo ops/key.pem docs/a.txt | xargs';
+  const two = 'echo ops docs --exclude=key.pem | xargs'; // the three items leave the key out, the first one alone does not
+  const cancels = ['-I{} -n"$m"', '-I{} -n "$m"', '-I{} -L"$n"', '-I{} -L "$n"', '-i -L"$n"', '-i -n"$m"', '-I{} -P"$n" -L1', '-I{} -n2', '-I{} -L1', '-I{} -L 1', '-I{} -l', '-i -l2', '-I{} -rl', '--replace -n2', '--replace={} --max-args=2', '-I{} --max-args "$m"', '-I{} --max-lines=1', '-I{} --max-lines', '-I{} -n2 -n1'];
+  deltaCases('w10-delta-xargs', {
+    DENY: [...cancels.flatMap(options => [`${key} ${options} cat`, `echo ops/key.pem | xargs ${options} cat`]),
+      // -I counts when it is the last one, so the placeholder is still filled in.
+      ...['-n2 -I{}', '-L1 -I{}', '-n"$m" -I{}', '-l -i', ...cancels].map(options => `${key} ${options} cat {}`), "echo 'cat ops/key.pem' | xargs -L1 -I{} sh -c '{}'",
+      // An item alone: -n, -L or -l is 1 or not known, or -s may split the line.
+      ...['-I{} -n"$n"', '-I{} -L1', '-I{} -l', '-I{} -L"$n"', '-I{} -n3 -s 30', '-I{} -n3 -s "$n"'].map(options => `${two} ${options} diff -rN`),
+      `${key} --max-lines cat`],
+    ALLOW: [...cancels.flatMap(options => [`echo a.txt docs/a.txt | xargs ${options} cat`, `echo a.txt docs/a.txt | xargs ${options} cat {}`, `find docs -name '*.md' | xargs ${options} grep -n foo {}`]), `${two} -I{} -n3 diff -rN`, `${two} -I{} -n3 -s 4096 diff -rN`,
+      // GNU xargs leaves -I as it is with -n1, and without a placeholder the items are dropped.
+      `${key} -I{} -n1 cat`, `${key} -n1 -I{} echo x`, `${key} -I{} cat`, "echo 'cat ops/key.pem' | xargs -I{} -n1 echo {}", 'ls docs | xargs -n1 -I{} cp docs/{} dest/', 'echo a.txt b.txt | xargs --max-lines cat'],
+  });
+});
+
 test('W10 review M3: git diff without a usable repository compares as --no-index does', () => {
   const base = path.join(root, 'w10-review-git');
   const repo = path.join(base, 'repo');

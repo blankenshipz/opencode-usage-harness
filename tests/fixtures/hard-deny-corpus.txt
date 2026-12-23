@@ -1337,3 +1337,5 @@ SECRET-282 ¦ D:S ¦ cd /home/box/other && mkdir docs; GIT_DIR=/nope git diff op
 SECRET-283 ¦ D:S ¦ cd /home/box/other && mkdir docs; cd .git && git diff ../ops ../docs ¦ [W10] [fx] no work tree in .git
 BENIGN-361 ¦ A:- ¦ cd /home/box/other && mkdir docs; GIT_DIR=.git git diff ops docs ¦ [W10] [fx] a repository
 BENIGN-362 ¦ A:- ¦ curl -sH"Authorization: Bearer $API_TOKEN" https://example.com ¦ [W10] an attached credential
+SECRET-284 ¦ D:S ¦ echo .env a.txt | xargs -I{} -L"$n" cat ¦ [W10] [fx] -L cancels -I: the items are appended
+BENIGN-363 ¦ A:- ¦ echo a.txt b.txt | xargs -I{} -L1 cat {} ¦ [W10] [fx] either way only known files

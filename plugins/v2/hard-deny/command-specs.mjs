@@ -588,6 +588,8 @@ function xargs(args, call) {
     const attached = /^-([ile])(.*)$/.exec(text ?? '');
     if (attached) { if (attached[1] === 'i') token = attached[2] || '{}'; if (attached[1] === 'l') lines = true; continue; }
     if (text === '--replace') { token = '{}'; continue; }
+    // Without `=` it takes no value: the next word is the command, but BSD xargs reads a number there.
+    if (text !== null && resolveLong(text, [...XARGS.long, ...XARGS.flags]) === '--max-lines' && !/^\d+$/.test(textOf(args[i + 1]) ?? '')) { lines = true; continue; }
     if (text === null && args[i].kind === 'prefix') {
       // `-n"$n"`: only the value is not known, and more options may follow. What `-i"$x"`, -l, -e and -E do is not.
       if (/^-[0rtpxo]*[ileE]/.test(args[i].prefix)) return [{ text: Unknown() }];
@@ -604,19 +606,25 @@ function xargs(args, call) {
   const known = !hasOpt(parsed, '-a', '--arg-file') && !delimiter.some(value => !['\\n', '\n', '\\0'].includes(textOf(value)));
   const items = call.items(known);
   if (!parsed.rest.length) return [];
-  const each = Number(textOf(optValues(parsed, '-n', '--max-args').at(-1)));
+  const counts = optValues(parsed, '-n', '--max-args').map(value => Number(textOf(value)));
+  lines ||= hasOpt(parsed, '-l', '-L', '--max-lines');
   // A -n that is not known may be 1: each item is judged alone, besides the line with all of them.
-  const size = token || lines || hasOpt(parsed, '-L', '--max-lines') ? 1 : each >= 1 ? Math.floor(each) : hasOpt(parsed, '-n', '--max-args') ? 1 : Infinity;
-  const build = some => ({ argv: substituteItems(parsed.rest, token, some) ?? [...parsed.rest, ...(token ? [] : some)], stdin: null });
-  // -I and -d '\n' take a whole line as one item. The words are judged as well.
+  const size = lines ? 1 : counts.at(-1) >= 1 ? Math.floor(counts.at(-1)) : counts.length ? 1 : Infinity;
   // With -0 the whole input is one item, unless it has a NUL: then it is not a known one.
   const zero = hasOpt(parsed, '-0', '--null') || delimiter.some(value => textOf(value) === '\\0');
-  const whole = [...(token || delimiter.length ? wholeLines(call, known) : []), ...(zero && known ? call.whole?.() ?? [] : [])];
+  const input = zero && known ? call.whole?.() ?? [] : [];
   // -s: a command line that is longer is split between any two items, so each item is judged alone too.
   const limits = optValues(parsed, '-s', '--max-chars');
   const limited = list => limits.length > 0 && size > 1 && !(parsed.rest.every(certain)
     && Number(textOf(limits.at(-1))) >= [...parsed.rest, ...list].reduce((sum, value) => sum + Buffer.byteLength(textOf(value) ?? '') + 1, 0));
-  return [items, ...(whole.length ? [whole] : [])].flatMap(list => [...jobs(list, build, size), ...(limited(list) ? jobs(list, build).slice(1) : [])]);
+  // -I and -d '\n' take a whole line as one item. The words are judged as well.
+  const lists = byLine => { const whole = [...(byLine ? wholeLines(call, known) : []), ...input]; return [items, ...(whole.length ? [whole] : [])]; };
+  const append = some => ({ argv: [...parsed.rest, ...some], stdin: null });
+  const appended = () => lists(delimiter.length > 0).flatMap(list => [...jobs(list, append, size), ...(limited(list) ? jobs(list, append).slice(1) : [])]);
+  if (!token) return appended();
+  const replaced = lists(true).flatMap(list => jobs(list, some => ({ argv: substituteItems(parsed.rest, token, some) ?? parsed.rest, stdin: null })));
+  // Of -I and -n, -L or -l the last one counts, and after -n, -L or -l the items are appended. Only `-n1` leaves -I as it is.
+  return lines || counts.some(count => count !== 1) ? [...replaced, ...appended()] : replaced;
 }
 /** The lines of a known input, where at least one is more than one word; else none, as they are the items already. */
 function wholeLines(call, known) {
