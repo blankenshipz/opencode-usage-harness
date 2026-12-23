@@ -119,7 +119,8 @@ harness-manage deploy 0.4.0 --dry-run --restart     # verify, print the plan, ch
    a configuration you know the release accepts. If `configure.py` then fails in step 4, the
    switch is restored (exit 5). `--dry-run --skip-validate` does not run the check either,
    because the release's `configure.py` has not been verified; the output says so. A real
-   `--skip-validate` deploy still runs it.
+   `--skip-validate` deploy still runs it, so a passing dry run of this kind does not rule
+   out exit 7 from the real deploy.
 
 1. Idle check: no pending permission asks (`opencode api GET /api/permission/request`
    per project, JSON parsed; since 0.4.5 only after `opencode service status`

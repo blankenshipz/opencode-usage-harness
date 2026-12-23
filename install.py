@@ -413,8 +413,9 @@ def lock_prefix(prefix: Path, wait: float | None = None, sleep=time.sleep, clock
 
 def unlock_prefix(handle) -> None:
     """Release the prefix lock.  The holder line is cleared while the lock is still held, so it can never erase
-    the next holder's; only a crash leaves one behind.  Closing releases the lock whatever failed before."""
-    with contextlib.suppress(OSError), handle:
+    the next holder's; only a crash leaves one behind.  Closing releases the lock whatever failed before.
+    A handle that is already closed is a no-op."""
+    with contextlib.suppress(OSError, ValueError), handle:
         with contextlib.suppress(OSError):
             os.ftruncate(handle.fileno(), 0)
         fcntl.flock(handle.fileno(), fcntl.LOCK_UN)
@@ -1433,7 +1434,7 @@ def configure_preflight(context: DeployContext, release: Path, runner, skip: boo
         return True, "configuration not checked: configure.py of %s has no --check" % release.name
     if not execute:
         return True, ("configuration not checked: --dry-run with --skip-validate does not run an unverified release's "
-                      "configure.py")
+                      "configure.py; the real deploy will check it")
     # default_runner returns stdout only and argparse reports on stderr.  -B: no bytecode in a release.
     code, out = runner(context.wrapped(["sh", "-c", 'exec "$@" 2>&1', "configure-check", "python3", "-B", str(script),
                                         "--models", str(context.models), "--state-dir", str(context.state_dir),

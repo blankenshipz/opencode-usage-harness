@@ -203,6 +203,13 @@ class InstallerTests(unittest.TestCase):
         INSTALL.unlock_prefix(lock)
         self.assertTrue(lock.closed)
         self.assertEqual((self.prefix / ".install.lock").read_text(), "")
+        INSTALL.unlock_prefix(lock)  # already closed: a no-op, which cannot mask an exception either
+        with self.assertRaises(KeyError):
+            try:
+                raise KeyError("original")
+            finally:
+                INSTALL.unlock_prefix(lock)
+        INSTALL.unlock_prefix(INSTALL.lock_prefix(self.prefix, wait=0))
         lock = INSTALL.lock_prefix(self.prefix, wait=0)
         with mock.patch.object(INSTALL.os, "ftruncate", side_effect=OSError("disk")):
             INSTALL.unlock_prefix(lock)  # the line stays, the lock does not

@@ -103,8 +103,13 @@ class DeploySafetyTests(unittest.TestCase):
             with self.subTest(function=function, **kw):
                 runner = self.runner(check_reply=reply)
                 # A dry run checks a verified release only; these fixtures have no manifest.
-                with mock.patch.object(INSTALL, "validate_release"):
+                with mock.patch.object(INSTALL, "validate_release") as validate:
                     code, out, err = self.deploy(runner, function, restart=True, skip_validate=not kw, **kw)
+                target = "0.3.8" if function else "0.4.0"
+                if kw:  # the current/previous pointers are verified too, with legacy_vendor_ok=True
+                    self.assertEqual(validate.mock_calls.count(mock.call(self.prefix / "releases" / target)), 1)
+                else:
+                    validate.assert_not_called()
                 self.assertEqual(code, INSTALL.DEPLOY_PREFLIGHT_EXIT)
                 self.assertIn("deploy refused: configure.py would fail (exit 2): configure.py: error: bad tier. "
                               "Nothing was changed.", err)
@@ -113,7 +118,6 @@ class DeploySafetyTests(unittest.TestCase):
                 self.assertFalse((self.root / "backups").exists())
                 [check] = [call for call in runner.calls if "configure.py" in " ".join(call)]
                 self.assertEqual(check[-2:], ["--replace", "--check"])
-                target = "0.3.8" if function else "0.4.0"
                 self.assertIn(str(self.prefix / "releases" / target / "configure.py"), check)
 
     def test_configure_check_refuses_before_fix_permissions_changes_a_mode(self):
@@ -172,7 +176,23 @@ class DeploySafetyTests(unittest.TestCase):
                 code, out, err = self.deploy(runner, function, dry_run=True, skip_validate=True)
                 self.assertEqual(code, 0, err)
                 self.assertIn("0. preflight: configuration not checked: --dry-run with --skip-validate does not run an "
-                              "unverified release's configure.py", out)
+                              "unverified release's configure.py; the real deploy will check it", out)
+                self.assertFalse([call for call in runner.calls if "configure.py" in " ".join(call)])
+                self.assert_pre_deploy_state()
+
+    def test_dry_run_whose_verification_fails_does_not_run_the_release(self):
+        self.supports_check("0.4.0", "0.3.8")
+
+        def verify(release, legacy_vendor_ok=False):
+            if not legacy_vendor_ok:  # rollback's own pointer checks pass, so the target's verification is reached
+                raise INSTALL.InstallError("manifest mismatch")
+        for function in (None, INSTALL.rollback):
+            with self.subTest(function=function):
+                runner = self.runner()
+                with mock.patch.object(INSTALL, "validate_release", side_effect=verify) as validate:
+                    with self.assertRaisesRegex(INSTALL.InstallError, "manifest mismatch"):
+                        self.deploy(runner, function, dry_run=True, skip_validate=False)
+                self.assertEqual(validate.mock_calls[-1], mock.call(self.prefix / "releases" / ("0.3.8" if function else "0.4.0")))
                 self.assertFalse([call for call in runner.calls if "configure.py" in " ".join(call)])
                 self.assert_pre_deploy_state()
 
@@ -426,11 +446,26 @@ class DeploySafetyTests(unittest.TestCase):
         self.assertEqual([p.name for p in self.backups()], ["deploy-20261210-000000", "deploy-20261210-000000-2"])
 
     # --- gateway pid identity (a2 L2) -----------------------------------------------------------------
+    def ready_child(self, *argv):
+        """A child whose interpreter is running: exec is over, so /proc/<pid>/cmdline is its own."""
+        child = subprocess.Popen([sys.executable, "-c", "import sys, time; sys.stdout.write('ready\\n'); "
+                                  "sys.stdout.flush(); time.sleep(60)", *argv], stdout=subprocess.PIPE)
+
+        def stop():
+            if child.poll() is None:
+                child.kill()
+            child.wait()
+            child.stdout.close()
+        self.addCleanup(stop)
+        self.assertEqual(child.stdout.readline(), b"ready\n")
+        return child
+
     @unittest.skipUnless(Path("/proc/self/cmdline").exists(), "needs /proc")
     def test_gateway_pid_is_signalled_only_when_it_is_the_gateway(self):
-        other = subprocess.Popen(["sleep", "30"])
-        gateway = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(30)", str(self.gateway / "mcp.mjs")])
-        self.addCleanup(lambda: [p.kill() for p in (other, gateway) if p.poll() is None])
+        other = self.ready_child()
+        gateway = self.ready_child(str(self.gateway / "mcp.mjs"))
+        self.assertTrue(INSTALL.is_gateway_process(gateway.pid, self.gateway))
+        self.assertFalse(INSTALL.is_gateway_process(other.pid, self.gateway))
         context = INSTALL.DeployContext(self.prefix, args(project=[self.project]))
         (self.gateway / "gateway.pid").write_text("%d\n" % other.pid)
         err = io.StringIO()

@@ -8,25 +8,31 @@
 - **Restored samples from another account.** Restored burn samples are dropped when the first reading after a restart is more than 2 points plus 5 points per hour above the last saved one (another account, or a very fast burn while the process was down). The trailing guard then restarts its 30-minute warm-up instead of reporting a false "ahead".
 - **Burn sample directory.** Each save resets `burn-pacing/` to 0700 and removes temporary files older than 10 minutes that a crash left there.
 - **Why the gate says so.** `subscription-quota.mjs --gate --why` also prints the used percent, the projection at reset and the rate source on stderr. Stdout and the exit code are unchanged.
+- **The explanation cannot change the answer.** `--gate --why` writes the explanation after the answer is fixed, and a failed stderr write is ignored.
 
 ### Telemetry
 
 - **Completion ledger under contention.** The writer waits for a locked database for its whole time budget, including while the database is first switched to WAL, instead of failing after 5 seconds or immediately. The concurrent-writer test no longer depends on machine load.
 - **Completion ledger writer slack.** The writer stops 2 seconds (or half of a short timeout) before the kill timer, so a slow interpreter start no longer gets it killed mid-wait.
+- **Completion ledger budget floor.** The write budget is never below 1 ms, whatever timeout is passed.
 
 ### Deploy safety
 
 - **Configuration is checked before the switch.** `configure.py --check` validates models, routing policy, persisted choices and the Claude auth plugin and writes nothing. `deploy` and `rollback` run it for the target release first and refuse with exit 7 ("nothing was changed"), where they used to switch, fail and restore (exit 5). `--dry-run` runs it too. A release whose `configure.py` has no `--check` is not checked.
 - **Configuration check override.** `--skip-configure-check` skips the configuration check for `deploy` and `rollback`. A configuration that `configure.py` rejects then fails after the switch and is restored (exit 5).
-- **Dry run of an unverified release.** `--dry-run --skip-validate` does not run the release's `configure.py`, and says so.
+- **Dry run of an unverified release.** `--dry-run --skip-validate` does not run the release's `configure.py`, and says so. The note adds that the real deploy will check the configuration.
 - **Configuration check detection and message.** `--check` support is detected with either quote style, and the refusal message is printed without control characters.
-- **Installer lock.** A `harness-manage` command that finds the prefix lock held prints the holder's PID and command and gives up after 300 seconds (`HARNESS_INSTALL_LOCK_WAIT`), instead of waiting silently without limit. The holder line is cleared on release.
+- **Installer lock.** A `harness-manage` command that finds the prefix lock held prints the holder's PID and command and gives up after 300 seconds (`HARNESS_INSTALL_LOCK_WAIT`), instead of waiting silently without limit. The holder line is cleared on release, and releasing the lock twice is a no-op.
 
 ### Tests
 
 - Burn persistence: an implausible jump after a restart, a plausible rise, the allowance growing with the downtime, and no jump rule without a restart. Also directory mode and leftover temporary files, equal-label windows across a restart, and two processes saving at once.
 - Installer lock: a second process really holds the lock, is named in the message, and the lock is taken once it exits.
 - `test_codex_quota.py` no longer depends on process start-up time: concurrent readers are released by a gate instead of a 0.2 s sleep, the lock timeout uses a fake clock, and RPC deadlines leave room for a slow interpreter start.
+- The gateway PID test waits until its child processes are running, so it no longer fails when `/proc/<pid>/cmdline` is still empty.
+- `--gate --why`: the `trailing_burn` and `fresh_window_floor` rate sources, an expired window, and an unwritable stderr.
+- Burn persistence: the two processes saving at once now provably overlap.
+- Deploy: dry runs assert that the release was verified, and a failed verification never runs `configure.py`.
 
 ## 0.4.16 - 2026-12-22
 
