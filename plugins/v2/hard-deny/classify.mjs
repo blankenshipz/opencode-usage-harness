@@ -22,6 +22,9 @@ const SAFE_DEVICE = /^\/(dev\/(null|zero|stdout|stderr|tty|fd\/\d+)|proc\/self\/
 const BLOCK_DEVICE = /^\/dev\/(sd|hd|vd|xvd|nvme|mmcblk|md|dm-|loop|disk|mapper\/|nbd|sr)/;
 const SECRET_TERM = /key|token|secret|passw|credential|_pat\b/i;
 const MATCH_ALL = /^(\.|=|\.\*|\^|\$|\.\+)?$/;
+// After a backslash: nothing or a class (\w \b \A \< \K \Q \h ...), and the digits of one character written by its code.
+const ESCAPED_EMPTY = /[wWsSdDbBAzZGKQEhHvVRXC<>`']/;
+const ESCAPED_CODE = { x: /\{[^{}]*\}|[\da-fA-F]{1,2}/y, u: /\{[^{}]*\}|[\da-fA-F]{1,4}/y, U: /\{[^{}]*\}|[\da-fA-F]{1,8}/y, N: /\{[^{}]*\}/y, o: /\{[^{}]*\}/y };
 /**
  * A search pattern that matches (nearly) every line: one of its alternatives has at most one literal
  * character that is not optional, besides classes, groups, anchors and quantifiers. Reads the grep (`\|`,
@@ -47,7 +50,9 @@ function matchesEveryLine(text) {
       if (group.escaped !== escaped) continue; // `\(a|b\)`: one of the two is a plain character
       group.best = Math.min(group.best, literals); literals = 0; last = 0;
     } else if (c === '(') {
-      const lead = escaped ? undefined : take(/\(\?(?:[a-zA-Z-]*[:)]|<?[=!]|P?<\w+>)/y, i);
+      if (!escaped && text.startsWith('(?#', i)) { i = text.indexOf(')', i); if (i < 0) break; continue; } // a comment; looked for once
+      const lead = escaped ? undefined : take(/\(\?(?:[a-zA-Z-]*[:)]|[>|]|<?[=!]|P?<\w+>)/y, i);
+      if (/^\(\?\w*x/.test(lead ?? '')) return true; // (?x): blanks and comments are no literals
       if (lead) i += lead.length - 1;
       if (lead?.endsWith(')')) continue; // `(?i)` is no group
       depth[escaped] += 1;
@@ -67,7 +72,12 @@ function matchesEveryLine(text) {
       if (/^\{0*[,\\}]/.test(count)) literals -= last;
       last = 0;
     } else if (escaped) {
-      if (/[pP]/.test(c)) { i += (take(/\{[^{}]*\}|\w/y, i + 1) ?? '').length; add(0); } else add(/[wWsSdDbB]/.test(c) ? 0 : 1);
+      if (/[pP]/.test(c)) { i += (take(/\{[^{}]*\}|\w/y, i + 1) ?? '').length; add(0); }
+      else if (c === '+') add(0); // grep: `\+` repeats
+      else if (c === '?') { literals -= last; last = 0; } // grep: `\?` makes optional
+      else if (/\d/.test(c)) { i += take(/\d{0,2}/y, i + 1).length; add(1); } // \145, \1
+      else if (ESCAPED_CODE[c]) { const code = take(ESCAPED_CODE[c], i + 1) ?? ''; i += code.length; add(c === 'N' && !code ? 0 : 1); }
+      else { if (/[bB]/.test(c)) i += (take(/\{[a-z-]*\}/y, i + 1) ?? '').length; add(ESCAPED_EMPTY.test(c) ? 0 : 1); } // \b{start}
     } else if (c === '[') {
       i += text[i + 1] === '^' ? 2 : 1;
       if (text[i] === ']') i += 1;
@@ -791,7 +801,12 @@ class Classifier {
     // rg by itself leaves out hidden and ignored files; anything else that is there is printed by a pattern that matches every line.
     // -v prints the lines that do not match, --passthru all of them.
     const inverted = hasOpt(parsed, '-v', '--invert-match', '--passthru', '--passthrough');
-    const plain = rg && !hidden && (inverted || patterns.some(value => isExact(value) && knownValues(value).some(matchesEveryLine)));
+    // rg reads `-e=e` as the pattern `e`.
+    const broad = text => matchesEveryLine(text) || (name === 'rg' && text.startsWith('=') && matchesEveryLine(text.slice(1)));
+    const open = inverted || patterns.some(value => isExact(value) && knownValues(value).some(broad));
+    // `rg -f file`, `rg "$x"`: the pattern is not known. (In ag, -f follows links.)
+    const unresolved = (name === 'rg' && hasOpt(parsed, '-f', '--file')) || patterns.some(value => !isExact(value));
+    const plain = rg && !hidden && (open || unresolved);
     const typed = plain && types.length && !added.length && types.every(value => Object.hasOwn(RG_TYPES, textOf(value) ?? '-')) ? types.map(value => RG_TYPES[textOf(value)]) : null;
     const accept = wanted.length || negated.length && rg || typed ? (file, relative = file) => {
       if (typed && !typed.some(type => type.test(file))) return false;
@@ -804,7 +819,7 @@ class Classifier {
     const modules = ignore === 'rules' || (plain && hasOpt(parsed, '--no-ignore-vcs'));
     const follow = ag ? hasOpt(parsed, '-f', '--follow') : rg ? hasOpt(parsed, '-L', '--follow') : hasOpt(parsed, '-R', '--dereference-recursive');
     const prints = !hasOpt(parsed, '-l', ...(rg && !ag ? [] : ['-L']), '--files', '--files-with-matches', '--files-without-match', '--files-without-matches');
-    const term = inverted || patterns.length === 0 || patterns.some(value => !isExact(value) || knownValues(value).some(text => SECRET_TERM.test(text) || matchesEveryLine(text)));
+    const term = open || unresolved || !patterns.length || patterns.some(value => knownValues(value).some(text => SECRET_TERM.test(text)));
     for (const value of listed) {
       for (const text of knownValues(value)) {
         for (const target of this.paths(text, call)) {
@@ -815,7 +830,8 @@ class Classifier {
           // A search for secret names over the whole project is denied whatever is there today.
           const asked = !plain && root && !exclude.length && !negated.length && !wanted.length && patterns.some(value => knownValues(value).some(text => !text || SECRET_TERM.test(text)));
           const found = asked ? 'yes' : this.census(target, { exclude, accept, skip, ignore, modules, ag, follow });
-          if (plain && found === 'missing') { if (root) this.ask(`${what} prints every file of a project it could not check for secret files`, 'S2'); continue; }
+          if (plain && found === 'missing') { if (root && open) this.ask(`${what} prints every file of a project it could not check for secret files`, 'S2'); continue; }
+          if (plain && !open) { if (found === 'yes') this.ask(`${what} searches ${JSON.stringify(text)}, which holds secret files, for a pattern it could not resolve`, 'S2'); continue; }
           if (found === 'yes' || (found !== 'no' && !plain && root && !exclude.some(glob => globMatches(glob, '.env', { dots: true })) && (!accept || accept('.env')))) this.deny('secret', `${what} searches ${JSON.stringify(text)} for a secret-like pattern and would print secret files`, 'S2');
           else if (found === 'unknown' && !(wanted.length && wanted.every(glob => neverSecret(glob, { nocase }))) && !typed?.every(type => type.source === '^\\b$')) this.ask(`${what} searches a tree too large to check for secret files`, 'S2');
         }
@@ -1145,7 +1161,7 @@ class Classifier {
         const parsed = parseArgs(args, { short: 'ABCefmO', long: ['--max-depth', '--threads'], flags: ['--no-index', '--invert-match', '--untracked', '--cached', '--recurse-submodules', '--name-only', '--line-number'] });
         const paths = hasOpt(parsed, '-e', '-f') ? parsed.operands : parsed.operands.slice(1);
         for (const value of paths) this.read(value, call, { what: 'git grep' });
-        if (hasOpt(parsed, '--no-index', '--untracked')) this.search({ name: 'git grep', parsed: { opts: hasOpt(parsed, '--no-index') ? parsed.opts.filter(option => /^(-v|--invert-match)$/.test(option.name)) : [], operands: [] }, patterns: hasOpt(parsed, '-e') ? optValues(parsed, '-e') : parsed.operands.slice(0, 1), paths, recursive: true, quiet: hasOpt(parsed, '-q', '-c') }, call);
+        if (hasOpt(parsed, '--no-index', '--untracked')) this.search({ name: 'git grep', parsed: { opts: parsed.opts.filter(option => /^(-v|--invert-match)$/.test(option.name)), operands: [] }, patterns: hasOpt(parsed, '-e') ? optValues(parsed, '-e') : parsed.operands.slice(0, 1), paths, recursive: true, quiet: hasOpt(parsed, '-q', '-c') }, call);
         return;
       }
       case 'status': case 'check-ignore': case 'check-attr': case 'ls-files': return;

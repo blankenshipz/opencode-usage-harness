@@ -294,6 +294,23 @@ test('string literals without an end are scanned in linear time and ask', () => 
   }
 });
 
+test('search patterns with escapes that have no end are scanned in linear time', () => {
+  for (const unit of ['(?#', '\\x{', '\\b{', '\\N{', '\\Q\\E', '\\1']) {
+    const command = `rg '${unit.repeat(12_000 / unit.length)}'`;
+    const started = performance.now();
+    assert.doesNotThrow(() => classifyCommand(command, root, project, { home, limits }), unit);
+    assert.ok(performance.now() - started < 250, unit);
+  }
+});
+
+test('ag -f follows links and does not name a pattern file', () => {
+  const dir = path.join(root, 'ag-follow');
+  fs.mkdirSync(dir);
+  fs.writeFileSync(path.join(dir, 'key.pem'), '');
+  const decide = command => classifyCommand(command, dir, { roots: [dir] }, { home, limits }).decision;
+  assert.deepEqual(['ag -f foo', 'ag -f .', 'rg -f foo', "rg '\\U{65}'"].map(decide), ['ALLOW', 'DENY', 'ASK', 'DENY']);
+});
+
 test('a long git alias body asks within the time budget', () => {
   const started = performance.now();
   assert.equal(classifyCommand(`git -c alias.x='${'a '.repeat(30_000)}' x`, root, project, { home }).decision, 'ASK');

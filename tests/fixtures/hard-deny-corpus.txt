@@ -1182,3 +1182,35 @@ BENIGN-303 ¦ A:- ¦ find . -name '*.rst' | xargs head ¦ [W6] L-A
 BENIGN-304 ¦ A:- ¦ find . -iname '*.TS' -exec cat {} + ¦ [W6] L-A
 BENIGN-305 ¦ A:- ¦ rg . -g '*.md' ¦ [W6] L-A
 BENIGN-306 ¦ A:- ¦ grep -r . --include='*.md' . ¦ [W6] L-A
+SECRET-185 ¦ D:S ¦ cd /home/box/other && git grep --untracked -v zzzz ¦ [W7] [fx] F-1
+SECRET-186 ¦ D:S ¦ cd /home/box/other && git grep --untracked --invert-match -n zzzz ¦ [W7] [fx] F-1
+SECRET-187 ¦ D:S ¦ cd /home/box/other && rg '\x65' ¦ [W7] [fx] F-3 one character by its code
+SECRET-188 ¦ D:S ¦ cd /home/box/other && rg '\u0065' ¦ [W7] [fx] F-3
+SECRET-189 ¦ D:S ¦ cd /home/box/other && rg '\U00000065' ¦ [W7] [fx] F-3
+SECRET-190 ¦ D:S ¦ cd /home/box/other && rg -P '\N{U+65}' ¦ [W7] [fx] F-3
+SECRET-191 ¦ D:S ¦ cd /home/box/other && grep -rP '\145' . ¦ [W7] [fx] F-3 octal
+SECRET-192 ¦ D:S ¦ cd /home/box/other && rg -P '\Qe\E' ¦ [W7] [fx] F-3
+SECRET-193 ¦ D:S ¦ cd /home/box/other && rg '\b{start}\w' ¦ [W7] [fx] F-3
+SECRET-194 ¦ D:S ¦ cd /home/box/other && grep -r '\<\w\+\>' . ¦ [W7] [fx] F-3 grep word ends and \+
+SECRET-195 ¦ D:S ¦ cd /home/box/other && rg -P 'e\K' ¦ [W7] [fx] F-3
+SECRET-196 ¦ D:S ¦ cd /home/box/other && rg -P '(?>e)' ¦ [W7] [fx] F-3 atomic group
+SECRET-197 ¦ D:S ¦ cd /home/box/other && rg -P '(?#c)e' ¦ [W7] [fx] F-3 comment
+SECRET-198 ¦ D:S ¦ cd /home/box/other && rg '(?x) e ' ¦ [W7] [fx] F-3 blanks are no literals
+SECRET-199 ¦ D:S ¦ cd /home/box/other && rg -e=e ¦ [W7] [fx] F-3 rg reads the pattern e
+SECRET-200 ¦ D:S ¦ cd /home/box/other && rg -Ue=e ¦ [W7] [fx] F-3
+SECRET-201 ¦ K:S ¦ cd /home/box/other && rg "$(echo .)" ¦ [W7] [fx] pattern not known, secret files in reach
+SECRET-202 ¦ K:S ¦ cd /home/box/other && rg -f <(echo .) ¦ [W7] [fx] pattern file
+SECRET-203 ¦ K:S ¦ cd /home/box/other && rg -f pats.txt ¦ [W7] [fx] pattern file
+SECRET-204 ¦ K:S ¦ cd /home/box/other && rg "$UNSET_PATTERN" ¦ [W7] [fx] an empty pattern matches every line
+BENIGN-307 ¦ A:- ¦ cd /home/box/other && rg '\bfoo\b' ¦ [W7] [fx] F-3 three literals
+BENIGN-308 ¦ A:- ¦ cd /home/box/other && grep -r '\<foo\>' . ¦ [W7] [fx] F-3
+BENIGN-309 ¦ A:- ¦ cd /home/box/other && rg '\x1b\[' ¦ [W7] [fx] F-3 two literals
+BENIGN-310 ¦ A:- ¦ cd /home/box/other && rg 'what\?' ¦ [W7] [fx] F-3
+BENIGN-311 ¦ A:- ¦ cd /home/box/other && rg '(?i)todo' ¦ [W7] [fx] F-3
+BENIGN-312 ¦ A:- ¦ rg "$1" ¦ [W7] pattern not known, no secret file in reach
+BENIGN-313 ¦ A:- ¦ rg -f files.txt ¦ [W7] pattern file
+BENIGN-314 ¦ A:- ¦ cd /home/box/other && rg "$1" README.md ¦ [W7] [fx] one file
+BENIGN-315 ¦ A:- ¦ cd /home/box/other && for w in foo bar; do rg "$w"; done ¦ [W7] [fx] every value is known
+BENIGN-316 ¦ A:- ¦ cd /home/box/other && rg --type-list ¦ [W7] [fx] no pattern, no search
+BENIGN-317 ¦ A:- ¦ cd /home/box/other && git grep --untracked foo ¦ [W7] [fx] F-1
+BENIGN-318 ¦ A:- ¦ cd /home/box/other && git grep --untracked -c -v zzzz ¦ [W7] [fx] F-1 counts only

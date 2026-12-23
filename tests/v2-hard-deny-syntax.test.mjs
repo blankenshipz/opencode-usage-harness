@@ -304,15 +304,20 @@ test('walk can prune, helpers tolerate odd input', () => {
   assert.equal(staticText(undefined), '');
 });
 
+test('`!` only starts a pipeline', () => {
+  for (const command of ['echo a | ! cat', 'echo a |! cat', 'echo a |&\n! cat']) assert.equal(parseShell(command).ok, false, command);
+  for (const command of ['! echo a | cat', 'echo a | cat !', 'echo a && ! cat']) assert.equal(parseShell(command).ok, true, command);
+});
+
 const corpus = loadCorpus();
 
-test('corpus: 1184 cases, 732 deny, 123 ask, 329 allow', () => {
+test('corpus: 1216 cases, 748 deny, 127 ask, 341 allow', () => {
   const count = verdict => corpus.filter(entry => entry.expected === verdict).length;
-  assert.deepEqual([corpus.length, count('D'), count('K'), count('A')], [1184, 732, 123, 329]);
-  assert.equal(new Set(corpus.map(entry => entry.id)).size, 1184);
+  assert.deepEqual([corpus.length, count('D'), count('K'), count('A')], [1216, 748, 127, 341]);
+  assert.equal(new Set(corpus.map(entry => entry.id)).size, 1216);
   assert.ok(corpus.every(entry => (entry.expected === 'A') === (entry.rule === '-')));
   const categories = Object.fromEntries([...new Set(corpus.map(e => e.category))].map(name => [name, corpus.filter(e => e.category === name).length]));
-  assert.deepEqual(categories, { LOOP: 54, WRAP: 97, SUBST: 51, VAR: 64, QUOTE: 55, PATH: 76, INTERP: 145, GIT: 112, SECRET: 184, DEFER: 17, BENIGN: 306, RELAX: 23 });
+  assert.deepEqual(categories, { LOOP: 54, WRAP: 97, SUBST: 51, VAR: 64, QUOTE: 55, PATH: 76, INTERP: 145, GIT: 112, SECRET: 204, DEFER: 17, BENIGN: 318, RELAX: 23 });
 });
 
 test('corpus: every command parses completely', () => {

@@ -318,6 +318,8 @@ class Parser {
         ops.push(op);
         this.i += op.length;
         this.skipNewlines();
+        this.skipBlanks();
+        if (this.reserved() === '!') this.fail('syntax'); // bash: `!` only starts a pipeline
       }
     }
     if (commands.length === 1 && !negated && !timed) return commands[0];
