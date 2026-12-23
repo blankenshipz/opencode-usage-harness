@@ -1543,9 +1543,11 @@ class Classifier {
     if (call.container || call.remote) return;
     // --bare takes the current directory only when there is no GIT_DIR, so one that may be left is judged as well.
     const left = assumed ? maybe.gitDir : null;
+    // What `unset` may have left is one reading only: the directories that are known are judged too.
+    const doubts = [maybe.workTree, maybe.gitDir];
     const dirs = [];
     for (const value of [workTree ?? maybe.workTree, gitDir ?? maybe.gitDir, workTree ? null : call.cwd, left].filter(Boolean)) {
-      if (!isExact(value)) { this.ask(`${what} runs in a directory it could not resolve`, 'X2'); if (!value.placeholder && value !== left) return; }
+      if (!isExact(value)) { this.ask(`${what} runs in a directory it could not resolve`, 'X2'); if (!value.placeholder && !doubts.includes(value)) return; }
       dirs.push(...knownValues(value).flatMap(text => this.paths(text, call)));
     }
     for (const dir of dirs) {

@@ -920,6 +920,24 @@ test('W11 delta M1, L5: shell aliases and child shells keep a GIT_DIR or GIT_WOR
     `${left('GIT_DIR')}git -c alias.x='!git status' x`, `${left('GIT_DIR')}bash -c 'git log -1'`]);
 });
 
+test('W11 delta 2 M1: a GIT_DIR or GIT_WORK_TREE that unset may have left does not hide an outside repository', () => {
+  const { repo, expect } = gitCases('w11-delta2-outside');
+  const outside = '/home/box/other-proj';
+  const runners = [body => `awk 'BEGIN{system("${body}")}'`, body => `awk 'BEGIN{print "" | "${body}"}'`, body => `bash -c '${body}'`, body => `sh -c "bash -c '${body}'"`, body => `python3 -c 'import os; os.system("${body}")'`, body => `git -c alias.x='!${body}' x`, body => body];
+  const verbs = ['reset --hard', 'clean -fdx', 'checkout -- .', 'stash clear'];
+  for (const unset of ['unset GIT_DIR', 'unset GIT_WORK_TREE', 'unset GIT_DIR GIT_WORK_TREE', 'readonly GIT_DIR=.git; unset GIT_DIR']) for (const run of runners) {
+    expect('DENY', 'repo', verbs.flatMap(verb => [`${unset}; ${run(`git -C ${outside} ${verb}`)}`, `${unset}; ${run(`cd ${outside} && git ${verb}`)}`]));
+  }
+  for (const run of runners) {
+    expect('DENY', 'repo', verbs.flatMap(verb => [`unset GIT_DIR; ${run(`git --work-tree=${outside} ${verb}`)}`, `unset GIT_WORK_TREE; ${run(`git --git-dir=${outside}/.git ${verb}`)}`]));
+    // What discards nothing is still allowed.
+    expect('ALLOW', 'repo', [`unset GIT_DIR; ${run('git status')}`, `unset GIT_DIR GIT_WORK_TREE; ${run(`git -C ${repo} log -1`)}`]);
+  }
+  // In the project only the doubt remains; awk keeps what is proven.
+  expect('ASK', 'repo', verbs.flatMap(verb => [`unset GIT_DIR; bash -c 'git -C docs ${verb}'`, `unset GIT_DIR; git -C docs ${verb}`]));
+  expect('ALLOW', 'repo', verbs.map(verb => `unset GIT_DIR; awk 'BEGIN{system("git -C docs ${verb}")}'`));
+});
+
 test('W11 review L1: outside the work tree, git diff takes operands from its top', () => {
   const { repo, expect } = gitCases('w11-review-tree');
   expect('DENY', 'repo', ['git --work-tree=docs diff -- ops', 'GIT_WORK_TREE=docs git diff -- ops', 'GIT_WORK_TREE=../docs git -C dest diff -- ops', `git --work-tree=docs diff -- ${repo}/docs/ops`,
