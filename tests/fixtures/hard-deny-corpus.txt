@@ -1136,3 +1136,49 @@ BENIGN-280 ¦ A:- ¦ cd /home/box/hd/link && rg . ¦ [W6] [fx] L-2 the link is n
 BENIGN-281 ¦ A:- ¦ cd /home/box/hd/link && grep -r . . ¦ [W6] [fx] L-2 the link is not followed
 BENIGN-282 ¦ A:- ¦ cd /home/box/hd/link && rg foo -L ¦ [W6] [fx] L-2
 BENIGN-283 ¦ A:- ¦ cd /home/box/hd/nmignored && rg . ¦ [W6] [fx] L-5
+SECRET-162 ¦ D:S ¦ cd /home/box/other && rgrep . . ¦ [W6] [fx] N-4
+SECRET-163 ¦ D:S ¦ cd /home/box/other && ag . ¦ [W6] [fx] L-4
+SECRET-164 ¦ D:S ¦ cd /home/box/other && ack . ¦ [W6] [fx] L-4
+SECRET-165 ¦ D:S ¦ cd /home/box/other && ugrep -r . . ¦ [W6] [fx] L-4
+SECRET-166 ¦ D:S ¦ cd /home/box/other && ug . ¦ [W6] [fx] L-4
+SECRET-167 ¦ D:S ¦ cd /home/box/other && ag -v zzzz ¦ [W6] [fx] L-4
+SECRET-168 ¦ D:S ¦ rgrep -v zzzz . ¦ [W6] [fx] N-4
+SECRET-169 ¦ D:S ¦ ack TOKEN ¦ [W6] [fx] L-4 ack does not read .gitignore
+SECRET-170 ¦ D:S ¦ ag . --hidden ¦ [W6] [fx] L-4
+SECRET-171 ¦ D:S ¦ ag -u . ¦ [W6] [fx] L-4
+SECRET-172 ¦ D:S ¦ cd /home/box/other && diff -rN . /tmp/empty ¦ [W6] [fx] N-5
+SECRET-173 ¦ D:S ¦ cd /home/box/other && diff --recursive . /tmp/empty ¦ [W6] [fx] N-5
+SECRET-174 ¦ D:S ¦ diff -r . ../backup ¦ [W6] [fx] N-5
+SECRET-175 ¦ D:S ¦ cd /home/box/hd/excl && rg . --no-ignore-exclude ¦ [W6] [fx] L-6 the exclude file is switched off
+SECRET-176 ¦ D:S ¦ cd /home/box/hd/excl && rg . --no-ignore-vcs ¦ [W6] [fx] L-6
+SECRET-177 ¦ D:S ¦ cd /home/box/hd/nested && rg . ¦ [W6] [fx] L-6 rg drops a rule with nested braces
+SECRET-178 ¦ D:S ¦ cd /home/box/hd/star && rg . ¦ [W6] [fx] L-6 rule \*.pem
+SECRET-179 ¦ D:S ¦ cd /home/box/hd/brace && ag . ¦ [W6] [fx] L-6 ag does not expand braces
+SECRET-180 ¦ D:S ¦ cd /home/box/other && rg '(a|e)' ¦ [W6] [fx] grouped alternatives
+SECRET-181 ¦ D:S ¦ cd /home/box/other && rg '\p{L}' ¦ [W6] [fx] Unicode class
+SECRET-182 ¦ D:S ¦ cd /home/box/other && rg '(foo)?' ¦ [W6] [fx] optional group
+SECRET-183 ¦ D:S ¦ git grep --no-index -v zzzz ¦ [W6] [fx] flags of git grep
+SECRET-184 ¦ D:S ¦ cd /home/box/hd/nm && rg . --no-ignore-vcs ¦ [W6] [fx] L-5
+BENIGN-284 ¦ A:- ¦ cd /home/box/other && ag foo ¦ [W6] [fx] L-4
+BENIGN-285 ¦ A:- ¦ cd /home/box/other && ack foo ¦ [W6] [fx] L-4
+BENIGN-286 ¦ A:- ¦ cd /home/box/other && rgrep foo . ¦ [W6] [fx] N-4
+BENIGN-287 ¦ A:- ¦ cd /home/box/other && ug foo ¦ [W6] [fx] L-4
+BENIGN-288 ¦ A:- ¦ cd /home/box/other && ag -g pem ¦ [W6] [fx] L-4 prints names
+BENIGN-289 ¦ A:- ¦ cd /home/box/other && ack -f ¦ [W6] [fx] L-4 prints names
+BENIGN-290 ¦ A:- ¦ cd /home/box/other && ag -l . ¦ [W6] [fx] L-4
+BENIGN-291 ¦ A:- ¦ ls | ag . ¦ [W6] [fx] L-4 reads the pipe
+BENIGN-292 ¦ A:- ¦ ag . ¦ [W6] [fx] L-4 every secret file is ignored or hidden
+BENIGN-293 ¦ A:- ¦ ack --js TOKEN ¦ [W6] [fx] L-4 source files only
+BENIGN-294 ¦ A:- ¦ cd /home/box/other && diff -rq . ../x ¦ [W6] [fx] N-5 prints names
+BENIGN-295 ¦ A:- ¦ diff -r src ../x/src ¦ [W6] [fx] N-5
+BENIGN-296 ¦ A:- ¦ diff a.txt b.txt ¦ [W6] [fx] N-5
+BENIGN-297 ¦ A:- ¦ cd /home/box/hd/excl && rg . ¦ [W6] [fx] L-6 .git/info/exclude
+BENIGN-298 ¦ A:- ¦ cd /home/box/hd/brace && rg . ¦ [W6] [fx] L-6 rule *.{pem,key}
+BENIGN-299 ¦ A:- ¦ cd /home/box/hd/esc && rg . ¦ [W6] [fx] L-6 rules key\.pem and id\_rsa
+BENIGN-300 ¦ A:- ¦ cd /home/box/other && rg '(foo|bar)' ¦ [W6] [fx] grouped alternatives
+BENIGN-301 ¦ A:- ¦ cd /home/box/other && rg '(foo)+' ¦ [W6] [fx] grouped alternatives
+BENIGN-302 ¦ A:- ¦ find . -name '*.md' -exec cat {} + ¦ [W6] L-A
+BENIGN-303 ¦ A:- ¦ find . -name '*.rst' | xargs head ¦ [W6] L-A
+BENIGN-304 ¦ A:- ¦ find . -iname '*.TS' -exec cat {} + ¦ [W6] L-A
+BENIGN-305 ¦ A:- ¦ rg . -g '*.md' ¦ [W6] L-A
+BENIGN-306 ¦ A:- ¦ grep -r . --include='*.md' . ¦ [W6] L-A

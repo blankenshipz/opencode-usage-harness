@@ -126,19 +126,46 @@ export function aboveCredentials(dir, home, options) {
  */
 export const isCodeFile = target => { const name = target.split('/').at(-1); return !name.startsWith('.') && CODE_EXTENSIONS.some(extension => name.endsWith(`.${extension}`)); };
 
-/** One line of an ignore file, or one rg -g glob -> { show, anchored, directory, parts }, or null. */
-export function ignoreRule(line) {
+/** `*.{ts,tsx}` as rg reads it -> ['*.ts', '*.tsx']; at most about 100 patterns. */
+export function expandBraces(glob) {
+  let list = [glob];
+  for (let i = 0; i < 8 && list.length < 100 && list.some(text => /\{[^{}]*\}/.test(text)); i += 1) {
+    list = list.flatMap(text => { const found = /\{([^{}]*)\}/.exec(text); return found ? found[1].split(',').map(part => text.slice(0, found.index) + part + text.slice(found.index + found[0].length)) : [text]; });
+  }
+  return list;
+}
+/**
+ * The glob of an ignore rule as globs without braces and backslashes, or null when it is not certain
+ * what rg makes of it (it drops a rule it cannot parse). `\*` becomes `[*]`.
+ */
+function plainGlobs(text) {
+  const bare = text.replace(/\\[^]/g, '');
+  if (!/[\\{}]/.test(text)) return [text];
+  if (bare.includes('\\') || /\\[\\/]/.test(text) || (bare.includes('[') && text !== bare)) return null;
+  if (!/[{}]/.test(bare)) return [text.replace(/\\([^])/g, (_, c) => (/[*?[]/.test(c) ? `[${c}]` : c))];
+  // Nested, open or empty groups, `/` in a group, and braces next to brackets or escapes are left alone.
+  if (text !== bare || bare.includes('[') || /[{}]/.test(bare.replace(/\{[^{},/]+(?:,[^{},/]+)*\}/g, ''))) return null;
+  const globs = expandBraces(text);
+  return globs.some(glob => /[{}]/.test(glob) || (glob.includes('**') && !text.includes('**'))) ? null : globs;
+}
+/**
+ * One line of an ignore file, or one rg -g glob -> [{ show, anchored, directory, parts }].
+ * literal: the tool (ag) does not read braces and backslashes as rg does.
+ */
+export function ignoreRules(line, { literal = false } = {}) {
   let text = line.replace(/\r$/, '').replace(/(?<!\\)\s+$/, '');
   // A rule with an empty component (`sub//`) matches nothing in rg.
-  if (!text || text.startsWith('#') || text.includes('//')) return null;
+  if (!text || text.startsWith('#') || text.includes('//')) return [];
   const show = text.startsWith('!');
   if (show) text = text.slice(1);
   const directory = text.endsWith('/');
   const anchored = text.replace(/\/$/, '').includes('/');
-  const parts = text.split('/').filter(Boolean);
   // `(` could start an extended shell pattern, which means something else here.
-  if (!parts.length || (!show && text.includes('('))) return null;
-  return { show, anchored, directory, parts };
+  if (!text.split('/').some(Boolean) || (!show && text.includes('('))) return [];
+  const globs = literal && /[\\{}]/.test(text) ? null : plainGlobs(text);
+  // An uncertain rule hides nothing, and an uncertain `!` rule may show everything.
+  if (!globs) return show ? [{ show, anchored: false, directory: false, parts: ['*'] }] : [];
+  return globs.map(glob => ({ show, anchored, directory, parts: glob.split('/').filter(Boolean) }));
 }
 /** `name` is relative to the directory of the ignore file. */
 export function ruleMatches({ anchored, directory, parts }, name, isDirectory) {
@@ -152,12 +179,12 @@ export function ruleMatches({ anchored, directory, parts }, name, isDirectory) {
   }
   return p === parts.length;
 }
-const IGNORE_FILES = ['.rgignore', '.ignore', '.gitignore']; // the first with a matching rule decides
-function ignoreScope(dir, parent, names) {
+const IGNORE_FILES = ['.rgignore', '.ignore', '.gitignore', '.git/info/exclude']; // the first with a matching rule decides
+function ignoreScope(dir, parent, names, ag) {
   const files = IGNORE_FILES.map(file => {
-    if (names && !names.has(file)) return [];
+    if ((names && !names.has(file.split('/')[0])) || (ag && file === '.rgignore')) return [];
     const full = path.posix.join(dir, file);
-    try { return fs.statSync(full).size > 256 * 1024 ? [] : fs.readFileSync(full, 'utf8').split('\n').map(ignoreRule).filter(Boolean).reverse(); } catch { return []; }
+    try { return fs.statSync(full).size > 256 * 1024 ? [] : fs.readFileSync(full, 'utf8').split('\n').flatMap(line => ignoreRules(line, { literal: ag })).reverse(); } catch { return []; }
   });
   return { dir, parent, files, repository: names ? names.has('.git') : fs.existsSync(path.posix.join(dir, '.git')) };
 }
@@ -178,8 +205,8 @@ function rgSkips(scope, full, isDirectory, root, quirky) {
     for (let i = 0; i < IGNORE_FILES.length; i += 1) {
       const scopes = [];
       let at = scope;
-      for (; at; at = at.parent) { scopes.push(at); if (i === 2 && at.repository) break; }
-      if (i === 2 && !at) continue; // .gitignore counts only inside a repository
+      for (; at; at = at.parent) { scopes.push(at); if (i >= 2 && at.repository) break; }
+      if (i >= 2 && !at) continue; // the files of git count only inside a repository
       for (const { dir, files } of scopes) {
         const name = ruledName(dir, full, root, quirk);
         const rule = files[i].find(candidate => ruleMatches(candidate, name, isDirectory));
@@ -211,9 +238,10 @@ export function mayReinclude(file) {
  * Look for a secret-named file on disk: 'yes' | 'no' | 'unknown' (stopped early) | 'missing'.
  * skip(relative): a directory not to enter. ignore: 'rules' leaves out what rg does by default,
  * 'hidden' only names that start with a dot and that no `!` rule re-includes.
+ * modules: node_modules is walked, as far as the ignore rules allow. ag: the ignore files are those of ag.
  * follow: symlinks are followed. One to a directory is not walked, so the answer is at best 'unknown'.
  */
-export function census(dir, { exclude = [], accept, skip, ignore, follow = false, home, maxDepth = Infinity, limits = CENSUS_LIMITS, now = () => performance.now() } = {}) {
+export function census(dir, { exclude = [], accept, skip, ignore, modules = ignore === 'rules', ag = false, follow = false, home, maxDepth = Infinity, limits = CENSUS_LIMITS, now = () => performance.now() } = {}) {
   const deadline = now() + limits.maxMs;
   let stat;
   try { stat = fs.statSync(dir); } catch { return 'missing'; }
@@ -222,7 +250,7 @@ export function census(dir, { exclude = [], accept, skip, ignore, follow = false
   if (ignore) {
     const above = [];
     for (let at = path.posix.dirname(dir); ; at = path.posix.dirname(at)) { above.unshift(at); if (at === '/') break; }
-    for (const at of dir === '/' ? [] : above) top = ignoreScope(at, top);
+    for (const at of dir === '/' ? [] : above) top = ignoreScope(at, top, null, ag);
   }
   const quirky = ruledAbove(top);
   const queue = [['', top]];
@@ -233,7 +261,7 @@ export function census(dir, { exclude = [], accept, skip, ignore, follow = false
     const [relative, parent] = queue.pop();
     let names;
     try { names = fs.readdirSync(path.posix.join(dir, relative), { withFileTypes: true }); } catch { continue; }
-    const scope = ignore ? ignoreScope(path.posix.join(dir, relative), parent, new Set(names.map(entry => entry.name))) : null;
+    const scope = ignore ? ignoreScope(path.posix.join(dir, relative), parent, new Set(names.map(entry => entry.name)), ag) : null;
     const left = (entry, name, directory) => {
       const full = path.posix.join(dir, name);
       if (ignore === 'rules') return rgSkips(scope, full, directory, dir, quirky);
@@ -249,8 +277,8 @@ export function census(dir, { exclude = [], accept, skip, ignore, follow = false
         try { linked = fs.realpathSync(path.posix.join(dir, name)); directory = fs.statSync(linked).isDirectory(); } catch { continue; } // dangling: nothing to print
       }
       if (directory) {
-        // Only the ignore rules of rg decide about node_modules; elsewhere it is never walked.
-        if (entry.name === '.git' || (entry.name === 'node_modules' && ignore !== 'rules') || depth(name) >= maxDepth || skip?.(name) || left(entry, name, true)) continue;
+        // For rg the ignore rules decide about node_modules; elsewhere it is never walked.
+        if (entry.name === '.git' || (entry.name === 'node_modules' && !modules) || depth(name) >= maxDepth || skip?.(name) || left(entry, name, true)) continue;
         if (linked) unwalked = true; else queue.push([name, scope]);
         continue;
       }
@@ -281,14 +309,15 @@ export function canMatchSecret(pattern, { nocase = false, credentialDir = false 
   return [...SECRET_NAMES, ...(credentialDir ? CRED_DIR_NAMES : [])].some(name => globMatches(pattern, name, { dots: true, nocase }))
     || (/\.\w+$/.test(pattern) && !isCodeFile(pattern) && isSecretPath(pattern.replace(/\[[^\]]+\]|[*?]/g, 'x')));
 }
-// Source and markup files, besides CODE_EXTENSIONS: a name that ends like this is not a credential.
-const SOURCE_EXTENSION = /\.(c|h|cc|cpp|hpp|rs|cs|php|css|scss|less|html|vue|svelte|pyc|snap)$/;
+// Source, markup and document files, besides CODE_EXTENSIONS: a name that ends like this is not a credential.
+const SOURCE_EXTENSION = /\.(md|markdown|mdx|rst|adoc|c|h|cc|cpp|hpp|rs|cs|php|css|scss|less|html|vue|svelte|pyc|snap)$/;
 /**
  * No file this name pattern matches can be a secret one. For trees that cannot be inspected, where
  * canMatchSecret() is not enough: `k*` matches no listed name, but it does match key.pem.
  */
-export function neverSecret(pattern) {
-  const name = pattern.split('/').at(-1);
+export function neverSecret(pattern, { nocase = false } = {}) {
+  const last = pattern.split('/').at(-1);
+  const name = nocase ? last.toLowerCase() : last;
   if (!/[*?[\\]/.test(name)) return !isSecretPath(name) && !CRED_PATH.test(name);
   const literal = /[^*?[\]\\]*$/.exec(name)[0]; // what follows the last wildcard
   return !name.startsWith('.') && (CODE_EXTENSIONS.some(extension => literal.endsWith(`.${extension}`)) || SOURCE_EXTENSION.test(literal));

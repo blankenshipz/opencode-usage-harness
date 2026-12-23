@@ -14,7 +14,7 @@ import { Lit, Prefix, Unknown, Set as SetOf, evaluateShell, globMatches, isExact
 import { AWKS, COMMAND_CONFIG, COMMAND_VARS, DATA, DISK_TOOLS, ENV_FILE_USERS, EXPANDED_VARS, INTERPRETER, METADATA, NAMES_ONLY, NETWORK, PRINTERS, USED_LONG, USED_SHORT, absorbsInput, afterLead, baseName, credentialPrinter,
   hasOpt, hiddenCommand, isInitProducer, joinWords, operandRoles, optValues, parseArgs, parseFind, peelWrapper, quote, substituteItems, textOf } from './command-specs.mjs';
 import { analyzeAwk, analyzeCode, analyzeJq, analyzeSed, onlyNamed } from './inline-code.mjs';
-import { CRED_DIRS, aboveCredentials, beginLookup, canMatchGit, canMatchSecret, census, contains, gitMetadata, ignoreRule, inCredentialDir, inside, isCodeFile, mayReinclude, neverSecret, prefixRegion, prefixSecret, protectedPath, resolvePhysical, ruleMatches, scratchRootsFor, secret, targetsSecret } from './regions.mjs';
+import { CRED_DIRS, aboveCredentials, beginLookup, canMatchGit, canMatchSecret, census, contains, expandBraces, gitMetadata, ignoreRules, inCredentialDir, inside, isCodeFile, mayReinclude, neverSecret, prefixRegion, prefixSecret, protectedPath, resolvePhysical, ruleMatches, scratchRootsFor, secret, targetsSecret } from './regions.mjs';
 
 export const CLASSIFY_LIMITS = Object.freeze({ maxMs: 250, maxDepth: 6, maxPeel: 12, maxFindings: 200 });
 const REMOTE_HOME = '/home/~remote-home';
@@ -23,39 +23,62 @@ const BLOCK_DEVICE = /^\/dev\/(sd|hd|vd|xvd|nvme|mmcblk|md|dm-|loop|disk|mapper\
 const SECRET_TERM = /key|token|secret|passw|credential|_pat\b/i;
 const MATCH_ALL = /^(\.|=|\.\*|\^|\$|\.\+)?$/;
 /**
- * A search pattern that matches (nearly) every line: one of its top-level alternatives has at most
- * one literal character besides classes, groups, anchors and quantifiers. Reads the grep (`\|`,
+ * A search pattern that matches (nearly) every line: one of its alternatives has at most one literal
+ * character that is not optional, besides classes, groups, anchors and quantifiers. Reads the grep (`\|`,
  * `\(`, `\{`) and the rg/`grep -E` spelling alike; one pass, linear in the length of the text.
  */
 function matchesEveryLine(text) {
   if (MATCH_ALL.test(text)) return true;
   const take = (pattern, at) => { pattern.lastIndex = at; return pattern.exec(text)?.[0]; };
-  let literals = 0, depth = 0, escapedDepth = 0;
+  let literals = 0; // of the alternative being read, in the innermost open group
+  let last = 0; // of them, those of the last item, which `?` or `*` makes optional
+  let open = []; // groups: { before, best, escaped, none }
+  let depth = { true: 0, false: 0 }; // open groups, by `escaped`
+  const total = () => open.reduce((sum, group) => sum + group.before, literals);
+  const add = count => { literals += count; last = count; };
   for (let i = 0; i < text.length; i += 1) {
     const escaped = text[i] === '\\' && i + 1 < text.length;
     const c = escaped ? text[i += 1] : text[i];
-    if (c === '\n' || (c === '|' && (escaped ? escapedDepth : depth) === 0)) {
-      if (literals <= 1) return true;
-      literals = 0;
-    } else if (c === '|' && !escaped) continue;
-    else if (c === '(') {
-      if (escaped) { escapedDepth += 1; continue; }
-      const lead = take(/\(\?(?:[a-zA-Z-]*[:)]|<?[=!]|P?<\w+>)/y, i);
+    if (c === '\n' || (c === '|' && !depth[escaped])) {
+      if (total() <= 1) return true;
+      literals = 0; last = 0; open = []; depth = { true: 0, false: 0 };
+    } else if (c === '|') {
+      const group = open.at(-1);
+      if (group.escaped !== escaped) continue; // `\(a|b\)`: one of the two is a plain character
+      group.best = Math.min(group.best, literals); literals = 0; last = 0;
+    } else if (c === '(') {
+      const lead = escaped ? undefined : take(/\(\?(?:[a-zA-Z-]*[:)]|<?[=!]|P?<\w+>)/y, i);
       if (lead) i += lead.length - 1;
-      if (!lead?.endsWith(')')) depth += 1; // `(?i)` is no group
-    } else if (c === ')') { if (escaped) escapedDepth = Math.max(0, escapedDepth - 1); else depth = Math.max(0, depth - 1); } else if (c === '{') {
+      if (lead?.endsWith(')')) continue; // `(?i)` is no group
+      depth[escaped] += 1;
+      open.push({ before: literals, best: Infinity, escaped, none: Boolean(lead?.endsWith('!')) });
+      literals = 0; last = 0;
+    } else if (c === ')') {
+      if (open.at(-1)?.escaped !== escaped) continue;
+      const group = open.pop();
+      depth[escaped] -= 1;
+      const least = group.none ? 0 : Math.min(group.best, literals); // `(?!x)` matches no text
+      literals = group.before; add(least);
+      if (escaped) last = 0; // `\)` may be a plain character
+    } else if (c === '{') {
       const count = take(/\{(?:\d+(?:,\d*)?|,\d+)\\?\}/y, i);
-      if (count) i += count.length - 1; else literals += 1;
-    } else if (escaped) { if (!/[wWsSdDbB]/.test(c)) literals += 1; } else if (c === '[') {
+      if (!count) { add(1); continue; }
+      i += count.length - 1;
+      if (/^\{0*[,\\}]/.test(count)) literals -= last;
+      last = 0;
+    } else if (escaped) {
+      if (/[pP]/.test(c)) { i += (take(/\{[^{}]*\}|\w/y, i + 1) ?? '').length; add(0); } else add(/[wWsSdDbB]/.test(c) ? 0 : 1);
+    } else if (c === '[') {
       i += text[i + 1] === '^' ? 2 : 1;
       if (text[i] === ']') i += 1;
       while (i < text.length && text[i] !== ']') {
         const named = text[i] === '[' && /[:.=]/.test(text[i + 1] ?? '') ? text.indexOf(`${text[i + 1]}]`, i + 2) : null; // [:alpha:]
         if (named === null) i += text[i] === '\\' ? 2 : 1; else i = named < 0 ? text.length : named + 2;
       }
-    } else if (!/[.^$*+?]/.test(c)) literals += 1;
+      add(0);
+    } else if (c === '*' || c === '?') { literals -= last; last = 0; } else add(/[.^$+]/.test(c) ? 0 : 1);
   }
-  return literals <= 1;
+  return total() <= 1;
 }
 const EVERY = '__entry__';
 // `rg -t`: the files of a type, for types that leave out secret files. Other types do not narrow the search.
@@ -66,14 +89,6 @@ const JQ = /^(jq|gojq|jaq|yq)$/;
 class Budget { constructor(reason) { this.reason = reason; } }
 const isDirectory = target => { try { return fs.statSync(target).isDirectory(); } catch { return false; } };
 const show = value => (value === undefined ? 'its input' : value.kind === 'lit' ? JSON.stringify(value.value.slice(0, 120)) : value.kind === 'prefix' ? JSON.stringify(`${value.prefix.slice(0, 80)}…`) : 'a value it could not resolve');
-/** `*.{ts,tsx}` as rg reads it -> ['*.ts', '*.tsx']; at most about 100 patterns. */
-function expandBraces(glob) {
-  let list = [glob];
-  for (let i = 0; i < 8 && list.length < 100 && list.some(text => /\{[^{}]*\}/.test(text)); i += 1) {
-    list = list.flatMap(text => { const found = /\{([^{}]*)\}/.exec(text); return found ? found[1].split(',').map(part => text.slice(0, found.index) + part + text.slice(found.index + found[0].length)) : [text]; });
-  }
-  return list;
-}
 const isUrl = text => /^[a-z][a-z0-9+.-]*:\/\//i.test(text);
 
 class Classifier {
@@ -443,7 +458,7 @@ class Classifier {
       // patterns match; the known secret names stand in for the credential directories below home.
       const found = this.census(root.p, { accept, ...(Number.isInteger(maxDepth) && { maxDepth }) });
       const possible = above && (!names || names.some(n => canMatchSecret(n.pattern, { nocase: n.nocase, credentialDir: true })));
-      const unseen = found !== 'no' && (!names || names.some(n => !neverSecret(n.pattern)));
+      const unseen = found !== 'no' && (!names || names.some(n => !neverSecret(n.pattern, n)));
       if (found === 'yes' || possible || unseen) this.ask(`${what} reads a list of files that may include secret files below ${JSON.stringify(root.text)}`, 'S3');
     }
   }
@@ -735,27 +750,33 @@ class Classifier {
       }
     }
   }
+  // ag is like rg; ack, ugrep and ug are like grep -r, but read a pipe when no path is given.
   search({ name, parsed, patterns, paths, recursive, quiet }, call) {
     if (quiet) return;
     const what = name;
+    const ag = name === 'ag';
+    const greps = /grep/.test(name);
     const listed = [...paths];
-    if (recursive && !listed.length && (/grep/.test(name) || !this.hasProgram(call))) listed.push(Lit('.'));
+    if (recursive && !listed.length && (greps && name !== 'ugrep' || !this.hasProgram(call))) listed.push(Lit('.'));
     for (const value of paths) this.read(value, call, { sink: true, what });
     if (recursive && call.remote) for (const text of listed.flatMap(knownValues)) this.remoteTree(text, what);
     if (!recursive || call.remote || call.container) return;
-    const rg = name === 'rg';
+    const rg = name === 'rg' || ag;
     const texts = values => values.flatMap(knownValues).flatMap(glob => expandBraces(glob));
     // In the order rg applies them: --iglob comes after -g.
     const globs = texts([...optValues(parsed, '-g', '--glob', '--include'), ...optValues(parsed, '--iglob')]);
     const added = texts(optValues(parsed, '--type-add').map(value => afterLead(value, /^\w+:/)).filter(Boolean));
     const types = optValues(parsed, '-t', '--type');
+    // `ack --js`: only source files.
+    const ackTypes = name === 'ack' && !hasOpt(parsed, '--type-add', '--type-set') ? [...types.map(textOf), ...parsed.opts.filter(option => !option.value).map(option => option.name.slice(2))].filter(type => type === null || Object.hasOwn(RG_TYPES, type)) : [];
+    const sourceOnly = ackTypes.length > 0 && ackTypes.every(type => type !== null && RG_TYPES[type].source === '^\\b$');
     const wanted = [...globs, ...(types.length ? added : [])].filter(glob => !glob.startsWith('!'));
     const aimed = [...wanted, ...added].find(glob => targetsSecret(glob));
     if (aimed) { this.deny('secret', `${what} searches files matching ${JSON.stringify(aimed)}, which are secret files`, 'S2'); return; }
     // In rg a -g glob wins over .gitignore and over the rule that skips hidden files.
-    const hidden = /grep/.test(name) || (rg && wanted.length > 0) || hasOpt(parsed, '-u', '-.', '--hidden', '--no-ignore', '--unrestricted');
+    const hidden = greps || name === 'ack' || name === 'ug' || (ag && hasOpt(parsed, '-U', '-a', '-t', '--skip-vcs-ignores', '--all-types', '--all-text')) || (rg && wanted.length > 0) || hasOpt(parsed, '-u', '-.', '--hidden', '--no-ignore', '--unrestricted');
     const negated = globs.filter(glob => glob.startsWith('!'));
-    const exclude = [...optValues(parsed, '--exclude', '--exclude-dir').flatMap(knownValues), ...(rg ? [] : negated.map(glob => glob.slice(1)))];
+    const exclude = [...optValues(parsed, '--exclude', '--exclude-dir', ...(ag ? ['--ignore', '--ignore-dir'] : [])).flatMap(knownValues), ...(rg ? [] : negated.map(glob => glob.slice(1)))];
     const nocase = hasOpt(parsed, '--iglob', '--glob-case-insensitive');
     const fold = text => (nocase ? text.toLowerCase() : text);
     // `src/**` holds only what is below src; that is relative to the current directory, not to an operand.
@@ -764,8 +785,8 @@ class Classifier {
     // In rg the last glob that matches decides, whether or not it starts with `!`. A `!` glob with a
     // slash is relative to the current directory, so it is only trusted when that is what is searched.
     const here = paths.every(value => /^\.?\/?$/.test(textOf(value) ?? '-'));
-    const order = rg ? globs.map(glob => (glob.startsWith('!') ? { rule: ignoreRule(glob.slice(1)) } : { glob })).reverse() : [];
-    const lastMatch = (relative, directory) => order.find(({ rule, glob }) => (glob ? matchesWanted(glob, baseName(relative), relative) : rule && (here || !rule.anchored) && ruleMatches(rule, relative, directory)));
+    const order = rg ? globs.map(glob => (glob.startsWith('!') ? { rules: ignoreRules(glob.slice(1)) } : { glob })).reverse() : [];
+    const lastMatch = (relative, directory) => order.find(({ rules, glob }) => (glob ? matchesWanted(glob, baseName(relative), relative) : rules.some(rule => (here || !rule.anchored) && ruleMatches(rule, relative, directory))));
     const skip = rg && negated.length ? relative => { const last = lastMatch(relative, true); return Boolean(last && !last.glob); } : undefined;
     // rg by itself leaves out hidden and ignored files; anything else that is there is printed by a pattern that matches every line.
     // -v prints the lines that do not match, --passthru all of them.
@@ -778,24 +799,25 @@ class Classifier {
       return last && !last.glob ? false : !wanted.length || wanted.some(glob => matchesWanted(glob, file, relative));
     } : undefined;
     // An --ignore-file can re-include what the other ignore files and the hidden rule leave out.
-    const reincludes = plain && optValues(parsed, '--ignore-file').some(value => !isExact(value) || knownValues(value).some(text => { const files = this.paths(text, call); return !files.length || files.some(mayReinclude); }));
-    const ignore = !plain || reincludes ? undefined : hasOpt(parsed, '--no-ignore-vcs', '--no-ignore-dot', '--no-ignore-parent') ? 'hidden' : 'rules';
-    const follow = rg ? hasOpt(parsed, '-L', '--follow') : hasOpt(parsed, '-R', '--dereference-recursive');
-    const prints = !hasOpt(parsed, '-l', ...(rg ? [] : ['-L']), '--files', '--files-with-matches', '--files-without-match');
+    const reincludes = plain && optValues(parsed, '--ignore-file', ...(ag ? ['-p', '--path-to-ignore'] : [])).some(value => !isExact(value) || knownValues(value).some(text => { const files = this.paths(text, call); return !files.length || files.some(mayReinclude); }));
+    const ignore = !plain || reincludes ? undefined : hasOpt(parsed, '--no-ignore-vcs', '--no-ignore-dot', '--no-ignore-parent', '--no-ignore-exclude') ? 'hidden' : 'rules';
+    const modules = ignore === 'rules' || (plain && hasOpt(parsed, '--no-ignore-vcs'));
+    const follow = ag ? hasOpt(parsed, '-f', '--follow') : rg ? hasOpt(parsed, '-L', '--follow') : hasOpt(parsed, '-R', '--dereference-recursive');
+    const prints = !hasOpt(parsed, '-l', ...(rg && !ag ? [] : ['-L']), '--files', '--files-with-matches', '--files-without-match', '--files-without-matches');
     const term = inverted || patterns.length === 0 || patterns.some(value => !isExact(value) || knownValues(value).some(text => SECRET_TERM.test(text) || matchesEveryLine(text)));
     for (const value of listed) {
       for (const text of knownValues(value)) {
         for (const target of this.paths(text, call)) {
           if (this.isSecret(text, target, call)) { this.deny('secret', `${what} searches the credential directory ${JSON.stringify(target)}`, 'S1'); continue; }
           if (aboveCredentials(target, this.home, { links: this.links })) { this.deny('secret', `${what} searches everything below ${JSON.stringify(text)}, which holds credential directories`, 'S2'); continue; }
-          if (!(hidden || plain) || !term || !prints) continue;
+          if (!(hidden || plain) || !term || !prints || sourceOnly) continue;
           const root = this.roots.some(r => contains(resolvePhysical(target, { links: this.links }), r));
           // A search for secret names over the whole project is denied whatever is there today.
           const asked = !plain && root && !exclude.length && !negated.length && !wanted.length && patterns.some(value => knownValues(value).some(text => !text || SECRET_TERM.test(text)));
-          const found = asked ? 'yes' : this.census(target, { exclude, accept, skip, ignore, follow });
+          const found = asked ? 'yes' : this.census(target, { exclude, accept, skip, ignore, modules, ag, follow });
           if (plain && found === 'missing') { if (root) this.ask(`${what} prints every file of a project it could not check for secret files`, 'S2'); continue; }
           if (found === 'yes' || (found !== 'no' && !plain && root && !exclude.some(glob => globMatches(glob, '.env', { dots: true })) && (!accept || accept('.env')))) this.deny('secret', `${what} searches ${JSON.stringify(text)} for a secret-like pattern and would print secret files`, 'S2');
-          else if (found === 'unknown' && !(wanted.length && wanted.every(neverSecret)) && !typed?.every(type => type.source === '^\\b$')) this.ask(`${what} searches a tree too large to check for secret files`, 'S2');
+          else if (found === 'unknown' && !(wanted.length && wanted.every(glob => neverSecret(glob, { nocase }))) && !typed?.every(type => type.source === '^\\b$')) this.ask(`${what} searches a tree too large to check for secret files`, 'S2');
         }
       }
     }
@@ -1120,10 +1142,10 @@ class Classifier {
       case 'difftool': case 'mergetool': for (const value of optValues(options({ short: 'xt', long: ['--extcmd', '--tool'] }), '-x', '--extcmd')) this.runs(value, call); this.secretArguments('git', args, call); return;
       case 'archive': for (const value of optValues(options({ short: 'o', long: ['--output', '--format', '--prefix', '--remote', '--exec'] }), '-o', '--output')) this.write(value, call, { mode: 'overwrite', what: 'git archive output' }); return;
       case 'grep': {
-        const parsed = parseArgs(args, { short: 'ABCefmO', long: ['--max-depth', '--threads'], flags: ['--no-index', '--untracked', '--cached', '--recurse-submodules', '--name-only', '--line-number'] });
+        const parsed = parseArgs(args, { short: 'ABCefmO', long: ['--max-depth', '--threads'], flags: ['--no-index', '--invert-match', '--untracked', '--cached', '--recurse-submodules', '--name-only', '--line-number'] });
         const paths = hasOpt(parsed, '-e', '-f') ? parsed.operands : parsed.operands.slice(1);
         for (const value of paths) this.read(value, call, { what: 'git grep' });
-        if (hasOpt(parsed, '--no-index', '--untracked')) this.search({ name: 'git grep', parsed: { opts: [], operands: [] }, patterns: hasOpt(parsed, '-e') ? optValues(parsed, '-e') : parsed.operands.slice(0, 1), paths, recursive: true, quiet: hasOpt(parsed, '-q', '-c') }, call);
+        if (hasOpt(parsed, '--no-index', '--untracked')) this.search({ name: 'git grep', parsed: { opts: hasOpt(parsed, '--no-index') ? parsed.opts.filter(option => /^(-v|--invert-match)$/.test(option.name)) : [], operands: [] }, patterns: hasOpt(parsed, '-e') ? optValues(parsed, '-e') : parsed.operands.slice(0, 1), paths, recursive: true, quiet: hasOpt(parsed, '-q', '-c') }, call);
         return;
       }
       case 'status': case 'check-ignore': case 'check-attr': case 'ls-files': return;

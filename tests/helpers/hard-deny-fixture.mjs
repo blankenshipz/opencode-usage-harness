@@ -65,6 +65,11 @@ const SEARCH_TREES = {
   nm: { 'node_modules/pkg/key.pem': PLACEHOLDER },
   nmignored: { '.gitignore': 'node_modules/\n', 'node_modules/pkg/key.pem': PLACEHOLDER },
   slash: { '.gitignore': 'sub//\n', 'sub/key.pem': PLACEHOLDER },
+  excl: { '.git/info/exclude': '*.pem\n', 'key.pem': PLACEHOLDER, 'a.txt': 'a\n' },
+  brace: { '.gitignore': '*.{pem,key}\n', 'key.pem': PLACEHOLDER, 'a.key': PLACEHOLDER, 'a.txt': 'a\n' },
+  nested: { '.gitignore': '*.{pem,{key,crt}}\n', 'key.pem': PLACEHOLDER }, // rg 14 drops this rule
+  esc: { '.gitignore': 'key\\.pem\nid\\_rsa\n', 'key.pem': PLACEHOLDER, id_rsa: PLACEHOLDER, 'a.txt': 'a\n' },
+  star: { '.gitignore': '\\*.pem\n', 'key.pem': PLACEHOLDER }, // only a file named `*.pem`
 };
 const WITHOUT_REPOSITORY = ['wl', 'linked'];
 
@@ -120,7 +125,7 @@ export function createHardDenyFixture({ base = path.join(os.homedir(), '.cache',
     for (const [name, files] of Object.entries(SEARCH_TREES)) {
       const tree = path.join(home, 'hd', name);
       write(tree, files);
-      if (!WITHOUT_REPOSITORY.includes(name)) fs.mkdirSync(path.join(tree, '.git'));
+      if (!WITHOUT_REPOSITORY.includes(name)) fs.mkdirSync(path.join(tree, '.git'), { recursive: true });
     }
     fs.symlinkSync('../linked', path.join(home, 'hd', 'link', 'link'));
     return { root, home, project, other, user: FIXTURE_USER, cleanup };

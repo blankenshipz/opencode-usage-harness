@@ -104,6 +104,7 @@ export const USED_LONG = ['--config', '--kubeconfig', '--identity', '--identity-
 export const ENV_FILE_USERS = words('docker podman nerdctl docker-compose podman-compose node nodejs bun deno op dotenv');
 export const USED_SHORT = { ssh: 'iF', scp: 'iF', sftp: 'iF', 'ssh-add': '', curl: 'EK', docker: '', rclone: '', ansible: '', 'ansible-playbook': '', dotenv: 'ef', mosh: '' };
 
+const DIFF = { short: 'CUIxXFW', long: ['--exclude', '--exclude-from', '--label', '--from-file', '--to-file'], flags: ['--recursive', '--brief', '--report-identical-files', '--new-file', '--unidirectional-new-file', '--no-dereference'] };
 // Simple readers: letters and long options that take a value.
 const READERS = {
   cat: {}, tac: {}, nl: { short: 'bdfhilnsvw' }, less: { short: 'bhjkoOpPtTxyz' }, more: { short: 'n' }, head: { short: 'cn', long: ['--lines', '--bytes'] },
@@ -111,7 +112,7 @@ const READERS = {
   xxd: { short: 'clos' }, od: { short: 'AjNStw' }, hexdump: { short: 'efns' }, bat: { short: 'lrHm', long: ['--language', '--line-range', '--theme', '--style'] },
   zcat: {}, bzcat: {}, xzcat: {}, zstdcat: {}, zless: {}, zmore: {}, gzcat: {}, pr: { short: 'DhlNoSW' }, fold: { short: 'w' }, fmt: { short: 'wpg' }, expand: { short: 't' }, unexpand: { short: 't' },
   cut: { short: 'bcdf', long: ['--bytes', '--characters', '--delimiter', '--fields', '--output-delimiter'] }, paste: { short: 'd' }, rev: {}, column: { short: 'costNRTHEW' },
-  diff: { short: 'CUIxXFW', long: ['--exclude', '--label'] }, sdiff: { short: 'wIo' }, colordiff: {}, cmp: { short: 'in' }, comm: {}, join: { short: '12aeijotv' }, uniq: { short: 'fsw' },
+  diff: DIFF, sdiff: { short: 'wIo' }, colordiff: DIFF, cmp: { short: 'in' }, comm: {}, join: { short: '12aeijotv' }, uniq: { short: 'fsw' },
   tsort: {}, shuf: { short: 'nio' }, split: { short: 'abCln' }, csplit: { short: 'bfn' }, uuencode: {}, iconv: { short: 'fto' }, look: {}, view: {}, vim: {}, vi: {}, nano: {}, emacs: {}, sqlite3: {}, openssl: {},
   md5sum: {}, sha256sum: {}, sha1sum: {}, pygmentize: {}, glow: {}, mdcat: {}, gzip: {}, bzip2: {}, xz: {}, zstd: {},
 };
@@ -119,6 +120,11 @@ const GREP = { short: 'ABCDdefm', long: ['--after-context', '--before-context', 
   flags: ['--recursive', '--dereference-recursive', '--quiet', '--silent', '--count', '--ignore-case', '--line-number', '--invert-match', '--files-with-matches', '--files-without-match', '--word-regexp', '--no-filename', '--only-matching', '--null', '--fixed-strings', '--extended-regexp', '--perl-regexp'] };
 const RG = { short: 'ABCEefgjMmrtTd', long: ['--after-context', '--before-context', '--context', '--regexp', '--file', '--glob', '--iglob', '--max-count', '--type', '--type-not', '--type-add', '--type-clear', '--replace', '--threads', '--max-depth', '--max-columns', '--max-filesize', '--sort', '--sortr', '--color', '--colors', '--ignore-file', '--pre', '--encoding', '--engine'],
   flags: ['--hidden', '--no-ignore', '--unrestricted', '--files', '--count', '--quiet', '--json', '--files-with-matches', '--ignore-case', '--line-number', '--no-ignore-vcs'] };
+const UGREP = { short: `${GREP.short}gtOMNJK`, long: [...GREP.long, '--glob', '--iglob', '--file-type', '--file-extension'], flags: [...GREP.flags, '--ignore-files'] };
+const AG = { short: 'ABCGgmpW', long: ['--after', '--before', '--context', '--depth', '--file-search-regex', '--ignore', '--ignore-dir', '--max-count', '--pager', '--path-to-ignore', '--width', '--workers', '--color-line-number', '--color-match', '--color-path'],
+  flags: ['--hidden', '--unrestricted', '--skip-vcs-ignores', '--all-types', '--all-text', '--follow', '--count', '--invert-match', '--files-with-matches', '--files-without-matches', '--literal', '--silent'] };
+const ACK = { short: 'ABCgmtT', long: ['--after-context', '--before-context', '--context', '--match', '--max-count', '--output', '--pager', '--type', '--type-add', '--type-set', '--type-del', '--ignore-dir', '--ignore-directory', '--ignore-file', '--files-from', '--ackrc'],
+  flags: ['--count', '--follow', '--invert-match', '--files-with-matches', '--files-without-matches', '--literal', '--ignore-case'] };
 const CP = { short: 'St', long: ['--suffix', '--target-directory', '--mode', '--owner', '--group'], flags: ['--recursive', '--archive', '--symbolic-link', '--link', '--force', '--no-target-directory', '--reflink', '--remove-destination', '--backup', '--preserve', '--parents', '--dereference', '--no-clobber', '--update', '--verbose', '--interactive'] };
 export const CURL = { short: 'AbcCdDeEFHKmoPQrTuUwxXyYz', long: ['--data', '--data-binary', '--data-ascii', '--data-raw', '--data-urlencode', '--json', '--form', '--form-string', '--upload-file', '--output', '--output-dir', '--url', '--url-query', '--header',
   '--proxy-header', '--user', '--proxy-user', '--oauth2-bearer', '--user-agent', '--cookie', '--cookie-jar', '--proxy', '--config', '--cacert', '--capath', '--cert', '--key', '--referer', '--max-time', '--connect-timeout', '--write-out', '--request', '--retry', '--retry-delay',
@@ -173,14 +179,16 @@ function tarRoles(args) {
 
 const grepRoles = (args, spec, name) => {
   const parsed = parseArgs(args, spec);
-  const patterns = optValues(parsed, '-e', '--regexp');
+  const patterns = optValues(parsed, '-e', '--regexp', '--match');
   const files = optValues(parsed, '-f', '--file');
-  const listOnly = hasOpt(parsed, '--files');
+  // `ag -g x`, `ack -g x` and `ack -f` print file names.
+  const listOnly = hasOpt(parsed, '--files') || ((name === 'ag' || name === 'ack') && hasOpt(parsed, '-g')) || (name === 'ack' && hasOpt(parsed, '-f'));
   const operands = [...parsed.operands];
   if (!patterns.length && !files.length && !listOnly && operands.length) patterns.push(operands.shift());
   return roles({ reads: files, search: { name, parsed, patterns, paths: operands,
-    recursive: name === 'rg' || name === 'ag' || name === 'ack' || hasOpt(parsed, '-r', '-R', '--recursive', '--dereference-recursive') || optValues(parsed, '-d', '--directories').some(value => textOf(value) === 'recurse'),
-    quiet: hasOpt(parsed, '-q', '--quiet', '--silent', '-c', '--count') }, data: patterns });
+    recursive: /^(rg|ag|ack|rgrep|ugrep|ug)$/.test(name) || hasOpt(parsed, '-r', '-R', '--recursive', '--dereference-recursive') || optValues(parsed, '-d', '--directories').some(value => textOf(value) === 'recurse'),
+    quiet: (name !== 'ag' && hasOpt(parsed, '-q', '--quiet', '--silent')) || hasOpt(parsed, '-c', '--count') || (listOnly && name !== 'rg') },
+    data: [...patterns, ...(name === 'ag' || name === 'ack' ? optValues(parsed, '--ignore', '--ignore-dir', '--ignore-directory') : [])] });
 };
 
 /** Operand roles of a command that touches files, or null when the command is not modelled. */
@@ -188,6 +196,10 @@ export function operandRoles(name, args) {
   if (Object.hasOwn(READERS, name)) {
     const parsed = parseArgs(args, READERS[name]);
     const out = roles({ reads: name === 'openssl' || name === 'sqlite3' ? [] : parsed.operands });
+    if (READERS[name] === DIFF) {
+      out.reads.push(...optValues(parsed, '--from-file', '--to-file'));
+      if (hasOpt(parsed, '-r', '--recursive') && !hasOpt(parsed, '-q', '--brief')) { out.trees = out.reads; out.reads = []; out.excludes = optValues(parsed, '-x', '--exclude'); }
+    }
     // `openssl x509` parses certificates only: its input is used, not shown as is.
     if (name === 'openssl' && textOf(args[0]) !== 'x509') out.reads = [...args.keys()].filter(i => textOf(args[i]) === '-in' && args[i + 1]).map(i => args[i + 1]);
     if (name === 'openssl') out.overwrites = [...args.keys()].filter(i => textOf(args[i]) === '-out' && args[i + 1]).map(i => ({ value: args[i + 1] }));
@@ -197,8 +209,11 @@ export function operandRoles(name, args) {
     return out;
   }
   switch (name) {
-    case 'grep': case 'egrep': case 'fgrep': case 'zgrep': return grepRoles(args, GREP, name);
-    case 'rg': case 'ag': case 'ack': return grepRoles(args, RG, name);
+    case 'grep': case 'egrep': case 'fgrep': case 'zgrep': case 'rgrep': return grepRoles(args, GREP, name);
+    case 'ugrep': case 'ug': return grepRoles(args, UGREP, name);
+    case 'rg': return grepRoles(args, RG, name);
+    case 'ag': return grepRoles(args, AG, name);
+    case 'ack': return grepRoles(args, ACK, name);
     case 'jq': case 'yq': {
       // --arg/--argjson take two words, --slurpfile/--rawfile a name and a file.
       const kept = [];
@@ -607,8 +622,8 @@ function shell(args) {
  * Unknown-wrapper rule: the first word of an unmodelled command's arguments that names a command
  * able to do harm. Returns the index, or -1.
  */
-const SINK_WORDS = words(`docker podman kubectl aws gcloud heroku vault gpg script su ssh watch flock tmux nohup timeout nice ionice stdbuf setsid strace command exec doas trap chronic busybox systemd-run fd ${Object.keys(READERS).join(' ')} grep egrep fgrep rg jq yq cp mv ln rm unlink shred truncate tee dd tar bsdtar pax cpio zip rsync scp curl wget nc ncat git gh xargs parallel printenv env eval sudo find dotenv ${[...SHELLS].join(' ')} ${[...AWKS].join(' ')} sed`);
-const ORDINARY_ARGS = words('pr view vi rev bat cut nl uniq shuf glow diff more look join split column strings comm less head tail sort paste expand fold watch command exec script nice trap timeout');
+const SINK_WORDS = words(`docker podman kubectl aws gcloud heroku vault gpg script su ssh watch flock tmux nohup timeout nice ionice stdbuf setsid strace command exec doas trap chronic busybox systemd-run fd ${Object.keys(READERS).join(' ')} grep egrep fgrep rgrep ugrep ug ag ack rg jq yq cp mv ln rm unlink shred truncate tee dd tar bsdtar pax cpio zip rsync scp curl wget nc ncat git gh xargs parallel printenv env eval sudo find dotenv ${[...SHELLS].join(' ')} ${[...AWKS].join(' ')} sed`);
+const ORDINARY_ARGS = words('ag ack ug pr view vi rev bat cut nl uniq shuf glow diff more look join split column strings comm less head tail sort paste expand fold watch command exec script nice trap timeout');
 export function hiddenCommand(name, args) {
   if (DATA.has(name) || NAMES_ONLY.has(name) || METADATA.has(name)) return -1;
   return args.findIndex((value, i) => {
