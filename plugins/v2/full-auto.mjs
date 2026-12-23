@@ -26,6 +26,7 @@ import { execFileSync } from 'node:child_process';
 import os from 'node:os';
 import path from 'node:path';
 import { managedConfigRoot, stateRoot } from './paths.mjs';
+import { hardDenyCheckV2 } from './hard-deny/index.mjs';
 import { scanShell, gitPushDanger, isSecretPath, secretWords, secretLiterals, wildcardMatch, parseGitInvocation, isGitWord, cdTarget, literalPath, nonFileWords } from './shell-guard.mjs';
 
 // Must match configure.py SECRET_SHELL_ASK (tests/v2-full-auto.test.mjs checks). These native
@@ -381,6 +382,19 @@ export function garageEnvReads(command, segments = scanShell(command).segments) 
     if (indexes.size) skips.set(n, indexes);
   });
   return skips;
+}
+
+// For hard-deny v2: the exempted file when the local `ssh <args>` in `command` may read it, else
+// undefined. Every use of the file in the remote command must be an exempted read, and so must
+// every occurrence of the same ssh in the local command.
+export function garageRemoteRead(command, args) {
+  const { segments } = scanShell(command);
+  const same = segments.map((segment, n) => n).filter(n => /(^|\/)ssh$/.test(segments[n].words[0] ?? '') && JSON.stringify(segments[n].words.slice(1)) === JSON.stringify(args));
+  if (!same.length || !same.every(n => garageSshSegment(command, segments, n))) return undefined;
+  const remote = args.slice(sshInvocation(args).hostIndex + 1).join(' ');
+  const inner = scanShell(remote).segments;
+  const uses = inner.filter(segment => segment.words.some(word => word.includes(GARAGE_ENV_FILE))).length;
+  return uses > 0 && garageEnvReads(remote, inner).size === uses ? GARAGE_ENV_FILE : undefined;
 }
 
 // The wncscanner-stack unit may be read (systemctl cat/status/show/is-*, or a read of its unit
@@ -1133,8 +1147,17 @@ function hardExtras(segment, segments, n, ctx, vars) {
   return out;
 }
 
-// Structured hard-deny check: [{ rule: 'history'|'delete'|'secret', reason }] (empty: allow).
+// The hard-deny engine: v2 (plugins/v2/hard-deny/) unless HARNESS_HARD_DENY_ENGINE=legacy selects
+// the 0.4.3 classifier below. Any other value means v2, so a typo never weakens the guard.
+export const hardDenyEngine = (env = process.env) => env.HARNESS_HARD_DENY_ENGINE === 'legacy' ? 'legacy' : 'v2';
+
+// Structured hard-deny check: [{ rule, reason }] (empty: allow). rule: history | delete | secret, and
+// from v2 also opaque (outcome ASK: not provably safe, not a violation) and guard_error.
 export function hardDenyCheck(command, cwd, project, opts = {}) {
+  if (hardDenyEngine() === 'legacy') return legacyHardDenyCheck(command, cwd, project, opts);
+  return hardDenyCheckV2(command, cwd, project, { gitAlias, remoteRead: garageRemoteRead, remoteSecrets: [GARAGE_ENV_FILE], ...opts })?.entries ?? [];
+}
+export function legacyHardDenyCheck(command, cwd, project, opts = {}) {
   const hard = [];
   fullAutoShellCheck(command, cwd, project, { ...opts, hard });
   const seen = new Set();
@@ -1222,6 +1245,7 @@ export const HARD_DENY_RULES = {
   history: 'force push / history rewrite',
   delete: 'delete outside the project roots or /tmp',
   secret: 'secret read or exfiltration (incl. protected harness/browser-profile paths)',
+  guard_error: 'internal guard failure (nothing is allowed unchecked)',
 };
 export function hardDenyReasons(reasons) {
   const out = [];
@@ -1242,6 +1266,11 @@ export function hardDenyReasons(reasons) {
   return out;
 }
 export function hardDenyMessage(hard, command) {
+  // Nothing was proven: ask for a readable command instead of declaring a violation.
+  if (hard.length && hard.every(entry => entry.rule === 'opaque')) {
+    return `Not auto-approved because the guard could not verify this command: ${hard.map(entry => entry.reason).join('; ')}. `
+      + 'This is not a policy violation. Re-issue it as plain commands with literal paths.';
+  }
   const rules = [...new Set(hard.map(entry => HARD_DENY_RULES[entry.rule]))].join(', ');
   return `HARD DENY (harness auto-approve policy; rule: ${rules}): ${hard.map(entry => entry.reason).join('; ')}. `
     + `This is not an approval request and will not be asked. Do not retry variants of this command. Record a resumable blocker with the exact command ${JSON.stringify(String(command ?? '').slice(0, 400))} and continue with other work.`;

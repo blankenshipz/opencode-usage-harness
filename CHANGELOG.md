@@ -44,8 +44,6 @@
 
 - Compression candidates start at 2,048 characters (4,096 for projections that omit values), not 4,096 as the README and compression guide said.
 
-## [Unreleased]
-
 ### Quota pacing
 
 - **Burn guard after a restart.** Weekly burn samples are saved to `burn-pacing/samples.json` in the state directory (0600, at most 64 windows of 96 samples, written atomically) and loaded on first use. A restarted process no longer waits 30 minutes before the trailing burn guard works. A missing, corrupt, oversized, symlinked or group/other-readable file is ignored. `HARNESS_BURN_PERSIST=off` turns it off.
@@ -87,8 +85,6 @@
 - Burn persistence: the two processes saving at once now provably overlap, and neither outlives the test when the other cannot be started.
 - Rollback: the refusal is tested for a backup of the same age as the match and for one whose age cannot be read, also as root.
 - Deploy: dry runs assert that the release was verified, and a failed verification never runs `configure.py`.
-
-## [Unreleased]
 
 ### Hard-deny v2 (7-layer pure-JS bash AST classifier)
 
