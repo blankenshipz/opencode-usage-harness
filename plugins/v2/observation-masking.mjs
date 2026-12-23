@@ -14,7 +14,7 @@ import path from 'node:path';
 import crypto from 'node:crypto';
 import { statePath } from './paths.mjs';
 import { isNativeAgent } from './agent-mode.mjs';
-import { readRegularFile } from './bounded-read.mjs';
+import { isUnsafeFileError, readRegularFile } from './bounded-read.mjs';
 import { PROTECTED_TOOLS } from './context-compression.mjs';
 import { loadTokenSavingConfig, logOnce, logTokenSaving } from './token-saving.mjs';
 import { compactionTokenThreshold } from './work-checkpoint.mjs';
@@ -58,10 +58,10 @@ const MAX_METADATA_BYTES = 4096;
 const MAX_STATE_BYTES = 16 * 1024 * 1024;
 // Compression records can be evicted at any time, so a mask never points at one. This
 // returns the verified original behind a trusted pointer, for the caller to save in the
-// mask store: `{ original, foreignSession }`. Without a trusted pointer it returns undefined;
+// mask store: `{ original, foreignSession, legacy }`. Without a trusted pointer it returns undefined;
 // when the record cannot be trusted, `{ reason }`. In both cases the caller saves `text` itself.
-// Reasons: missing | unsafe (wrong file type, too large, swapped or unreadable) | metadata |
-// length | projection | digest.
+// Reasons: missing | unsafe (wrong file type, too large or swapped) | io (any other read error,
+// often transient, such as EMFILE or EACCES) | metadata | length | projection | digest.
 export async function adoptExistingOriginal(text, storeRoot = statePath('tool-output-store'), { sessionID, io = fs } = {}) {
   const found = trustedExistingOriginal(text, storeRoot);
   if (!found) return undefined;
@@ -79,7 +79,9 @@ export async function adoptExistingOriginal(text, storeRoot = statePath('tool-ou
     // A result with several text blocks is joined before masking, but a record covers one
     // block. Adopting it for the whole text would lose the other blocks.
     if (!Number.isSafeInteger(metadata.projected_chars) || metadata.projected_chars !== text.length) return { reason: 'length' };
-    // Records from 0.4.16 and earlier have no projected_digest; they expire within a week.
+    // Records from 0.4.16 and earlier have no projected_digest, so only their length ties them to
+    // this text. They are evicted only when the store needs room, not at a fixed age; `legacy`
+    // shows whether any are still in use.
     if (metadata.projected_digest !== undefined && metadata.projected_digest !== sha(text)) return { reason: 'projection' };
     const original = await readRegularFile(io, path.join(record, 'original.txt'), MAX_ADOPTED_BYTES);
     if (sha(original) !== metadata.digest) return { reason: 'digest' };
@@ -87,8 +89,8 @@ export async function adoptExistingOriginal(text, storeRoot = statePath('tool-ou
     const after = await io.lstat(record);
     if (after.dev !== before.dev || after.ino !== before.ino) return { reason: 'unsafe' };
     // A forked or resumed session may carry another session's result, so this is only reported.
-    return { original, foreignSession: metadata.session_id !== sessionID };
-  } catch (error) { return { reason: error?.code === 'ENOENT' ? 'missing' : 'unsafe' }; }
+    return { original, foreignSession: metadata.session_id !== sessionID, legacy: metadata.projected_digest === undefined };
+  } catch (error) { return { reason: error?.code === 'ENOENT' ? 'missing' : isUnsafeFileError(error) ? 'unsafe' : 'io' }; }
 }
 
 export function resultText(result) {
@@ -185,6 +187,8 @@ export function createMaskStore(directory = statePath('tool-output-store', 'mask
     if (chunk || !chunks.length) chunks.push(JSON.stringify(chunk));
     const chunkText = chunks.join('\n') + '\n';
     const metadata = JSON.stringify({ version: 1, kind: 'observation_mask', reference, session_id: sessionID, created_ms: Date.now(), digest: sha(text), original_chars: text.length });
+    // The pruner refuses larger metadata, so it could not tell which session owns this original.
+    if (Buffer.byteLength(metadata) > MAX_METADATA_BYTES) throw new Error('mask metadata too large');
     const bytes = Buffer.byteLength(text) + Buffer.byteLength(chunkText) + Buffer.byteLength(metadata);
     // Fable r32 #2: a prune by another plugin instance frees space this count cannot see.
     if (used + bytes > maxBytes && now() - countedAt >= recountMs) await count();
@@ -221,7 +225,8 @@ async function treeBytes(io, directory) {
 // 3. originals with no state file (orphans) older than maxIdleMs;
 // 4. while the store is above highWaterBytes, the least recently active sessions idle at
 //    least minIdleMs, until it is below lowWaterBytes.
-// Never removes anything belonging to a session active within minIdleMs.
+// Never removes anything belonging to a session active within minIdleMs. An original whose owner
+// cannot be read because of a transient error counts toward the size but is kept in this pass.
 export async function pruneMaskStore({ maskDir = statePath('tool-output-store', 'masked'), stateDir = statePath('observation-masking'),
   io = fs, now = Date.now(), limits = {} } = {}) {
   const l = { ...PRUNE_DEFAULTS, ...limits };
@@ -256,14 +261,17 @@ export async function pruneMaskStore({ maskDir = statePath('tool-output-store', 
     }
     if (!/^[a-f0-9]{64}$/.test(entry.name)) continue;
     const bytes = await treeBytes(io, dir);
+    total += bytes;
     let owner, created;
     try {
       const meta = JSON.parse(await readRegularFile(io, path.join(dir, 'metadata.json'), MAX_METADATA_BYTES));
       if (typeof meta?.session_id === 'string') owner = sessionStateName(meta.session_id);
       if (Number.isFinite(meta?.created_ms)) created = meta.created_ms;
-    } catch {}
+    } catch (error) {
+      // Only metadata that is definitely unusable makes this an orphan.
+      if (error?.code !== 'ENOENT' && !(error instanceof SyntaxError) && !isUnsafeFileError(error)) continue;
+    }
     if (created === undefined) { try { created = (await io.lstat(dir)).mtimeMs; } catch { created = now; } }
-    total += bytes;
     const key = owner ?? `orphan:${entry.name}`;
     if (!groups.has(key)) groups.set(key, { owner, entries: [] });
     groups.get(key).entries.push({ dir, bytes, created });
@@ -472,7 +480,7 @@ export async function installObservationMasking(ctx, { loadConfig = loadTokenSav
       const batch = new Map();
       let savedChars = 0, storeFull = false;
       // Only results that enter the batch and had a compression marker are counted.
-      const adoption = { adopted: 0, adoptedChars: 0, adoptedForeignSession: 0, adoptFallback: 0, adoptFallbackReasons: {} };
+      const adoption = { adopted: 0, adoptedChars: 0, adoptedForeignSession: 0, adoptedLegacy: 0, adoptFallback: 0, adoptFallbackReasons: {} };
       for (const candidate of candidates) {
         if (masked.size + batch.size >= MAX_MASKED_PER_SESSION) break;
         const adoptable = await adoptExistingOriginal(candidate.text, storeRoot, { sessionID: event.sessionID, io: adoptionIo });
@@ -490,6 +498,7 @@ export async function installObservationMasking(ctx, { loadConfig = loadTokenSav
         } else if (adoptable) {
           adoption.adopted++; adoption.adoptedChars += adoptable.original.length;
           if (adoptable.foreignSession) adoption.adoptedForeignSession++;
+          if (adoptable.legacy) adoption.adoptedLegacy++;
         }
       }
       if (storeFull) {

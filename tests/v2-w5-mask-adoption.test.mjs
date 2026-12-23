@@ -71,13 +71,13 @@ async function fixture(t, count = 1) {
 // B1: strict, race-safe adoption.
 test('a valid record is adopted; text without a trusted marker is not considered', LIMIT, async t => {
   const f = await fixture(t);
-  assert.deepEqual(await f.adopt(), { original: f.originals[0], foreignSession: false });
+  assert.deepEqual(await f.adopt(), { original: f.originals[0], foreignSession: false, legacy: false });
   assert.equal(await adoptExistingOriginal('plain', f.root), undefined);
   assert.equal(await adoptExistingOriginal(f.texts[0], path.join(f.base, 'elsewhere')), undefined);
 });
 test('a record from another session is adopted and reported', LIMIT, async t => {
   const f = await fixture(t);
-  assert.deepEqual(await f.adopt(0, { sessionID: 'ses_fork' }), { original: f.originals[0], foreignSession: true });
+  assert.deepEqual(await f.adopt(0, { sessionID: 'ses_fork' }), { original: f.originals[0], foreignSession: true, legacy: false });
 });
 test('projected_digest is optional, so records from earlier versions are still adopted', LIMIT, async t => {
   const f = await fixture(t);

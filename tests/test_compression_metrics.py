@@ -1,6 +1,8 @@
 import tests  # noqa: F401  isolation guard: fresh temp HARNESS_STATE_DIR, refuses a live one
 import json
+import os
 import re
+import signal
 import tempfile
 import unittest
 from pathlib import Path
@@ -107,3 +109,89 @@ class CompressionMetricsTest(unittest.TestCase):
         self.assertEqual(result['masked_original_retrievals'], 2)
         self.assertEqual(result['observed_prepared'], {'count': 2, 'original_chars': 14000, 'projected_chars': 3000})
         self.assertEqual(result['invalid_diagnostic_records'], len(invalid))
+
+    @staticmethod
+    def metadata(size=None):
+        text = json.dumps({'session_id': 's', 'created_ms': 50, 'strategy': 'json-table', 'original_chars': 9000, 'projected_chars': 2000})
+        return text if size is None else text.ljust(size)
+
+    def measure(self, root):
+        # A read that blocks on a FIFO fails the test instead of hanging the run.
+        def expired(*_):
+            raise AssertionError('compression_metrics blocked')
+        previous = signal.signal(signal.SIGALRM, expired)
+        signal.alarm(10)
+        try:
+            return compression_metrics(root, session_ids={'s'}, cutoff_ms=10, now_ms=100)
+        finally:
+            signal.alarm(0)
+            signal.signal(signal.SIGALRM, previous)
+
+    def test_metadata_reads_are_bounded_and_refuse_links_and_fifos(self):
+        def fifo(file):
+            os.mkfifo(file)
+
+        def link(file):
+            target = file.with_name('target.json')
+            target.write_text(self.metadata())
+            file.symlink_to(target)
+
+        cases = {'fifo': (fifo, 0), 'symlink': (link, 0),
+                 'too large': (lambda file: file.write_text(self.metadata(4097)), 0),
+                 'invalid utf-8': (lambda file: file.write_bytes(b'"\xff"'), 0),
+                 'largest': (lambda file: file.write_text(self.metadata(4096)), 1)}
+        for name, (create, valid) in cases.items():
+            with self.subTest(name), tempfile.TemporaryDirectory() as d:
+                folder = Path(d) / 'store' / ('a' * 64)
+                folder.mkdir(parents=True)
+                create(folder / 'metadata.json')
+                result = self.measure(folder.parent)
+                self.assertEqual((result['prepared_results'], result['invalid_records']), (valid, 1 - valid))
+
+    def test_symlinked_record_directory_is_invalid(self):
+        with tempfile.TemporaryDirectory() as d:
+            root, outside = Path(d) / 'store', Path(d) / 'outside'
+            root.mkdir(); outside.mkdir()
+            (outside / 'metadata.json').write_text(self.metadata())
+            (root / ('a' * 64)).symlink_to(outside)
+            result = self.measure(root)
+        self.assertEqual((result['prepared_results'], result['invalid_records']), (0, 1))
+
+    def test_pending_directories_are_ignored_and_use_no_record_slots(self):
+        with tempfile.TemporaryDirectory() as d:
+            root = Path(d) / 'store'
+            for name in [f'.pending-{i}' for i in range(MAX_RECORDS + 1)] + ['a' * 64]:
+                (root / name).mkdir(parents=True)
+                (root / name / 'metadata.json').write_text(self.metadata())
+            result = self.measure(root)
+        self.assertEqual((result['prepared_results'], result['invalid_records']), (1, 0))
+
+    def test_diagnostics_reads_refuse_fifos_links_and_large_files(self):
+        event = json.dumps({'version': 1, 'type': 'original_read_failed', 'session_id': 's', 'created_ms': 50})
+
+        def link(file):
+            target = file.with_name('target.jsonl')
+            target.write_text(event)
+            file.symlink_to(target)
+
+        cases = {'fifo': os.mkfifo, 'symlink': link,
+                 'too large': lambda file: file.write_text(event.ljust(2 * 1024 * 1024 + 65537))}
+        for name, create in cases.items():
+            with self.subTest(name), tempfile.TemporaryDirectory() as d:
+                telemetry = Path(d) / 'telemetry'
+                telemetry.mkdir()
+                create(telemetry / 'compression-diagnostics.jsonl')
+                result = self.measure(Path(d) / 'store')
+                self.assertEqual(result['invalid_diagnostic_records'], 1)
+                self.assertEqual(result['original_read_failures'], 0)
+                self.assertEqual(result['diagnostics_status'], 'unavailable')
+
+    def test_diagnostics_split_on_newlines_only(self):
+        event = {'version': 1, 'type': 'original_read_failed', 'session_id': 's\u2028\x85', 'created_ms': 50}
+        with tempfile.TemporaryDirectory() as d:
+            telemetry = Path(d) / 'telemetry'
+            telemetry.mkdir()
+            line = json.dumps(event, ensure_ascii=False) + '\n'
+            (telemetry / 'compression-diagnostics.jsonl').write_text(line * 2, encoding='utf-8')
+            result = compression_metrics(Path(d) / 'store', session_ids={event['session_id']}, cutoff_ms=10, now_ms=100)
+        self.assertEqual((result['original_read_failures'], result['invalid_diagnostic_records']), (2, 0))

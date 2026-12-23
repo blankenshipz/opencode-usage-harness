@@ -8,15 +8,21 @@ import { statePath } from './paths.mjs';
 const MAX_BYTES = 2 * 1024 * 1024;
 const MAX_PENDING = 256;
 const MAX_COUNT = 4096;
+// After this many consecutive failed writes, events are dropped for a while before trying again.
+const MAX_FAILURES = 3;
+const RETRY_MS = 60 * 1000;
 
 export function createCompressionDiagnostics(file = statePath('telemetry/compression-diagnostics.jsonl'), options = {}) {
   const io = options.io ?? fs;
-  let disabled = false;
+  const now = options.now ?? (() => performance.now()); // Monotonic: a clock change cannot extend a pause.
+  let disabled = false; // For good: the target is not a regular file.
+  let failures = 0, pausedUntil = -Infinity;
+  const paused = () => now() < pausedUntil;
   let pending = 0;
   let tail = Promise.resolve();
   const append = async event => {
     try {
-      if (disabled) return;
+      if (disabled || paused()) return;
       // Construct an allowlisted record instead of serializing the caller's event.
       const record = {
         version: 1,
@@ -41,10 +47,14 @@ export function createCompressionDiagnostics(file = statePath('telemetry/compres
         await io.rename(file, `${file}.1`);
       }
       await io.appendFile(file, line, { encoding: 'utf8', mode: 0o600, flag: 'a' });
-    } catch { disabled = true; } finally { pending--; }
+      failures = 0;
+    } catch {
+      // The count is kept across a pause, so one more failure right after it pauses again.
+      if (++failures >= MAX_FAILURES) pausedUntil = now() + (options.retryMs ?? RETRY_MS);
+    } finally { pending--; }
   };
   return { flush: () => tail, record: event => {
-    if (disabled || pending >= (options.maxPending ?? MAX_PENDING)) return;
+    if (disabled || paused() || pending >= (options.maxPending ?? MAX_PENDING)) return;
     pending++;
     tail = tail.then(() => append(event), () => append(event));
   } };

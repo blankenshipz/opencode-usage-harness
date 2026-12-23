@@ -12,11 +12,15 @@
 - **Masks keep their originals (L-a).** When masking clears an already-compressed result, it copies the verified original into the mask store instead of pointing at the compression record. Evicting that record no longer changes the masked prefix after a restart. If the record is missing, fails verification or covers only one block of the result, the replaced text is saved instead. A record is adopted only when its `projected_chars` (and `projected_digest`, when present) match the result text exactly; reads refuse symlinks, FIFOs and oversize files, and a symlinked store root. Masks made by earlier versions may still be dropped once.
 - **Abandoned mask-state temp files** older than an hour are pruned.
 - **Upgrade note.** A compression marker can now point to a missing original after one hour under load, rather than seven days.
+- **Upgrade note, writer lock.** `.writer.lock` now holds the PID and a process start identity. A 0.4.16 process sharing the store cannot parse it and may remove such a lock once it is 60 seconds old; a write takes far less.
 
 ### Telemetry
 
 - **Diagnostics.** New `store_eviction` and `original_read_failed` records; reads of masked originals are counted. `harness-metrics` adds `store_evictions`, `original_read_failures`, `masked_original_retrievals` and `observed_prepared`. Existing keys keep their meaning.
 - **Mask adoption.** `observation_mask_batch` adds `adopted`, `adoptedChars`, `adoptedForeignSession`, `adoptFallback` and `adoptFallbackReasons`; `harness-token-saving-report.mjs` sums `adopted` and `adoptFallback` per day.
+- **Adoption detail.** `adoptFallbackReasons` reports read errors such as `EMFILE` or `EACCES` as `io` instead of `unsafe`. `observation_mask_batch` adds `adoptedLegacy`, the adopted records without a `projected_digest`.
+- **New skip reason.** `metadata_over_budget`: the record's metadata would exceed the 4 KiB that readers accept.
+- **Diagnostics recover.** A failed write no longer stops compression diagnostics until restart. Three failures in a row pause them for 60 seconds; a symlink or other non-regular target still disables them.
 
 ### Tests
 
@@ -27,6 +31,12 @@
 
 - **Bounded store reads.** `metadata.json` and duplicate-snapshot reads refuse symlinks, FIFOs and oversize files. Records with such metadata are evicted first; a FIFO there used to block the writer while it held the lock.
 - **Bounded mask reads.** Mask-store metadata (4 KiB) and mask state (16 MiB) are read the same way, so a FIFO can no longer stall pruning or a session's requests.
+- **Writer lock.** A lock left by a process whose PID was reused is recognized by its start identity and removed; a lock that names a live PID without an identity is removed after 15 minutes. Lock reads are bounded, and a writer removes only its own lock.
+- **Writer queue.** A result waits at most 2 seconds for earlier writes, then passes through uncompressed (`store_busy`). Paths that resolve to the same store share one queue.
+- **Unusable duplicates.** A duplicate record that is corrupt or partly removed is skipped as `snapshot_conflict` instead of failing the write.
+- **Metadata cap.** The compression and mask stores refuse to write metadata over 4 KiB, before evicting or creating anything.
+- **Pruning keeps originals after a transient error.** A mask original whose metadata cannot be read for a reason such as `EMFILE` is kept in that pass. It used to count as an orphan and could be deleted while its session was active.
+- **Bounded metrics reads.** `harness-metrics` reads compression metadata and diagnostics without following symlinks, blocking on a FIFO or exceeding the size limit, and ignores `.pending-*` directories.
 
 ### Documentation
 

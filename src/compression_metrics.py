@@ -1,6 +1,10 @@
 """Metadata-only accounting for prepared local tool-output projections."""
+import io
 import json
+import os
+import stat
 from collections import Counter
+from itertools import islice
 from pathlib import Path
 
 
@@ -14,6 +18,30 @@ STRATEGIES = frozenset({
 MAX_RECORDS = 1024
 EVICTION_REASONS = frozenset({'unverifiable', 'expired', 'capacity'})
 MAX_EVICTION_COUNT = 4096
+MAX_METADATA_BYTES = 4096
+# The writer rotates at 2 MiB; allow for one more record.
+MAX_DIAGNOSTICS_BYTES = 2 * 1024 * 1024 + 65536
+
+
+def _read_small(path, max_bytes):
+    """UTF-8 text of a regular file of at most max_bytes; never follows a link or blocks on a FIFO."""
+    flags = os.O_RDONLY
+    for name in ('O_NOFOLLOW', 'O_NONBLOCK', 'O_CLOEXEC'):
+        flags |= getattr(os, name, 0)
+    fd = os.open(path, flags)
+    try:
+        info = os.fstat(fd)
+        if not stat.S_ISREG(info.st_mode) or info.st_size > max_bytes:
+            raise ValueError('not a small regular file')
+        data = bytearray()
+        while len(data) <= max_bytes:
+            chunk = os.read(fd, max_bytes + 1 - len(data))
+            if not chunk:
+                return data.decode('utf-8')
+            data += chunk
+        raise ValueError('file grew while it was read')
+    finally:
+        os.close(fd)
 
 
 def compression_metrics(directory, *, session_ids, cutoff_ms, now_ms):
@@ -27,11 +55,13 @@ def compression_metrics(directory, *, session_ids, cutoff_ms, now_ms):
     observed = Counter(count=0, original_chars=0, projected_chars=0)
     diagnostic_files = diagnostic_events = 0
     # Never open original.txt or chunks.jsonl. No provider-dollar estimates.
-    for file in list(Path(directory).glob('*/metadata.json'))[:MAX_RECORDS]:
+    # pathlib's `*` also matches the store's unpublished `.pending-*` directories.
+    records = (file for file in Path(directory).glob('*/metadata.json') if not file.parent.name.startswith('.'))
+    for file in list(islice(records, MAX_RECORDS)):
         try:
-            if file.is_symlink() or file.parent.is_symlink() or file.stat().st_size > 4096:
-                raise ValueError('invalid metadata file')
-            data = json.loads(file.read_text())
+            if file.parent.is_symlink():
+                raise ValueError('invalid metadata directory')
+            data = json.loads(_read_small(file, MAX_METADATA_BYTES))
             if not isinstance(data, dict):
                 raise ValueError('invalid metadata object')
             if data.get('session_id') not in session_ids:
@@ -57,9 +87,8 @@ def compression_metrics(directory, *, session_ids, cutoff_ms, now_ms):
     # outside the bounded retention window.
     for diagnostic_file in (telemetry.with_name(telemetry.name + '.1'), telemetry):
         try:
-            if diagnostic_file.is_symlink() or diagnostic_file.stat().st_size > 2 * 1024 * 1024 + 65536:
-                raise ValueError('invalid diagnostics file')
-            with diagnostic_file.open(encoding='utf8') as records:
+            # StringIO splits on newlines only; str.splitlines() would also split inside JSON strings.
+            with io.StringIO(_read_small(diagnostic_file, MAX_DIAGNOSTICS_BYTES)) as records:
                 diagnostic_files += 1
                 for line in records:
                     try:
