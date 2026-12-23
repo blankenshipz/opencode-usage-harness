@@ -10,7 +10,7 @@
 
 ### Token savings
 
-- **Compression store no longer stops for good (C1).** At 256 records or 128 MiB, records older than 7 days (or with missing or corrupt metadata) are evicted, oldest first, until the new one fits. `masked/` and leftover `.pending-*` directories no longer use up record slots. If too few records are old enough, nothing is deleted and new results still pass through. A compression marker more than a week old can now point to an original that no longer exists.
+- **Compression store no longer stops for good (C1).** At 256 records or 128 MiB, records older than 7 days (or with missing or corrupt metadata) are evicted, oldest first, until the new one fits. `masked/` and leftover `.pending-*` directories no longer use up record slots. If too few records are old enough, nothing is deleted and new results still pass through. A compression marker more than a week old can now point to an original that no longer exists; when observation masking clears such a result, it saves the text it replaces instead of reusing the dead path.
 - **Stale writer lock (C2).** A `.writer.lock` whose PID is dead, or that has no readable PID and is over 60 seconds old, is removed instead of disabling compression until someone deletes it.
 - **Compression metrics (C3).** `harness-metrics` counts all 10 strategies. `status-json`, `search-preview`, `grep-lines`, `grep-groups` and `git-summary` were reported as invalid records.
 - **Long child reports keep their ending (T2-E).** A final report over 16,000 characters is returned as its first 10,000 and last 6,000 characters with the truncation note in between, so a closing verdict is no longer lost.

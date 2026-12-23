@@ -49,6 +49,14 @@ export function trustedExistingOriginal(text, storeRoot = statePath('tool-output
   return /^[a-f0-9]{64}\/chunks\.jsonl$/.test(relative.split(path.sep).join('/')) ? found : undefined;
 }
 
+// Compression records can be evicted, so a trusted pointer is reused only while
+// its file exists; otherwise the caller saves its own copy.
+async function liveExistingOriginal(text, storeRoot) {
+  const found = trustedExistingOriginal(text, storeRoot);
+  if (!found) return undefined;
+  try { return (await fs.lstat(found)).isFile() ? found : undefined; } catch { return undefined; }
+}
+
 export function resultText(result) {
   if (!result || typeof result !== 'object') return undefined;
   if (result.type === 'text') return typeof result.value === 'string' ? result.value : JSON.stringify(result.value ?? null);
@@ -423,7 +431,7 @@ export async function installObservationMasking(ctx, { loadConfig = loadTokenSav
       let savedChars = 0, storeFull = false;
       for (const candidate of candidates) {
         if (masked.size + batch.size >= MAX_MASKED_PER_SESSION) break;
-        let chunksPath = trustedExistingOriginal(candidate.text, storeRoot);
+        let chunksPath = await liveExistingOriginal(candidate.text, storeRoot);
         if (!chunksPath) {
           try { chunksPath = await saveOriginal({ sessionID: event.sessionID, id: candidate.id, text: candidate.text }); }
           catch (error) { chunksPath = undefined; if (error?.code === 'MASK_STORE_FULL') storeFull = true; }

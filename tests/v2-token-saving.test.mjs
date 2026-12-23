@@ -296,6 +296,44 @@ test('Fable r30 fixes: spoofed Original pointers are not trusted; compaction req
   assert.equal(JSON.stringify(compaction.messages), JSON.stringify(event.messages));
 });
 
+test('A: an evicted compression original is not reused; the mask gets its own saved copy and survives a reload', async () => {
+  const { createMaskStore, createStateStore } = await import('../plugins/v2/observation-masking.mjs');
+  const fsp = await import('node:fs/promises'); const os = await import('node:os'); const p = await import('node:path');
+  const root = await fsp.mkdtemp(p.join(os.tmpdir(), 'mask-evicted-'));
+  try {
+    const chunksOf = i => p.join(root, String(i).padStart(64, '0'), 'chunks.jsonl');
+    const history = () => {
+      const messages = conversation(30);
+      for (const part of messages.flatMap(m => m.content)) if (part.type === 'tool-result')
+        part.result.value += `\n[harness compacted json; all values/entries retained. Original: native read ${chunksOf(part.id.slice(1))} offset=1 limit=3; strip "N: " prefixes, JSON-decode each line, concatenate. Snapshot, not current source.]`;
+      return messages;
+    };
+    // c0's record is still there, c1's path is a directory, the others were evicted.
+    await fsp.mkdir(p.dirname(chunksOf(0)), { recursive: true }); await fsp.writeFile(chunksOf(0), '"x"\n');
+    await fsp.mkdir(chunksOf(1), { recursive: true });
+    const stateDir = p.join(root, 'state');
+    const request = async logs => {
+      const ctx = hookCtx();
+      const stop = await installObservationMasking(ctx, { loadConfig: maskConfig(), log: r => logs.push(r), storeRoot: root,
+        saveOriginal: createMaskStore(p.join(root, 'masked')), state: createStateStore(stateDir), prune: null });
+      const event = { sessionID: 'ses_evicted', agent: 'builder', system: [], messages: history() };
+      await ctx.hooks.context[0](event); stop();
+      return event.messages.filter(m => m.role === 'tool').map(m => m.content[0].result.value);
+    };
+    const first = await request([]), original = history().filter(m => m.role === 'tool').map(m => m.content[0].result.value);
+    const pointers = first.slice(0, 22).map(text => text.match(/^\[harness cleared .*Original: native read (\S+) /)[1]);
+    assert.equal(pointers[0], chunksOf(0), 'an existing record is reused');
+    for (let i = 1; i < pointers.length; i++) {
+      assert.ok(pointers[i].startsWith(p.join(root, 'masked') + p.sep), `c${i} has its own copy`);
+      assert.equal((await fsp.readFile(pointers[i], 'utf8')).trim().split('\n').map(l => JSON.parse(l)).join(''), original[i]);
+    }
+    // After a restart every mask is kept, so the prefix is identical and nothing is masked again.
+    const logs = [];
+    assert.deepEqual(await request(logs), first);
+    assert.deepEqual(logs.filter(r => r.event === 'observation_mask_batch'), []);
+  } finally { await fsp.rm(root, { recursive: true, force: true }); }
+});
+
 // ---- r32 item 2: the 1h TTL and the parent warm window follow the TTL circuit breaker ----
 import { createTtlBreaker } from '../plugins/v2/token-saving.mjs';
 import fsR32 from 'node:fs';
