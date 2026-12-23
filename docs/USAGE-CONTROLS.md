@@ -38,6 +38,16 @@ points ahead of elapsed time, unless the provider reports a burn rate. Weekly wi
 also count as ahead when the burn over the last 3 hours (at least 30 minutes of
 samples, stored at most every 2 minutes) exceeds the sustainable rate to the reset.
 
+The weekly samples are saved to `burn-pacing/samples.json` in the state directory
+(mode 0600; window labels, timestamps and used percentages only), so this check works
+straight after a restart. The plugin runtime writes the file; `subscription-quota.mjs
+--gate` only reads it. Samples older than 3 hours and windows past their reset are
+dropped when it is loaded, and a file that is missing, corrupt, over 512 KiB, a symlink
+or readable by group or others is ignored. `HARNESS_BURN_PERSIST=off` disables loading
+and saving. Samples are not tied to an account: after switching to another account of
+the same provider whose weekly reset falls within an hour of the old one, the rate can
+mix both accounts for up to 3 hours. Delete the file and restart to clear it.
+
 ## Background completion and review
 
 A native idle state alone does not complete a harness assignment. For newly

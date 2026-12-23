@@ -18,7 +18,7 @@
 // Missing data fails open (0.4.7: a missing burn rate does not; see weeklyStatus). HARNESS_BUDGET_BRAKE=off disables it.
 import { quotaPace, modelReference, routeUnavailableReason } from './dispatch-routing.mjs';
 import { canonicalHarnessRole, harnessRoleIDs } from './agent-mode.mjs';
-import { windowBurn } from './burn-pacing.mjs';
+import { enableBurnPersistence, windowBurn } from './burn-pacing.mjs';
 import fs from 'node:fs';
 import path from 'node:path';
 import { statePath } from './paths.mjs';
@@ -237,6 +237,7 @@ export function sampleQuota(quota, now = Date.now()) {
 
 export function installQuotaSampler(ctx, { read, intervalMs = QUOTA_SAMPLE_MS, setTimer = setInterval, clearTimer = clearInterval, now = Date.now, onSample = () => {}, log = logQuotaSample } = {}) {
   if (typeof read !== 'function') return { stop() {}, sample: async () => undefined };
+  enableBurnPersistence();
   let busy = false, providers = ['openai'];
   const sample = async () => {
     if (busy) return undefined;
