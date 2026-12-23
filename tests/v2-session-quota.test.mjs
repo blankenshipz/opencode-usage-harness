@@ -1,4 +1,5 @@
 // dec10 item 6 (b1 M5, a3 M4): quota used% per session burst; variant and lineage on ledger rows.
+import './setup-isolation.mjs';
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { createSessionQuotaRecorder, quotaGauge, resetSessionQuota, sessionLineage } from '../plugins/v2/session-quota.mjs';

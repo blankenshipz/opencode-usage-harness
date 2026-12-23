@@ -95,12 +95,18 @@ reauthorization. Keep the state directory out of Git, sharing and broad indexes,
 just as you would conversation history. Do not widen permissions to read it.
 
 The store stops adding records at 256 directories or 128 MiB, and reserves
-256 MiB of free disk space. Existing originals are never evicted automatically;
-at capacity, new output passes through normally. A nonblocking writer lock also
-falls back to native output while busy. After an unclean process exit, a stale
-`.writer.lock` may disable compression: with the service stopped, verify the
-recorded PID is dead before removing that lock. Do not delete originals needed
-by retained chats. Manual archival/removal is an operator decision.
+256 MiB of free disk space. Only published records count; `masked/` has its own
+budget. When either limit is reached, records older than 7 days (or with missing
+or corrupt metadata) are deleted, oldest first, until the new one fits. A marker
+in a chat older than that can therefore point to an original that no longer
+exists. If too few records are old enough, nothing is deleted and new output
+passes through normally. Archive originals you need for longer.
+
+A nonblocking writer lock also falls back to native output while busy. A
+`.writer.lock` left by an unclean exit is removed automatically when its recorded
+PID is dead, or when it holds no readable PID and is more than 60 seconds old. If
+the PID has been reused by a live process, the lock stays: with the service
+stopped, remove it by hand.
 
 ## History stability and measurement
 

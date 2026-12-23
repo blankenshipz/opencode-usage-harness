@@ -1,3 +1,4 @@
+import './setup-isolation.mjs';
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import {workerObservation} from '../plugins/v2/worker-observation.mjs';

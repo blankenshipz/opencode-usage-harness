@@ -1,9 +1,12 @@
 import tests  # noqa: F401  isolation guard: fresh temp HARNESS_STATE_DIR, refuses a live one
 import json
+import re
 import tempfile
 import unittest
 from pathlib import Path
-from src.compression_metrics import compression_metrics
+from src.compression_metrics import STRATEGIES, compression_metrics
+
+ROOT = Path(__file__).resolve().parents[1]
 
 class CompressionMetricsTest(unittest.TestCase):
     def test_metadata_only_scoped_and_corruption_tolerant(self):
@@ -21,6 +24,27 @@ class CompressionMetricsTest(unittest.TestCase):
             self.assertEqual(result['native_original_retrievals'], 0)
             self.assertEqual(result['diagnostics_status'], 'unavailable')
             self.assertEqual(result['token_estimate']['status'], 'unavailable')
+
+    def test_every_emitted_strategy_is_counted(self):
+        strategies = ['json-whitespace', 'json-table', 'status-json', 'exact-repeat-lines', 'search-preview',
+                      'path-prefix', 'grep-lines', 'grep-groups', 'git-summary', 'diff-context-preview']
+        with tempfile.TemporaryDirectory() as d:
+            root = Path(d) / 'store'
+            for name in strategies:
+                (root/name).mkdir(parents=True)
+                (root/name/'metadata.json').write_text(json.dumps({'session_id': 's', 'created_ms': 50, 'strategy': name,
+                                                                   'original_chars': 9000, 'projected_chars': 2000}))
+            result = compression_metrics(root, session_ids={'s'}, cutoff_ms=10, now_ms=100)
+        self.assertEqual(result['prepared_results'], 10)
+        self.assertEqual(result['invalid_records'], 0)
+        self.assertEqual(result['reduced_chars'], 70000)
+
+    def test_strategy_set_matches_the_compactor_source(self):
+        emitted = {}
+        for name in ('result-compactor.mjs', 'diff-preview.mjs'):
+            emitted[name] = set(re.findall(r"\bstrategy:\s*'([^']+)'", (ROOT / 'plugins/v2' / name).read_text()))
+        self.assertGreaterEqual(len(emitted['result-compactor.mjs']), 9)
+        self.assertEqual(set().union(*emitted.values()), STRATEGIES)
 
     def test_aggregates_bounded_metadata_only_diagnostics(self):
         with tempfile.TemporaryDirectory() as d:

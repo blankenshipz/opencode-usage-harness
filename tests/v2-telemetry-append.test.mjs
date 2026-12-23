@@ -1,4 +1,5 @@
 // dec10 item 5 (a3 M5): shared size-capped telemetry append.
+import './setup-isolation.mjs';
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import fs from 'node:fs';

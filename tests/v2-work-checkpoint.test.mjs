@@ -1,3 +1,4 @@
+import './setup-isolation.mjs';
 import test from 'node:test';
 // Hermetic default: a persisted operator choice must not change these fixtures.
 process.env.HARNESS_COMPACTION_TOKENS = '120000';

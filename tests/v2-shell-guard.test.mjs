@@ -1,3 +1,4 @@
+import './setup-isolation.mjs';
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { analyzeShellCommand, scanShell, isSecretPath, isEnvTemplatePath, explicitShellEffect, installShellGuard, markers } from '../plugins/v2/shell-guard.mjs';

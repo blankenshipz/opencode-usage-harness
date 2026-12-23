@@ -8,6 +8,22 @@
 - **Burn sample store (L-a, L-b).** Entries without a sample in the last 3 hours expire, and a full store evicts expired entries first, then the least recently sampled one, instead of the first inserted. Equal-label windows in one poll stay separate when their usage differs by less than one point.
 - **No false "ahead" right after a reset (T1-B).** In the first 5% of a window, `quotaPace` no longer projects from the window-to-date average unless the provider reports a burn rate. It uses the older rule there: more than ten points ahead of pace.
 
+### Token savings
+
+- **Compression store no longer stops for good (C1).** At 256 records or 128 MiB, records older than 7 days (or with missing or corrupt metadata) are evicted, oldest first, until the new one fits. `masked/` and leftover `.pending-*` directories no longer use up record slots. If too few records are old enough, nothing is deleted and new results still pass through. A compression marker more than a week old can now point to an original that no longer exists.
+- **Stale writer lock (C2).** A `.writer.lock` whose PID is dead, or that has no readable PID and is over 60 seconds old, is removed instead of disabling compression until someone deletes it.
+- **Compression metrics (C3).** `harness-metrics` counts all 10 strategies. `status-json`, `search-preview`, `grep-lines`, `grep-groups` and `git-summary` were reported as invalid records.
+- **Long child reports keep their ending (T2-E).** A final report over 16,000 characters is returned as its first 10,000 and last 6,000 characters with the truncation note in between, so a closing verdict is no longer lost.
+
+### Configuration
+
+- **Invalid persisted choices (N2).** `configure-choices.json` with valid JSON but invalid values exits 2 with "nothing was changed", like unreadable JSON. It used to exit 1.
+
+### Tests
+
+- Every `tests/*.test.mjs` imports `setup-isolation.mjs` first, so running one file directly no longer writes to the live state directory. A test enforces this.
+- The path-escape cases in `v2-permission-waits.test.mjs` work at any temp directory depth (N1), and a new test checks that `VERSION`, `package.json` and the changelog agree.
+
 ## 0.4.15 - 2026-12-22
 
 Fixes from the Fable pre-deploy review of 0.4.14 (one Medium, five Lows and a nit). No hard-deny or permission decision changes: `plugins/v2/full-auto.mjs` and `plugins/v2/shell-guard.mjs` are byte-identical to 0.4.14, and no file pinned by the workrelay bridge changed. Combined suites: Node 883 tests, Python 351 tests, all passing.

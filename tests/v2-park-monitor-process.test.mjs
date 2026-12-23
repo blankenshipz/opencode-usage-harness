@@ -1,4 +1,5 @@
 // 0.4.7 (M2): one park monitor per process across plugin instances and release reloads.
+import './setup-isolation.mjs';
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import fs from 'node:fs';

@@ -1,3 +1,4 @@
+import './setup-isolation.mjs';
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { normalizeClaudeQuota, normalizeCodexQuota, readProviderQuotas, catalogProviders } from '../plugins/v2/provider-quota.mjs';

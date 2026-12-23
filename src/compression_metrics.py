@@ -4,6 +4,13 @@ from collections import Counter
 from pathlib import Path
 
 
+# Every strategy the projection code can emit (result-compactor.mjs, diff-preview.mjs).
+STRATEGIES = frozenset({
+    'json-whitespace', 'json-table', 'status-json', 'exact-repeat-lines', 'search-preview',
+    'path-prefix', 'grep-lines', 'grep-groups', 'git-summary', 'diff-context-preview',
+})
+
+
 def compression_metrics(directory, *, session_ids, cutoff_ms, now_ms):
     count = before = after = invalid = 0
     strategies = Counter()
@@ -26,7 +33,7 @@ def compression_metrics(directory, *, session_ids, cutoff_ms, now_ms):
             a, b = data['original_chars'], data['projected_chars']
             if not isinstance(a, int) or not isinstance(b, int) or not 0 < b < a <= 1024 * 1024:
                 raise ValueError('invalid character counts')
-            if data['strategy'] not in {'json-whitespace', 'json-table', 'path-prefix', 'exact-repeat-lines', 'diff-context-preview'}:
+            if data['strategy'] not in STRATEGIES:
                 raise ValueError('invalid strategy')
             count += 1; before += a; after += b; strategies[data['strategy']] += 1
         except (OSError, ValueError, KeyError, TypeError, AttributeError):

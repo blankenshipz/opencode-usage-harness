@@ -18,11 +18,12 @@
 import crypto from 'node:crypto';
 
 import { holdWake, ROUTER_WAKE_HOLD_MS } from './router-maintenance.mjs';
+import { FINAL_REPORT_LIMIT, truncateReport } from './report-truncation.mjs';
 import { getIntent } from './task-intent.mjs';
 import { harnessTerminalReceipt, sessionEndOutcome, verifySessionEnd, appendOutcome as defaultAppendOutcome } from './session-end-receipts.mjs';
 export const RESULT_DELIVERY_GRACE_MS = 15000;
 export const RESULT_DELIVERY_MAX_AGE_MS = 24 * 60 * 60 * 1000;
-export const RESULT_DELIVERY_REPORT_LIMIT = 16000;
+export const RESULT_DELIVERY_REPORT_LIMIT = FINAL_REPORT_LIMIT;
 const DELAYS = [2000, 5000, 10000, 30000];
 const FINAL = new Set(['confirmed', 'delivered', 'not_applicable', 'cancelled', 'superseded', 'abandoned']);
 const NATIVE_STATE = { succeeded:'completed', failed:'error', interrupted:'cancelled' };
@@ -33,8 +34,7 @@ export const resultDeliveryID = (childID, generation) =>
 
 export function deliveredReport(report, outcome) {
   const text = typeof report === 'string' && report.trim() ? report : outcome === 'succeeded' ? 'Subagent completed without a text response.' : `Subagent ${outcome}; it produced no final report.`;
-  return text.length > RESULT_DELIVERY_REPORT_LIMIT
-    ? `${text.slice(0, RESULT_DELIVERY_REPORT_LIMIT)}\n[harness: final report truncated at ${RESULT_DELIVERY_REPORT_LIMIT} of ${text.length} characters]` : text;
+  return truncateReport(text, RESULT_DELIVERY_REPORT_LIMIT);
 }
 export function resultSyntheticInput({ delivery, childID, outcome, report, reason, resume = true }) {
   const state = NATIVE_STATE[outcome] ?? 'error';

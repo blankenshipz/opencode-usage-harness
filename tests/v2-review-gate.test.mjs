@@ -1,3 +1,4 @@
+import './setup-isolation.mjs';
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { recordReviewGate, pendingReviewGate, mainLandingCommand, gateMessage } from '../plugins/v2/review-gate.mjs';

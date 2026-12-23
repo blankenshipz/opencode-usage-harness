@@ -1,3 +1,4 @@
+import './setup-isolation.mjs';
 import { test } from 'node:test';
 // Hermetic default: a persisted operator choice must not change these fixtures.
 process.env.HARNESS_COMPACTION_TOKENS = '120000';
@@ -1131,7 +1132,7 @@ test('tool metadata is reduced to strict JSON and harness-only subagent results 
  assert.deepEqual(retained.output,{sessionID:'ses_2',status:'running',output:'Existing worker retained'});
 });
 test('foreground handoff returns the bounded final report and identity with strict JSON metadata',async t=>{
- const report='R'.repeat(HANDOFF_RESULT_LIMIT)+'TAIL-NOT-SHOWN'.repeat(300);
+ const report='R'.repeat(HANDOFF_RESULT_LIMIT)+'MIDDLE-NOT-SHOWN'+'T'.repeat(6000)+'\nVERDICT: needs_fixes';
  const h=await harness(t,foregroundNative(report),undefined,{loadCompletionReceipt:async()=>{throw new Error('retained result must not reread native state');}});
  for (const tool of ['task_dispatch','subagent']) {
   const workKey=`backend-${tool}`, result=await h.call({...base,workKey,writePaths:[`backend-${tool}`]},tool), child=result.metadata.sessionID;
@@ -1139,7 +1140,7 @@ test('foreground handoff returns the bounded final report and identity with stri
   assert.equal(JSON.stringify(result.metadata).includes('modelOverride'),false);
   assert.deepEqual({sessionID:result.metadata.sessionID,agent:result.metadata.agent,generation:result.metadata.generation,mode:result.metadata.mode,status:result.metadata.status},{sessionID:child,agent:'builder',generation:1,mode:'foreground',status:'completed'});
   assert.deepEqual(result.metadata.collect,{taskId:'release',workKey,sessionID:child,generation:1});
-  const shown=reportOf(result);assert.ok(shown.startsWith('R'.repeat(HANDOFF_RESULT_LIMIT)));assert.match(shown,new RegExp(`truncated at ${HANDOFF_RESULT_LIMIT} of ${report.length} characters`));assert.equal(shown.includes('TAIL-NOT-SHOWN'),false);
+  const shown=reportOf(result);assert.equal(shown,`${report.slice(0,10000)}\n[harness: final report truncated at ${HANDOFF_RESULT_LIMIT} of ${report.length} characters]\n${report.slice(-6000)}`);assert.ok(shown.endsWith('\nVERDICT: needs_fixes'));assert.equal(shown.includes('MIDDLE-NOT-SHOWN'),false);
   assert.match(result.content,new RegExp(`task_dispatch_collect\\(\\{"taskId":"release","workKey":"${workKey}","sessionID":"${child}","generation":1\\}\\)`));
   if (tool==='subagent') assert.deepEqual(result.output,{sessionID:child,status:'completed',output:shown}); else assert.equal(result.output,undefined);
   const collected=await h.call({taskId:'release',workKey,sessionID:child,generation:1},'task_dispatch_collect');

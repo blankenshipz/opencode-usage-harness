@@ -1,3 +1,4 @@
+import './setup-isolation.mjs';
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { attemptSchema, normalizeAttempt, recordAttempt, attemptStatus } from '../plugins/v2/verification-attempt.mjs';

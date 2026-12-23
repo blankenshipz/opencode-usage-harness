@@ -1,3 +1,4 @@
+import './setup-isolation.mjs';
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { APP_MANAGED_CREDITS_ACKNOWLEDGEMENT, readAnthropicFinancialPolicy, validateAnthropicFinancialPolicy } from '../plugins/v2/anthropic-financial-policy.mjs';

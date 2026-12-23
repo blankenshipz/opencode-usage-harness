@@ -1,3 +1,4 @@
+import './setup-isolation.mjs';
 import test from 'node:test';
 import { rmSync } from 'node:fs';
 import { createQuotaCache } from '../plugins/v2/quota-cache.mjs';

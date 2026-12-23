@@ -1,3 +1,4 @@
+import './setup-isolation.mjs';
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import {selectDispatchModel,quotaPace,MIN_ELAPSED_PERCENT_FOR_PROJECTION,modelReference,validateTaskFitPolicy,taskTypeFor,readRoutingPolicy,readRoutingQuota} from '../plugins/v2/dispatch-routing.mjs';

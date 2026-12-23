@@ -1,3 +1,4 @@
+import './setup-isolation.mjs';
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { createLargeFileContext, shellReads } from '../plugins/v2/large-file-context.mjs';

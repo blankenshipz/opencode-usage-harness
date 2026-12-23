@@ -1,3 +1,4 @@
+import './setup-isolation.mjs';
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { decideAutoPermission, installAutoPermission } from '../plugins/v2/auto-permission.mjs';

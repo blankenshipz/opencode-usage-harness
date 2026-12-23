@@ -12,6 +12,11 @@ const digest = text => crypto.createHash('sha256').update(text).digest('hex');
 const key = e => JSON.stringify([e.sessionID, e.messageID, e.id]);
 const marker = '[harness compacted';
 const MAX_RECORDS = 256, MAX_STORE_BYTES = 128 * 1024 * 1024;
+const RECORD_NAME = /^[a-f0-9]{64}$/;
+// Only records older than this may be evicted, and only when the store is full.
+const EVICTABLE_AGE_MS = 7 * 24 * 60 * 60 * 1000;
+// A lock without a readable PID may be mid-write; treat it as abandoned after this.
+const UNREADABLE_LOCK_AGE_MS = 60 * 1000;
 // Outputs that must reach the model verbatim: source text that edits anchor on
 // (read) and dispatch, intent, outcome and check-receipt control records.
 // Edit/write/patch confirmations are simply too small to compress.
@@ -66,6 +71,39 @@ export function compressionKind(event) {
   }
 }
 
+// Oldest first. A record whose metadata is missing or corrupt cannot be verified or
+// reused, so it sorts first; any other read error (EMFILE, EACCES) keeps the record.
+async function evictableRecords(io, directory, names, now) {
+  const found = [];
+  for (const name of names) {
+    let created = 0;
+    try {
+      const value = JSON.parse(await io.readFile(path.join(directory, name, 'metadata.json'), 'utf8'))?.created_ms;
+      if (Number.isFinite(value)) created = value;
+    } catch (error) { if (error.code !== 'ENOENT' && !(error instanceof SyntaxError)) continue; }
+    if (now - created > EVICTABLE_AGE_MS) found.push({ name, created });
+  }
+  return found.sort((a, b) => a.created - b.created).map(x => x.name);
+}
+
+// True when the lock's owner is gone. The lock is re-checked just before removal so
+// a lock another process has replaced in the meantime is left alone.
+async function removeStaleLock(io, lockPath) {
+  try {
+    const before = await io.lstat(lockPath);
+    if (!before.isFile()) return false;
+    const pid = (await io.readFile(lockPath, 'utf8')).trim();
+    if (/^[1-9]\d{0,9}$/.test(pid)) {
+      try { process.kill(Number(pid), 0); return false; }
+      catch (error) { if (error.code !== 'ESRCH') return false; }
+    } else if (Date.now() - before.mtimeMs <= UNREADABLE_LOCK_AGE_MS) return false;
+    const after = await io.lstat(lockPath);
+    if (after.ino !== before.ino || after.mtimeMs !== before.mtimeMs) return false;
+    await io.unlink(lockPath);
+    return true;
+  } catch (error) { return error.code === 'ENOENT'; } // Released meanwhile: retry the open.
+}
+
 export function createOutputStore(directory = statePath('tool-output-store'), options = {}) {
   const io = options.io ?? fs;
   const maxRecords = options.maxRecords ?? MAX_RECORDS;
@@ -91,8 +129,13 @@ export function createOutputStore(directory = statePath('tool-output-store'), op
     // Nonblocking writer lock: optional compression never waits behind another call.
     const lockPath = path.join(directory, '.writer.lock');
     let lock;
-    try { lock = await io.open(lockPath, 'wx', 0o600); }
-    catch (error) { if (error.code === 'EEXIST') return skip('store_busy'); throw error; }
+    for (let attempt = 0; !lock; attempt++) {
+      try { lock = await io.open(lockPath, 'wx', 0o600); }
+      catch (error) {
+        if (error.code !== 'EEXIST') throw error;
+        if (attempt > 0 || !await removeStaleLock(io, lockPath)) return skip('store_busy');
+      }
+    }
     let temporary;
     try {
       await lock.writeFile(String(process.pid));
@@ -107,14 +150,17 @@ export function createOutputStore(directory = statePath('tool-output-store'), op
         return skip('snapshot_conflict');
       } catch (error) { if (error.code !== 'ENOENT') throw error; }
       const entries = await io.readdir(directory, { withFileTypes: true });
-      const directories = entries.filter(x => x.isDirectory());
-      if (directories.length >= maxRecords) return skip('store_record_limit');
-      let used = 0;
-      for (const entry of directories) {
+      // masked/ has its own budget and pruning; .pending-* are unpublished leftovers.
+      const sizes = new Map();
+      for (const entry of entries) {
+        if (!entry.isDirectory() || !RECORD_NAME.test(entry.name)) continue;
+        let size = 0;
         for (const file of await io.readdir(path.join(directory, entry.name))) {
-          used += (await io.lstat(path.join(directory, entry.name, file))).size;
+          size += (await io.lstat(path.join(directory, entry.name, file))).size;
         }
+        sizes.set(entry.name, size);
       }
+      let used = [...sizes.values()].reduce((sum, size) => sum + size, 0);
       // Native read clamps each line at 2,000 code units. Budget escaped JSON,
       // not raw characters, and iterate code points to retain surrogate pairs.
       const chunks = []; let chunk = '', encodedLength = 2;
@@ -128,8 +174,19 @@ export function createOutputStore(directory = statePath('tool-output-store'), op
       const metadata = JSON.stringify({ version: 1, reference, session_id: event.sessionID, created_ms: Date.now(),
         strategy: compacted.strategy, digest: hash, chunks_digest: digest(chunkText), original_chars: original.length, projected_chars: projected.length });
       const bytes = Buffer.byteLength(original) + Buffer.byteLength(chunkText) + Buffer.byteLength(metadata);
+      const overRecords = () => sizes.size >= maxRecords, overBytes = () => used + bytes > maxBytes;
+      if (overRecords() || overBytes()) {
+        // Choose first, delete second: nothing is lost when eviction cannot make room.
+        const evict = [];
+        for (const name of await evictableRecords(io, directory, [...sizes.keys()], Date.now())) {
+          if (!overRecords() && !overBytes()) break;
+          used -= sizes.get(name); sizes.delete(name); evict.push(name);
+        }
+        if (overRecords()) return skip('store_record_limit');
+        if (overBytes()) return skip('store_byte_limit');
+        for (const name of evict) await io.rm(path.join(directory, name), { recursive: true, force: true });
+      }
       const space = await io.statfs(directory);
-      if (used + bytes > maxBytes) return skip('store_byte_limit');
       if (space.bavail * space.bsize < reserveBytes + bytes) return skip('disk_reserve');
       temporary = await io.mkdtemp(path.join(directory, '.pending-'));
       await io.chmod(temporary, 0o700);

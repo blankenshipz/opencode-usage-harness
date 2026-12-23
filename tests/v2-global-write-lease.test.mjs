@@ -1,3 +1,4 @@
+import './setup-isolation.mjs';
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { writerPathsOverlap, pruneWriterLeases, reserveWriterLease, finishWriterLease } from '../plugins/v2/global-write-lease.mjs';

@@ -1,5 +1,7 @@
+import './setup-isolation.mjs';
 import test from 'node:test';
 import assert from 'node:assert/strict';
+import { spawnSync } from 'node:child_process';
 import fs from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
@@ -248,4 +250,73 @@ test('near-miss structured results are now prepared, with a retrieval marker; pr
   assert.equal(e.result.content,status); assert.equal(reasons.at(-1)[0],'protected_tool');
  }
  assert.equal(reasons.length,statusOut+3);
+});
+
+const DAY=24*60*60*1000;
+const saver=(directory,options)=>async id=>{
+ const reasons=[],result=await createOutputStore(directory,options)({...base,id},0,source,compactToolText(source,'json'),r=>reasons.push(r));
+ return result?'published':reasons.at(-1);
+};
+const recordsOf=async directory=>(await fs.readdir(directory)).filter(x=>/^[a-f0-9]{64}$/.test(x)).sort();
+const seedRecord=async(directory,letter,metadata,padding=0)=>{
+ const name=letter.repeat(64);await fs.mkdir(path.join(directory,name));
+ await fs.writeFile(path.join(directory,name,'original.txt'),'x'.repeat(padding));
+ if(metadata!==undefined) await fs.writeFile(path.join(directory,name,'metadata.json'),typeof metadata==='string'?metadata:JSON.stringify(metadata));
+ return name;
+};
+test('only published records count towards the record limit',async t=>{
+ const {directory}=await fixture(t),save=saver(directory,{maxRecords:3});
+ await fs.mkdir(path.join(directory,'masked'));await fs.mkdir(path.join(directory,'.pending-left'));
+ for(const id of ['a','b','c']) assert.equal(await save(id),'published');
+ assert.equal(await save('d'),'store_record_limit');
+ assert.equal((await recordsOf(directory)).length,3);
+ assert.ok((await fs.stat(path.join(directory,'masked'))).isDirectory());
+});
+test('a full store evicts only as many records older than 7 days as needed, oldest first',async t=>{
+ const {directory}=await fixture(t),now=Date.now(),save=saver(directory,{maxRecords:3});
+ const older=await seedRecord(directory,'a',{created_ms:now-8*DAY}),oldest=await seedRecord(directory,'b',{created_ms:now-9*DAY}),fresh=await seedRecord(directory,'c',{created_ms:now-6*DAY});
+ assert.equal(await save('one'),'published');
+ let left=await recordsOf(directory);assert.equal(left.length,3);assert.ok(left.includes(older)&&left.includes(fresh)&&!left.includes(oldest));
+ assert.equal(await save('two'),'published');
+ left=await recordsOf(directory);assert.equal(left.length,3);assert.ok(left.includes(fresh)&&!left.includes(older));
+ assert.equal(await save('three'),'store_record_limit');
+ assert.deepEqual(await recordsOf(directory),left);
+});
+test('records with missing or corrupt metadata are evictable without throwing',async t=>{
+ for(const metadata of [undefined,'{"created_ms":','null',{created_ms:'yesterday'}]){
+  const {directory}=await fixture(t),fresh=await seedRecord(directory,'a',{created_ms:Date.now()}),broken=await seedRecord(directory,'b',metadata);
+  assert.equal(await saver(directory,{maxRecords:2})('new'),'published',String(metadata));
+  const left=await recordsOf(directory);assert.equal(left.length,2);assert.ok(left.includes(fresh)&&!left.includes(broken));
+ }
+});
+test('the byte budget evicts old records too, and deletes nothing when that cannot make room',async t=>{
+ const {directory}=await fixture(t),now=Date.now(),maxBytes=60_000,save=saver(directory,{maxBytes});
+ const old=await seedRecord(directory,'a',{created_ms:now-8*DAY},50_000),fresh=await seedRecord(directory,'b',{created_ms:now},1000);
+ assert.equal(await saver(directory,{maxBytes:2000})('huge'),'store_byte_limit');
+ assert.deepEqual(await recordsOf(directory),[old,fresh]);
+ assert.equal(await save('new'),'published');
+ const left=await recordsOf(directory);assert.equal(left.length,2);assert.ok(left.includes(fresh)&&!left.includes(old));
+ await seedRecord(directory,'c',{created_ms:now},50_000);
+ assert.equal(await save('blocked'),'store_byte_limit');
+ assert.equal((await recordsOf(directory)).length,3);
+});
+test('a stale writer lock is recovered; a live or fresh one is not',async t=>{
+ const dead=spawnSync(process.execPath,['--eval','']).pid;
+ const cases=[['dead PID',String(dead),0,'published'],['live PID',String(process.pid),2*60_000,'store_busy'],['fresh empty lock','',0,'store_busy'],
+  ['old empty lock','',2*60_000,'published'],['old garbage lock','not a pid',2*60_000,'published']];
+ for(const [name,content,age,expected] of cases){
+  const {directory}=await fixture(t),lock=path.join(directory,'.writer.lock');
+  await fs.writeFile(lock,content);const at=new Date(Date.now()-age);await fs.utimes(lock,at,at);
+  assert.equal(await saver(directory)('x'),expected,name);
+  if(expected==='published') await assert.rejects(fs.lstat(lock),{code:'ENOENT'},name);
+  else assert.equal(await fs.readFile(lock,'utf8'),content,name);
+ }
+});
+test('a PID that may not be signalled, or a second lock conflict, stays busy',async t=>{
+ const {directory}=await fixture(t),lock=path.join(directory,'.writer.lock');await fs.writeFile(lock,'4242');
+ const kill=t.mock.method(process,'kill',()=>{throw Object.assign(new Error('denied'),{code:'EPERM'});});
+ assert.equal(await saver(directory)('x'),'store_busy');
+ kill.mock.mockImplementation(()=>{throw Object.assign(new Error('gone'),{code:'ESRCH'});});
+ let opens=0;const io={...fs,open:async(file,...rest)=>{if(file===lock){opens++;throw Object.assign(new Error('exists'),{code:'EEXIST'});}return fs.open(file,...rest);}};
+ assert.equal(await saver(directory,{io})('x'),'store_busy');assert.equal(opens,2);
 });

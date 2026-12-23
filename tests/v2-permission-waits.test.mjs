@@ -1,4 +1,5 @@
 // 0.3.3: permission waits (r35). Logged asks that are safe now auto-allow; MUST-ASK forms still ask.
+import './setup-isolation.mjs';
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
@@ -11,6 +12,8 @@ import { startsBackground, decideAutoPermission } from '../plugins/v2/auto-permi
 const root = fs.mkdtempSync(path.join(os.tmpdir(), 'r35-'));
 const P = path.join(root, 'proj'), OTHER = path.join(root, 'other');
 for (const dir of [P, path.join(P, 'backend'), path.join(P, '.review'), path.join(OTHER, '.git')]) fs.mkdirSync(dir, { recursive: true });
+// Enough ../ to reach / from P/backend, however deep the temp dir is.
+const UP = '../'.repeat(path.join(P, 'backend').split(path.sep).filter(Boolean).length);
 const project = { directory: P, roots: [P] };
 const noDeploy = { ...project, noPushDeploy: true };
 const check = (command, cwd = P, p = project) => fullAutoShellCheck(command, cwd, p, { home: '/home/nobody' });
@@ -30,7 +33,7 @@ test('literal variables, for-loop values and && cd chains resolve redirect targe
 });
 
 test('unsafe variable and cd forms still ask', () => {
-  for (const command of ['echo x > $OUT', 'cd backend; (echo x > ../../../../etc/escape.txt)', 'cd backend || echo x > ../../../../etc/e', 'B=/tmp/opencode/base; rm -rf $B', 'rm -rf $X/y', 'echo > ../$V/x',
+  for (const command of ['echo x > $OUT', `cd backend; (echo x > ${UP}etc/escape.txt)`, `cd backend || echo x > ${UP}etc/e`, 'B=/tmp/opencode/base; rm -rf $B', 'rm -rf $X/y', 'echo > ../$V/x',
     'cd /tmp && rm -rf data', 'cat .review/secret-scan.txt > ~/.ssh/config'])
     assert.notDeepEqual(check(command), [], command);
 });

@@ -414,8 +414,8 @@ ceiling or a promised percentage saving.
 
 Compression only considers results from 4,096 characters up to 1 MiB and requires
 at least 512 characters and 15% savings, including retrieval instructions. The
-private original store is bounded; once full, new results pass through instead of
-evicting evidence. These are character reductions, not measured subscription-token
+private original store is bounded; once full, it evicts originals older than 7 days,
+and new results pass through when none are that old. These are character reductions, not measured subscription-token
 savings. Provider-hosted tools and background completion results are not covered
 by this local compression hook.
 
@@ -686,7 +686,7 @@ python3 scripts/audit_public.py
 python3 install.py install --source "$PWD"
 ```
 
-Both suites run with a fresh `HARNESS_STATE_DIR` under the OS temp dir (`npm test` loads `tests/setup-isolation.mjs` with `--import`; every Python test module imports `tests/__init__.py` first). They refuse to start when an inherited `HARNESS_STATE_DIR` or `HARNESS_OPENCODE_DB` points outside the temp dir, so a shell with a live `env.sh` sourced can no longer write test records into a live state directory. Run Node tests through `npm test`, not bare `node --test`.
+Both suites run with a fresh `HARNESS_STATE_DIR` under the OS temp dir (`npm test` loads `tests/setup-isolation.mjs` with `--import`; every Python test module imports `tests/__init__.py` first). They refuse to start when an inherited `HARNESS_STATE_DIR` or `HARNESS_OPENCODE_DB` points outside the temp dir, so a shell with a live `env.sh` sourced can no longer write test records into a live state directory. Every `tests/*.test.mjs` also imports the setup first, so a single file run with bare `node --test` is isolated too.
 
 Default installation: `~/.local/share/opencode-usage-harness`. The installer prints the installed version; it never edits shell startup files or starts a service. Add its bin directory yourself if desired:
 

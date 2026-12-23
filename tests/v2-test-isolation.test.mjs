@@ -1,3 +1,4 @@
+import './setup-isolation.mjs';
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { execFile } from 'node:child_process';
@@ -15,6 +16,15 @@ const setup = fileURLToPath(new URL('./setup-isolation.mjs', import.meta.url));
 test('the runner isolation setup is loaded: HARNESS_STATE_DIR is a fresh dir under the OS temp dir', () => {
   assert.equal(process.env.HARNESS_TEST_ISOLATED, '1', 'run the suite with `npm test` (node --import ./tests/setup-isolation.mjs --test ...)');
   assert.ok(underTemp(process.env.HARNESS_STATE_DIR), process.env.HARNESS_STATE_DIR);
+});
+
+test('every Node test file imports the isolation setup first, so running it directly is isolated too', async () => {
+  const missing = [];
+  for (const name of (await readdir(path.join(root, 'tests'))).filter(name => name.endsWith('.test.mjs'))) {
+    const first = (await readFile(path.join(root, 'tests', name), 'utf8')).split('\n').find(line => /^\s*import\b/.test(line));
+    if (first !== "import './setup-isolation.mjs';") missing.push(name);
+  }
+  assert.deepEqual(missing, []);
 });
 
 test('no plugin module resolves its state path outside the OS temp dir', async () => {

@@ -29,6 +29,7 @@ import { rootProgressStatus, rootProgressReminder } from './root-progress.mjs';
 import { createTerminalSettler, terminalSettlementEligibility } from './terminal-settlement.mjs';
 import { createDispatchCanceller, cancelInputSchema } from './task-dispatch-cancel.mjs';
 import { createResultDelivery } from './result-delivery.mjs';
+import { FINAL_REPORT_LIMIT, truncateReport } from './report-truncation.mjs';
 import { parkMonitor as defaultParkMonitor, parkedResult } from './park-yield.mjs';
 import { createRouterCompactor } from './router-maintenance.mjs';
 import { dispatchThrottle, budgetBrake, throttleDemotion, throttleCode, throttleDenialRecord, logThrottleEvent } from './quota-throttle.mjs';
@@ -224,11 +225,10 @@ export function jsonMetadata(value) {
     return plain && typeof plain === 'object' && !Array.isArray(plain) ? plain : undefined;
   } catch { return undefined; }
 }
-export const HANDOFF_RESULT_LIMIT = 16000;
+export const HANDOFF_RESULT_LIMIT = FINAL_REPORT_LIMIT;
 export function boundedReport(value, limit = HANDOFF_RESULT_LIMIT) {
   const text = typeof value === 'string' ? value : '';
-  if (text.length <= limit) return { text, truncated:false, length:text.length };
-  return { text:`${text.slice(0, limit)}\n[harness: final report truncated at ${limit} of ${text.length} characters]`, truncated:true, length:text.length };
+  return { text:truncateReport(text, limit), truncated:text.length > limit, length:text.length };
 }
 // Native results always carry output.status; harness-only states (compacting,
 // awaiting_continuation) are not task completion and map to running.

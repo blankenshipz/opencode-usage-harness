@@ -1,3 +1,4 @@
+import './setup-isolation.mjs';
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { rootProgressStatus, ROOT_PROGRESS_MS } from '../plugins/v2/root-progress.mjs';

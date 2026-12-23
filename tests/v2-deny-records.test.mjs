@@ -1,4 +1,5 @@
 // 0.4.7: hard denies write workrelay 0.6.0 deny records to the park log (Fable dec6 M3).
+import './setup-isolation.mjs';
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import fs from 'node:fs';

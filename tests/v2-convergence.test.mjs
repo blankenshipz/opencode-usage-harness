@@ -1,3 +1,4 @@
+import './setup-isolation.mjs';
 import {test} from 'node:test';
 import assert from 'node:assert/strict';
 import {observeAdmission, convergenceAdvice, recordProgress, normalizeProgressEvidence, progressEvidenceSchema, userActions} from '../plugins/v2/convergence.mjs';

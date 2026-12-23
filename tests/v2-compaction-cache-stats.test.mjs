@@ -1,4 +1,5 @@
 // dec10 item 7 (b1 H3): compaction cache statistics.
+import './setup-isolation.mjs';
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { createCompactionCacheStats, stepCacheStats, installCompactionCacheStats } from '../plugins/v2/compaction-cache-stats.mjs';

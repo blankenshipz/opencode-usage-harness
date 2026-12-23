@@ -1,4 +1,5 @@
 // dec10 item 1 (b1 H1): the masking trigger uses the real context of the last completed step.
+import './setup-isolation.mjs';
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { installObservationMasking, contextTokensFromUsage, triggerContext, effectiveTriggerTokens, estimateTokens } from '../plugins/v2/observation-masking.mjs';

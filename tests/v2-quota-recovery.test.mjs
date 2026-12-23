@@ -1,3 +1,4 @@
+import './setup-isolation.mjs';
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { quotaRecoveryReceipt, enqueueQuotaRecovery, pendingQuotaRecovery, deliverQuotaRecovery } from '../plugins/v2/quota-recovery.mjs';

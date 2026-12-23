@@ -1,3 +1,4 @@
+import './setup-isolation.mjs';
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { budgetBrake, weeklyProjection, dispatchThrottle, installQuotaSampler, sampleQuota, QUOTA_SAMPLE_MS } from '../plugins/v2/quota-throttle.mjs';

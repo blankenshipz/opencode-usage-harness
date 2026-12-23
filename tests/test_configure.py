@@ -316,6 +316,14 @@ class ConfigureTests(unittest.TestCase):
                 done=run(*extra); self.assertEqual(done.returncode,2,extra); self.assertNotIn('Traceback',done.stderr)
             (config/'configure-choices.json').write_text('{')
             done=run(); self.assertEqual(done.returncode,2); self.assertNotIn('Traceback',done.stderr)
+            # Valid JSON with invalid values fails the same way.
+            for text in ('{"shell_policy":"bogus"}','[]'):
+                with self.subTest(choices=text):
+                    (config/'configure-choices.json').write_text(text)
+                    done=run(); self.assertEqual(done.returncode,2,done.stderr); self.assertNotIn('Traceback',done.stderr)
+                    self.assertIn('configure-choices.json is invalid (',done.stderr)
+                    self.assertIn('invalid persisted configure choices',done.stderr); self.assertIn('nothing was changed',done.stderr)
+                    self.assertEqual((config/'configure-choices.json').read_text(),text)
             self.assertEqual((config/'opencode.json').read_text(),'{}')
 
     def test_symlinked_policy_is_kept_without_changing_its_target(self):

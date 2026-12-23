@@ -454,7 +454,7 @@ def load_choices(path):
     if not isinstance(value,dict) or value.get('shell_policy',DEFAULT_SHELL_POLICY) not in SHELL_POLICIES or not isinstance(value.get('tmp_scratch',False),bool) \
             or not valid_compaction_tokens(value.get('compaction_tokens',DEFAULT_COMPACTION_TOKENS)) \
             or not valid_full_auto_projects(value.get('full_auto_projects',[])):
-        raise SystemExit(f'{path}: invalid persisted configure choices')
+        raise ValueError('invalid persisted configure choices')
     return value
 
 def atomic_write_text(target,text):
@@ -526,7 +526,7 @@ def main():
         except INPUT_ERRORS as error:
             p.error(f'installed {policy_path} is invalid ({describe_error(error)}); nothing was changed. Pass --routing-policy FILE to replace it or --no-routing-policy to remove it')
     try: choices=load_choices(choices_path)
-    except INPUT_ERRORS as error: p.error(f'{choices_path} is not readable JSON ({describe_error(error)}); nothing was changed')
+    except INPUT_ERRORS as error: p.error(f'{choices_path} is invalid ({describe_error(error)}); nothing was changed')
     shell_policy=a.shell_policy or choices.get('shell_policy') or DEFAULT_SHELL_POLICY
     tmp_scratch=a.allow_tmp_scratch if a.allow_tmp_scratch is not None else choices.get('tmp_scratch',False)
     compaction_tokens=a.compaction_tokens if a.compaction_tokens is not None else choices.get('compaction_tokens',DEFAULT_COMPACTION_TOKENS)

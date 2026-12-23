@@ -1,5 +1,6 @@
 // 0.3.4 (r36/r37): protected locations ask for read tools and read-only shell under full-auto;
 // source/test files named like secrets are code, not secrets.
+import './setup-isolation.mjs';
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { execFileSync } from 'node:child_process';

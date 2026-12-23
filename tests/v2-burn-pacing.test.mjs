@@ -1,3 +1,4 @@
+import './setup-isolation.mjs';
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { windowBurn, windowKey, burnAhead, resetBurnSamples } from '../plugins/v2/burn-pacing.mjs';

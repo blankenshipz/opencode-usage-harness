@@ -2,6 +2,7 @@ import tests  # noqa: F401  isolation guard: fresh temp HARNESS_STATE_DIR, refus
 import importlib.util
 import json
 from pathlib import Path
+import re
 import shutil
 import subprocess
 import sys
@@ -40,6 +41,18 @@ def real_node() -> Path | None:
         return None
     run = subprocess.run([found, "-p", "process.execPath"], capture_output=True, text=True, timeout=60)
     return Path(run.stdout.strip()).resolve() if run.returncode == 0 and run.stdout.strip() else None
+
+
+class VersionConsistencyTests(unittest.TestCase):
+    def test_version_package_and_changelog_agree(self):
+        version = (ROOT / "VERSION").read_text().strip()
+        package = json.loads((ROOT / "package.json").read_text())["version"]
+        # Staging writes VERSION as "<version>-<shortsha>"; only the base version must match.
+        base = re.match(r"\d+\.\d+\.\d+(?=-|$)", version)
+        self.assertIsNotNone(base, version)
+        self.assertIn(package, (version, base.group()))
+        heading = next(line for line in (ROOT / "CHANGELOG.md").read_text().splitlines() if line.startswith("## "))
+        self.assertRegex(heading, rf"^## (\[Unreleased\]|\[?{re.escape(package)}\]?(\s|$))")
 
 
 class StagedReleaseTests(unittest.TestCase):

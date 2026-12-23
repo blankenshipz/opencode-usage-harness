@@ -1,4 +1,5 @@
 // r32 item 1: observation-masking telemetry, stop events, store pruning and the summary report.
+import './setup-isolation.mjs';
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import fs from 'node:fs';

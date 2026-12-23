@@ -1,4 +1,5 @@
 // Regression cases for the 0.4.0 hard-deny classifier (hardDenyCheck: structured rules on the parsed command).
+import './setup-isolation.mjs';
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import fs from 'node:fs';

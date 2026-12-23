@@ -1,11 +1,12 @@
+import './setup-isolation.mjs';
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import fsp from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
-import { createResultDelivery, deliveryDecision, resultDeliveryID, resultSyntheticInput, RESULT_DELIVERY_GRACE_MS } from '../plugins/v2/result-delivery.mjs';
-import { installTaskDispatch } from '../plugins/v2/task-dispatch.mjs';
+import { createResultDelivery, deliveredReport, deliveryDecision, RESULT_DELIVERY_REPORT_LIMIT, resultDeliveryID, resultSyntheticInput, RESULT_DELIVERY_GRACE_MS } from '../plugins/v2/result-delivery.mjs';
+import { boundedReport, HANDOFF_RESULT_LIMIT, installTaskDispatch } from '../plugins/v2/task-dispatch.mjs';
 import { createRegistry } from '../plugins/v2/dispatch-registry.mjs';
 import { setIntent } from '../plugins/v2/task-intent.mjs';
 
@@ -63,6 +64,23 @@ function harness({ record = {}, evidence, synthetic } = {}) {
     schedule:(fn, ms) => { scheduled.push({ fn, ms }); return scheduled.length; }, cancel:() => {} });
   return { local, sent, scheduled, queries, delivery:delivery_, advance:ms => { clock += ms; } };
 }
+
+test('an oversized report keeps its head and its closing verdict, identically on both paths', () => {
+  assert.equal(RESULT_DELIVERY_REPORT_LIMIT, HANDOFF_RESULT_LIMIT);
+  const verdict = '\nVERDICT: needs_fixes', exact = 'x'.repeat(16000 - verdict.length) + verdict;
+  assert.equal(deliveredReport(exact, 'succeeded'), exact);
+  assert.deepEqual(boundedReport(exact), { text:exact, truncated:false, length:16000 });
+  const report = `HEAD${'a'.repeat(9996)}${'b'.repeat(1049)}${'c'.repeat(6000 - verdict.length)}${verdict}`, note = `\n[harness: final report truncated at 16000 of ${report.length} characters]\n`;
+  const shown = deliveredReport(report, 'succeeded');
+  assert.equal(shown, report.slice(0, 10000) + note + report.slice(-6000));
+  assert.ok(shown.startsWith('HEAD') && shown.endsWith(verdict) && !shown.includes('b'));
+  assert.equal(shown.length, 16000 + note.length);
+  assert.deepEqual(boundedReport(report), { text:shown, truncated:true, length:report.length });
+  assert.ok(resultSyntheticInput({ delivery:delivery(), childID:'child', outcome:'succeeded', report, reason:'x' }).text.includes(`${verdict}\n</subagent>`));
+  // A smaller custom limit is split in the same 10:6 proportion; a zero tail must not return the whole text.
+  assert.equal(boundedReport('0123456789'.repeat(4), 16).text, '0123456789\n[harness: final report truncated at 16 of 40 characters]\n456789');
+  assert.equal(boundedReport('abc', 1).text, 'a\n[harness: final report truncated at 1 of 3 characters]\n');
+});
 
 test('an aborted foreground wait whose child succeeded is delivered once and recorded as succeeded', async () => {
   const h = harness({ record:{ resultDelivery:delivery({ toolReturned:false }) }, evidence:{ terminal:succeeded, tool:{ status:'error', errorType:'aborted' }, notices:[] } });

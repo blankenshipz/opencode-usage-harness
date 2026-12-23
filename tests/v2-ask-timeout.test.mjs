@@ -1,3 +1,4 @@
+import './setup-isolation.mjs';
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { createParkMonitor, installParkYield, ASK_TIMEOUT_MS, askTimeoutMessage } from '../plugins/v2/park-yield.mjs';

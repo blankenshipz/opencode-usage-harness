@@ -1,3 +1,4 @@
+import './setup-isolation.mjs';
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { holdWake, routerCompactionDue, createRouterCompactor, routerCompactionTokens, ROUTER_WAKE_HOLD_MS, ROUTER_COMPACTION_TOKENS } from '../plugins/v2/router-maintenance.mjs';
