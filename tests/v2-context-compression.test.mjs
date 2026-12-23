@@ -252,7 +252,7 @@ test('near-miss structured results are now prepared, with a retrieval marker; pr
  assert.equal(reasons.length,statusOut+3);
 });
 
-const DAY=24*60*60*1000;
+const MINUTE=60*1000,HOUR=60*MINUTE,DAY=24*HOUR;
 const saver=(directory,options)=>async id=>{
  const reasons=[],result=await createOutputStore(directory,options)({...base,id},0,source,compactToolText(source,'json'),r=>reasons.push(r));
  return result?'published':reasons.at(-1);
@@ -272,8 +272,8 @@ test('only published records count towards the record limit',async t=>{
  assert.equal((await recordsOf(directory)).length,3);
  assert.ok((await fs.stat(path.join(directory,'masked'))).isDirectory());
 });
-test('a full store evicts only as many records older than 7 days as needed, oldest first',async t=>{
- const {directory}=await fixture(t),now=Date.now(),save=saver(directory,{maxRecords:3});
+test('a full store evicts only as many records past the retention floor as needed, oldest first',async t=>{
+ const {directory}=await fixture(t),now=Date.now(),save=saver(directory,{maxRecords:3,now:()=>now,minRetentionMs:7*DAY});
  const older=await seedRecord(directory,'a',{created_ms:now-8*DAY}),oldest=await seedRecord(directory,'b',{created_ms:now-9*DAY}),fresh=await seedRecord(directory,'c',{created_ms:now-6*DAY});
  assert.equal(await save('one'),'published');
  let left=await recordsOf(directory);assert.equal(left.length,3);assert.ok(left.includes(older)&&left.includes(fresh)&&!left.includes(oldest));
@@ -290,9 +290,9 @@ test('records with missing or corrupt metadata are evictable without throwing',a
  }
 });
 test('the byte budget evicts old records too, and deletes nothing when that cannot make room',async t=>{
- const {directory}=await fixture(t),now=Date.now(),maxBytes=60_000,save=saver(directory,{maxBytes});
+ const {directory}=await fixture(t),now=Date.now(),maxBytes=60_000,save=saver(directory,{maxBytes,now:()=>now});
  const old=await seedRecord(directory,'a',{created_ms:now-8*DAY},50_000),fresh=await seedRecord(directory,'b',{created_ms:now},1000);
- assert.equal(await saver(directory,{maxBytes:2000})('huge'),'store_byte_limit');
+ assert.equal(await saver(directory,{maxBytes:2000,now:()=>now})('huge'),'store_byte_limit');
  assert.deepEqual(await recordsOf(directory),[old,fresh]);
  assert.equal(await save('new'),'published');
  const left=await recordsOf(directory);assert.equal(left.length,2);assert.ok(left.includes(fresh)&&!left.includes(old));
@@ -319,4 +319,131 @@ test('a PID that may not be signalled, or a second lock conflict, stays busy',as
  kill.mock.mockImplementation(()=>{throw Object.assign(new Error('gone'),{code:'ESRCH'});});
  let opens=0;const io={...fs,open:async(file,...rest)=>{if(file===lock){opens++;throw Object.assign(new Error('exists'),{code:'EEXIST'});}return fs.open(file,...rest);}};
  assert.equal(await saver(directory,{io})('x'),'store_busy');assert.equal(opens,2);
+});
+
+// Reuses one store, unlike saver(), so its record cache and callbacks persist across writes.
+const reuse=(directory,options)=>{
+ const store=createOutputStore(directory,options);
+ return async id=>{const reasons=[];return await store({...base,id},0,source,compactToolText(source,'json'),r=>reasons.push(r))?'published':reasons.at(-1);};
+};
+test('a full store of records older than an hour keeps accepting results; younger ones are never evicted',async t=>{
+ const now=Date.now();
+ for(const [age,expected] of [[2*HOUR,'published'],[10*MINUTE,'store_record_limit']]){
+  const {directory}=await fixture(t),names=[];
+  for(const [i,letter] of ['a','b','c','d'].entries()) names.push(await seedRecord(directory,letter,{created_ms:now-age-i*1000}));
+  assert.equal(await saver(directory,{maxRecords:4,now:()=>now})('new'),expected);
+  const left=await recordsOf(directory);assert.equal(left.length,4);
+  assert.deepEqual(names.filter(x=>!left.includes(x)),expected==='published'?[names[3]]:[]);
+ }
+});
+test('eviction order is unverifiable, week-old, then hour-old; one event per tier reports the count',async t=>{
+ const {directory}=await fixture(t),now=Date.now(),events=[];
+ const young=await seedRecord(directory,'a',{created_ms:now-10*MINUTE}),hours=await seedRecord(directory,'b',{created_ms:now-2*HOUR});
+ const week=await seedRecord(directory,'c',{created_ms:now-9*DAY}),corrupt=await seedRecord(directory,'d','{');
+ const save=reuse(directory,{maxRecords:4,now:()=>now,onEvicted:e=>events.push(e)});
+ for(const [i,gone] of [corrupt,week,hours].entries()){
+  const before=await recordsOf(directory);
+  assert.equal(await save(`new-${i}`),'published');
+  const after=await recordsOf(directory);assert.deepEqual(before.filter(x=>!after.includes(x)),[gone]);
+ }
+ assert.equal(await save('blocked'),'store_record_limit');assert.ok((await recordsOf(directory)).includes(young));
+ assert.deepEqual(events,['unverifiable','expired','capacity'].map(reason=>({sessionID:'session',reason,count:1})));
+
+ const many=(await fixture(t)).directory,batch=[];
+ for(const [letter,age] of [['a',2*HOUR],['b',3*HOUR],['c',8*DAY],['d',9*DAY]]) await seedRecord(many,letter,{created_ms:now-age});
+ assert.equal(await saver(many,{maxRecords:2,now:()=>now,onEvicted:e=>{batch.push([e.reason,e.count]);throw Error('telemetry unavailable');}})('new'),'published');
+ assert.deepEqual(batch,[['expired',2],['capacity',1]]);
+ assert.equal((await recordsOf(many)).length,2);
+});
+test('a record dated slightly ahead is protected; one dated days ahead is evicted first',async t=>{
+ const {directory}=await fixture(t),now=Date.now(),save=saver(directory,{maxRecords:3,now:()=>now});
+ const step=await seedRecord(directory,'a',{created_ms:now+5*MINUTE}),far=await seedRecord(directory,'b',{created_ms:now+2*DAY}),old=await seedRecord(directory,'c',{created_ms:now-9*DAY});
+ assert.equal(await save('one'),'published');
+ let left=await recordsOf(directory);assert.ok(!left.includes(far)&&left.includes(old)&&left.includes(step));
+ assert.equal(await save('two'),'published');
+ assert.equal(await save('three'),'store_record_limit');
+ assert.ok((await recordsOf(directory)).includes(step));
+});
+test('the byte limit evicts only enough hour-old records',async t=>{
+ const {directory}=await fixture(t),now=Date.now();
+ const newer=await seedRecord(directory,'a',{created_ms:now-2*HOUR},30_000),older=await seedRecord(directory,'b',{created_ms:now-3*HOUR},30_000);
+ assert.equal(await saver(directory,{maxBytes:70_000,now:()=>now})('new'),'published');
+ const left=await recordsOf(directory);assert.equal(left.length,2);assert.ok(left.includes(newer)&&!left.includes(older));
+});
+test('a record that cannot be removed neither fails nor blocks the write',async t=>{
+ const {directory}=await fixture(t),now=Date.now(),events=[];
+ const stuck=await seedRecord(directory,'a',{created_ms:now-3*HOUR}),next=await seedRecord(directory,'b',{created_ms:now-2*HOUR});
+ const io={...fs,rm:async(file,...rest)=>{if(file===path.join(directory,stuck))throw Object.assign(new Error('denied'),{code:'EACCES'});return fs.rm(file,...rest);}};
+ const save=reuse(directory,{io,maxRecords:2,now:()=>now,onEvicted:e=>events.push([e.reason,e.count])});
+ assert.equal(await save('one'),'published');
+ let left=await recordsOf(directory);assert.ok(left.includes(stuck)&&!left.includes(next));
+ assert.equal(await save('two'),'store_record_limit');
+ assert.deepEqual(await recordsOf(directory),left);assert.deepEqual(events,[['capacity',1]]);
+});
+test('known records are not read again; records added or removed by another process are noticed',async t=>{
+ const {directory}=await fixture(t),now=Date.now(),reads=[];
+ for(let i=0;i<50;i++){
+  const name=i.toString(16).padStart(64,'0');await fs.mkdir(path.join(directory,name));
+  await fs.writeFile(path.join(directory,name,'metadata.json'),JSON.stringify({created_ms:now}));
+ }
+ const counted=method=>async(file,...rest)=>{if(/^0{60}/.test(path.relative(directory,String(file))))reads.push(file);return fs[method](file,...rest);};
+ const io={...fs,lstat:counted('lstat'),readFile:counted('readFile'),open:counted('open'),readdir:counted('readdir')};
+ const save=reuse(directory,{io,maxRecords:52,now:()=>now});
+ assert.equal(await save('one'),'published');assert.equal(reads.length,150);
+ reads.length=0;assert.equal(await save('two'),'published');assert.deepEqual(reads,[]);
+ await fs.rm(path.join(directory,'0'.repeat(64)),{recursive:true});await seedRecord(directory,'a',{created_ms:now});
+ assert.equal(await save('three'),'store_record_limit');
+ await fs.rm(path.join(directory,'a'.repeat(64)),{recursive:true});
+ assert.equal(await save('three'),'published');
+ assert.deepEqual(reads,[]);
+});
+test('a transient read error protects the record for that write only',async t=>{
+ for(const method of ['open','lstat']){
+  const {directory}=await fixture(t),now=Date.now(),old=await seedRecord(directory,'a',{created_ms:now-9*DAY});
+  let failing=true;
+  const io={...fs,[method]:async(file,...rest)=>{if(failing&&String(file).startsWith(path.join(directory,old)))throw Object.assign(new Error('too many open files'),{code:'EMFILE'});return fs[method](file,...rest);}};
+  const save=reuse(directory,{io,maxRecords:1,now:()=>now});
+  assert.equal(await save('one'),'store_record_limit',method);assert.deepEqual(await recordsOf(directory),[old]);
+  failing=false;
+  assert.equal(await save('one'),'published',method);assert.ok(!(await recordsOf(directory)).includes(old));
+ }
+});
+test('abandoned .pending directories are removed, at most 8 per write, without failing it',async t=>{
+ const {directory}=await fixture(t),now=Date.now(),at=new Date(now-2*HOUR);
+ const make=async(name,old)=>{const dir=path.join(directory,name);await fs.mkdir(dir);await fs.writeFile(path.join(dir,'original.txt'),'x');if(old)await fs.utimes(dir,at,at);};
+ await make('masked',true);await make('.pending-fresh',false);for(let i=0;i<10;i++)await make(`.pending-${i}`,true);
+ const pending=async()=>(await fs.readdir(directory)).filter(x=>x.startsWith('.pending-'));
+ const broken={...fs,rm:async()=>{throw Object.assign(new Error('denied'),{code:'EACCES'});}};
+ assert.equal(await saver(directory,{io:broken,now:()=>now})('zero'),'published');assert.equal((await pending()).length,11);
+ assert.equal(await saver(directory,{now:()=>now})('one'),'published');assert.equal((await pending()).length,3);
+ assert.equal(await saver(directory,{now:()=>now})('two'),'published');assert.deepEqual(await pending(),['.pending-fresh']);
+ assert.ok((await fs.stat(path.join(directory,'masked'))).isDirectory());
+});
+test('the installed store reports evictions at the default 1024-record limit',async t=>{
+ const {directory}=await fixture(t),hooks={},events=[],created_ms=Date.now()-2*HOUR;
+ for(let i=0;i<1024;i++){
+  const name=i.toString(16).padStart(64,'0');await fs.mkdir(path.join(directory,name));
+  await fs.writeFile(path.join(directory,name,'metadata.json'),JSON.stringify({created_ms:created_ms+i}));
+ }
+ await installContextCompression({tool:{hook:async(n,fn)=>{hooks[n]=fn;}}},{snapshotDirectory:directory,diagnostics:{record:e=>events.push(e)}});
+ const e={...base,status:'completed',result:{content:source}};await hooks['execute.before'](e);await hooks['execute.after'](e);
+ assert.deepEqual(events[0],{type:'store_eviction',sessionID:'session',reason:'capacity',count:1});assert.equal(events[1].reason,'prepared');
+ const left=await recordsOf(directory);assert.equal(left.length,1024);assert.ok(!left.includes('0'.repeat(64)));
+});
+test('masked and failed original reads are observed without paths; lookalike paths are not',async t=>{
+ const {directory}=await fixture(t),hooks={},events=[],hex='a'.repeat(64);
+ await installContextCompression({tool:{hook:async(n,fn)=>{hooks[n]=fn;}}},{snapshotDirectory:directory,diagnostics:{record:e=>events.push(e)}});
+ const read=async(file,status)=>{
+  events.length=0;const e={...base,id:'read',tool:'read',input:{path:file},status,result:{content:'text'}};
+  await hooks['execute.before'](e);await hooks['execute.after'](e);
+  assert.ok(!JSON.stringify(events).includes(hex));
+  return events.filter(x=>x.type!=='candidate');
+ };
+ const masked=path.join(directory,'masked',hex,'chunks.jsonl'),compressed=path.join(directory,hex,'original.txt');
+ assert.deepEqual(await read(masked,'completed'),[{type:'native_original_retrieval',sessionID:'session',reason:'masked'}]);
+ assert.deepEqual(await read(compressed,'completed'),[{type:'native_original_retrieval',sessionID:'session'}]);
+ for(const file of [masked,compressed]) assert.deepEqual(await read(file,'error'),[{type:'original_read_failed',sessionID:'session'}]);
+ for(const file of [path.join(directory,'masked','masked',hex,'chunks.jsonl'),path.join(directory,'other',hex,'chunks.jsonl'),path.join(`${directory}-copy`,'masked',hex,'chunks.jsonl'),
+  path.join(directory,'masked','abc','chunks.jsonl'),path.join(directory,'masked',hex,'metadata.json'),undefined])
+  for(const status of ['completed','error']) assert.deepEqual(await read(file,status),[],String(file));
 });

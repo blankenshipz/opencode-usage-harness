@@ -6,6 +6,7 @@ import fs from 'node:fs';
 import fsp from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
+import { randomUUID } from 'node:crypto';
 import { execFileSync } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
 import { installObservationMasking, createMaskStore, createStateStore, pruneMaskStore, sessionStateName,
@@ -122,6 +123,42 @@ test('r32 #1: prune evicts idle sessions (state + originals), orphans and stale 
   } finally { await fsp.rm(root, { recursive: true, force: true }); }
 });
 
+test('prune removes abandoned state temp files; fresh ones and unrelated files stay', async () => {
+  const root = await fsp.mkdtemp(path.join(os.tmpdir(), 'mask-prune-'));
+  const now = Date.now();
+  try {
+    const { maskDir, stateDir } = await seedStore(root, { now, sessions: { ses_new: { ageMs: 1000 } } });
+    const state = sessionStateName('ses_new');
+    const abandoned = `${state}.${randomUUID()}.tmp`, fresh = `${state}.${randomUUID()}.tmp`;
+    const unrelated = ['notes.tmp', `${state}.tmp`, `${state}.${randomUUID()}.tmp.bak`];
+    const old = new Date(now - 2 * 3600_000);
+    for (const name of [abandoned, fresh, ...unrelated]) await fsp.writeFile(path.join(stateDir, name), '{}');
+    for (const name of [abandoned, ...unrelated]) await fsp.utimes(path.join(stateDir, name), old, old);
+    const result = await pruneMaskStore({ maskDir, stateDir, now });
+    assert.deepEqual((await fsp.readdir(stateDir)).sort(), [state, fresh, ...unrelated].sort());
+    assert.equal(result.pending, 1); assert.deepEqual(result.reasons, { pending: 1 });
+    assert.equal(await ownedBy(maskDir, 'ses_new'), 2);
+  } finally { await fsp.rm(root, { recursive: true, force: true }); }
+});
+
+test('prune of a symlinked mask store deletes nothing at its target (L-c)', async () => {
+  const root = await fsp.mkdtemp(path.join(os.tmpdir(), 'mask-prune-'));
+  const now = Date.now(), day = 24 * 3600_000;
+  try {
+    const { maskDir, stateDir } = await seedStore(root, { now, sessions: { ses_old: { ageMs: 8 * day } } });
+    const pending = path.join(maskDir, '.pending-abc'), old = new Date(now - 2 * day);
+    await fsp.mkdir(pending); await fsp.utimes(pending, old, old);
+    const link = path.join(root, 'link'); await fsp.symlink(maskDir, link);
+    const before = await fsp.readdir(maskDir);
+    const result = await pruneMaskStore({ maskDir: link, stateDir, now });
+    assert.deepEqual(await fsp.readdir(maskDir), before);
+    assert.ok(fs.existsSync(path.join(stateDir, sessionStateName('ses_old'))));
+    assert.deepEqual(result.reasons, {});
+    // The same store without the symlink is pruned, so the check above is not vacuous.
+    assert.equal((await pruneMaskStore({ maskDir, stateDir, now })).originals, 2);
+  } finally { await fsp.rm(root, { recursive: true, force: true }); }
+});
+
 test('r32 #1: size pressure evicts the least recently active idle sessions down to the low-water mark, never recent ones', async () => {
   const root = await fsp.mkdtemp(path.join(os.tmpdir(), 'mask-prune-'));
   const now = Date.now(), hour = 3600_000;
@@ -167,7 +204,7 @@ test('r32 #1: the startup prune is logged, frees store space, and evicted sessio
 test('r32 #1: summary totals masking savings and 1h-TTL events per day; the CLI and daily rollup print them', () => {
   const at = (d, h) => new Date(2026, 10, d, h).toISOString();
   const records = [
-    { at: at(20, 9), event: 'observation_mask_batch', session: 's1', results: 10, charsRemoved: 400_000, tokensRemoved: 100_000 },
+    { at: at(20, 9), event: 'observation_mask_batch', session: 's1', results: 10, charsRemoved: 400_000, tokensRemoved: 100_000, adopted: 6, adoptFallback: 1 },
     { at: at(20, 10), event: 'observation_mask_batch', session: 's1', results: 5, tokensCleared: 50_000 },
     { at: at(20, 11), event: 'observation_mask_stopped', session: 's2', reason: 'store_cap' },
     { at: at(20, 12), event: 'observation_mask_pruned', sessions: 2, originals: 7, freedBytes: 9000 },
@@ -183,10 +220,12 @@ test('r32 #1: summary totals masking savings and 1h-TTL events per day; the CLI 
   assert.equal(d.masking.batches, 2); assert.equal(d.masking.results, 15); assert.equal(d.masking.estTokensRemoved, 150_000);
   assert.equal(d.masking.charsRemoved, 600_000); assert.equal(d.masking.sessions, 1); assert.deepEqual(d.masking.stopped, { store_cap: 1 });
   assert.equal(d.masking.prunedSessions, 2);
+  assert.equal(d.masking.adopted, 6); assert.equal(d.masking.adoptFallback, 1);
   assert.equal(d.parentTtl.applied, 1); assert.equal(d.parentTtl.breakerTrips, 1); assert.equal(d.parentTtl.fallbacks, 1);
   assert.deepEqual(s['2026-11-21'].parentTtl.unsupported, { after_subscription_adapter: 1 });
   assert.deepEqual(s['2026-11-21'].auth.recoveries, { retried: 1 });
   assert.match(formatTokenSaving(s), /2 batches, 15 results, ~150000 tokens/);
+  assert.match(formatTokenSaving(s), /originals adopted 6, fallback 1/);
 
   const state = fs.mkdtempSync(path.join(os.tmpdir(), 'ts-report-'));
   fs.mkdirSync(path.join(state, 'telemetry'));

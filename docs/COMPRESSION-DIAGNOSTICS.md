@@ -7,15 +7,48 @@ reason, local processing duration, character counts, and strategy when one was
 prepared. It never records tool input, output, prompts, paths, snapshot
 references, commands, secrets, model routing data, or provider usage.
 
-Each record has `version: 1`. `candidate` records use a reason such as
-`prepared`, `unsupported_tool`, `below_minimum`, `input_over_budget`,
-`no_useful_projection`, `no_net_saving`, `store_busy`, `store_record_limit`,
-`store_byte_limit`, `disk_reserve`, `projection_over_budget`, `store_not_published`,
-or `processing_failed`. A `native_original_retrieval` record is emitted when a
+Each record has `version: 1`. `candidate` records use the reason `prepared` or
+one of these skip reasons:
+
+- **Call not eligible:** `missing_root_tracking` (the start of the call was not
+  tracked), `tool_changed` (the finished call names another tool than the tracked
+  one), `not_completed`, `protected_tool` (source, edit and control tools),
+  `unsupported_tool`, `non_text_content`.
+- **Text not eligible:** `already_projected`, `below_minimum`, `input_over_budget`
+  (over 1 MiB), `invalid_unicode`.
+- **Projection not used:** `no_useful_projection`, `projection_over_budget`,
+  `no_net_saving`.
+- **Store did not accept it:**
+  - `store_busy`: another process holds the writer lock, or this process's own
+    writer queue is full or did not reach the result within 2 seconds. When the
+    current write has already run for over 2 seconds, a new result is turned away
+    at once. A leftover lock also causes this until it can be removed:
+    - One whose process is gone is removed by the next write. One without a
+      readable owner is removed after 60 seconds, and one that names a live PID
+      but no process identity after 15 minutes.
+    - One that its live owner twice failed to remove stays until that process
+      writes again or exits.
+  - `store_record_limit`, `store_byte_limit`, `disk_reserve`: not enough room.
+  - `metadata_over_budget`: the record's metadata would exceed 4 KiB.
+  - `snapshot_conflict`: an unusable record for the same result is in the way,
+    for example one with corrupt metadata. One without metadata is replaced.
+  - `store_not_published`: not stored, with no more specific reason.
+- **Error:** `processing_failed`.
+
+A `native_original_retrieval` record is emitted when a
 native `read` call successfully reads a `chunks.jsonl` or `original.txt` artifact
 at the configured store path. It is an observed call count, not evidence that
 the whole original was read or used by a model. It covers persisted snapshots
-after restarts without recording their paths.
+after restarts without recording their paths. Reads of an original saved by
+observation masking (under `masked/`) carry `reason: masked`.
+
+An `original_read_failed` record means that a native `read` of an artifact in
+either store did not complete, for example because the original was evicted or
+the read was denied. A `store_eviction` record reports how many records (`count`)
+one write evicted, with one record per `reason`: `unverifiable`, `expired` (older
+than 7 days) or `capacity` (older than 1 hour). Its session is the one that wrote
+the new result, not the one that owned the evicted records. See
+[the store limits](CONTEXT-COMPRESSION.md#originals-and-bounded-retrieval).
 
 `processing_ms` is local elapsed time for the observed block through projection
 and optional snapshot publication (including classification on the first block),
@@ -40,11 +73,23 @@ scope. Its `context_compression` object preserves the existing prepared-result
 fields and adds `diagnostics_status` (missing evidence is unavailable), `skipped_reasons`, `processing_overhead_ms`,
 `native_original_retrievals`, `token_estimate`, and
 `invalid_diagnostic_records`, plus the bounded `diagnostics_retention` value.
+It also reports `store_evictions` (records by reason), `original_read_failures`,
+`masked_original_retrievals` (not included in `native_original_retrievals`) and
+`observed_prepared`: the count and the original and projected characters of
+`prepared` diagnostics. `prepared_results` counts only records still in the store,
+so it falls as records are evicted; `observed_prepared` does not, but it is limited
+to the diagnostics retention. Do not add the two.
 The metrics reader reads the current file and `.1`, and does not open originals
-or chunk files.
+or chunk files. It counts only record directories named with 64 lowercase
+hexadecimal characters; any other directory in the store is ignored, not reported
+in `invalid_records`. A record that has no `metadata.json`, or that is evicted
+while the metrics are read, is not counted either. A record that cannot be read
+(for example because of its permissions) or whose metadata is invalid adds one to
+`invalid_records`, and so does a store that exists but cannot be listed. An
+unparseable or invalid diagnostics line adds one to `invalid_diagnostic_records`
+and to no other counter; the other lines still count.
 
-Protected source/edit/control tools now report `protected_tool`, separately from
-`unsupported_tool`. `skipped_observed_chars` aggregates available bounded text
+`skipped_observed_chars` aggregates available bounded text
 lengths by reason; absent lengths are unknown, not evidence of zero output.
 `savings_status` explicitly reports no observed savings when no projection was
 prepared. These counters never contain source, prompts, paths or model tokens.
