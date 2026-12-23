@@ -765,3 +765,69 @@ test('W10: xargs -0 takes the whole input as one item, and parallel eval runs it
   ASK: ['ls | parallel eval', 'ls | parallel eval echo'],
   ALLOW: ["printf 'npm test' | xargs -0 sh -c", "echo 'npm test' | parallel eval", "parallel eval ::: 'npm test' 'npm run lint'", 'find docs -print0 | xargs -0 cat', "find docs -name '*.md' -print0 | xargs -0 grep -n foo", 'echo a.txt | xargs -0 cat', "printf 'a b' | xargs -0 echo"],
 }));
+
+// --- Wave 10, review ---
+
+test('W10 review M1: a secret in an option of curl or wget', () => {
+  const url = 'https://example.com';
+  const secrets = ['"$API_TOKEN"', '$API_TOKEN', '"a:$API_TOKEN"'];
+  deltaCases('w10-review-curl', {
+    // -w is printed, in every spelling.
+    DENY: [...['-w', '-sw', '-w ', '-sw ', '--write-out ', '--write-out=', '--write-o '].flatMap(option => secrets.map(secret => `curl ${option}${secret} ${url}`)), 'curl -w"$API_TOKEN" file:///dev/null', 'curl -w "%{http_code} $API_TOKEN" ' + url,
+      // In one word with its option a secret is allowed as a header or as the user only.
+      ...[...'AbcCdDeEFKmoPQrTUxXyYz'].flatMap(letter => [`curl -${letter}"$API_TOKEN" ${url}`, `curl -s${letter}"$API_TOKEN" ${url}`]), ...[...'aAeDiIoOPQRtTUwXl'].flatMap(letter => [`wget -${letter}"$API_TOKEN" ${url}`, `wget -q${letter}"$API_TOKEN" ${url}`]),
+      `curl -vH"Authorization: Bearer $API_TOKEN" ${url}`],
+    ALLOW: [...['-H', '-sH', '-H ', '-u', '-su', '-u '].flatMap(option => secrets.map(secret => `curl ${option}${secret} ${url}`)), `curl -w '%{http_code}\\n' ${url}`, `curl -w'%{http_code}' ${url}`, `curl -w"$fmt" ${url}`, `curl -w "$fmt" -H "X: $API_TOKEN" ${url}`,
+      `curl -A"$agent" -m"$seconds" ${url}`, `wget -U"$agent" -T"$seconds" ${url}`],
+  });
+});
+
+test('W10 review M2: xargs with a -n that is not known judges each item alone too', () => {
+  const two = "printf 'key.pem\\nzzz\\n' | xargs";
+  const line = "echo 'cat ops/key.pem' | xargs";
+  deltaCases('w10-review-xargs', {
+    DENY: [...['-n"$n"', '-n$n', '-n "$n"', '-n $n', '-rn"$n"', '-rn "$n"', '-n"$(cat one)"', '-n "$(cat one)"', '-n"$(nproc)"', '--max-args="$n"', '--max-args "$n"', '--max-args=$n', '-n2 -n"$n"', '-n1'].map(option => `${two} ${option} diff -rN ops nope -x`), 'echo ops docs zz | xargs -n"$n" diff -rN',
+      // The options after such a word still count.
+      ...['-P"$n" -i', '-P$n -i', '-P "$n" -i', '--max-procs="$n" -i', '-P"$n" --replace', '-n"$n" -I{}'].map(options => `${line} ${options} sh -c '{}'`), `${two} -P"$n" -l diff -rN ops nope -x`],
+    ASK: [`${line} -i"$x" sh -c '{}'`, `${line} -in"$x" sh -c 'n{}'`, `${two} -E"$x" diff -rN ops nope -x`, `${two} -l"$n" diff -rN ops nope -x`],
+    ALLOW: [`${two} -n2 diff -rN ops nope -x`, `${two} -P"$n" diff -rN ops nope -x`, 'echo a.txt b.txt | xargs -n"$n" cat', 'echo docs dest | xargs -n"$n" diff -rN', 'echo a.txt b.txt | xargs -P"$(nproc)" -n1 cat'],
+  });
+});
+
+test('W10 review M3: git diff without a usable repository compares as --no-index does', () => {
+  const base = path.join(root, 'w10-review-git');
+  const repo = path.join(base, 'repo');
+  const write = (file, text = '') => { fs.mkdirSync(path.dirname(path.join(base, file)), { recursive: true }); fs.writeFileSync(path.join(base, file), text); };
+  const gitDir = (dir, commondir) => {
+    write(`${dir}/HEAD`, 'ref: refs/heads/main\n');
+    if (commondir) write(`${dir}/commondir`, `${commondir}\n`); else for (const name of ['objects', 'refs']) fs.mkdirSync(path.join(base, dir, name));
+  };
+  for (const dir of ['repo', 'wt', 'none']) for (const file of ['ops/key.pem', 'docs/a.txt', 'dest/a.txt']) write(`${dir}/${file}`);
+  gitDir('repo/.git');
+  gitDir('repo/bare.git');
+  gitDir('repo/.git/worktrees/wt', '../..');
+  write('wt/.git', 'gitdir: ../repo/.git/worktrees/wt\n');
+  write('repo/partial/HEAD', 'ref: refs/heads/main\n');
+  const expect = (expected, cwd, commands) => { for (const command of commands) assert.equal(classifyCommand(command, path.join(base, cwd), { roots: [base] }, { home, limits }).decision, expected, `${cwd}: ${command}`); };
+  expect('DENY', 'repo', ['GIT_DIR=/nope git diff ops docs', 'GIT_DIR=/dev/null git diff ops docs', 'GIT_DIR= git diff ops docs', 'GIT_DIR=partial git diff ops docs', 'export GIT_DIR=/nope; git diff ops docs', 'env GIT_DIR=/nope git diff ops docs', 'git --git-dir=/nope diff ops docs', 'git --git-dir=/dev/null diff ops docs',
+    'git --git-dir /dev/null diff ops docs', 'git --git-dir=/nope --work-tree=. diff ops docs', 'git --git-dir="$x" diff ops docs', 'for d in .git /nope; do GIT_DIR=$d git diff ops docs; done', 'cd .git && git diff ../ops ../docs', 'git -C .git diff ../ops ../docs', 'cd .git/refs && git diff ../../ops ../../docs', 'cd bare.git && git diff ../ops ../docs']);
+  expect('ALLOW', 'repo', ['git diff ops docs', 'GIT_DIR=.git git diff ops docs', `git --git-dir=${repo}/.git diff ops docs`, 'git --git-dir=.git --work-tree=. diff ops docs', 'GIT_DIR=/nope; unset GIT_DIR; git diff ops docs', 'cd docs && git diff ../ops ../docs', 'cd .git && git --work-tree=.. diff ../ops ../docs',
+    'GIT_DIR=/nope git diff docs dest', 'GIT_DIR=/nope git diff --stat ops docs', 'cd .git && git diff ../docs ../dest', 'cd .git && git diff']);
+  // A linked worktree: `.git` is a file, and objects and refs are in the main repository.
+  expect('ALLOW', 'wt', ['git diff ops docs', 'GIT_DIR=.git git diff ops docs', 'git --git-dir=../repo/.git/worktrees/wt diff ops docs']);
+  expect('DENY', 'none', ['git diff ops docs', 'git --work-tree=. diff ops docs']);
+});
+
+test('W10 review L1: many rsync includes with many sources stay within the time budget', () => {
+  // This took 2.4 s and 1 GB; the budget is 250 ms, with room for a busy machine.
+  const command = `rsync -a ${Array.from({ length: 1300 }, (_, i) => `--include='${i}/***'`).join(' ')} --exclude='*' ${'./ '.repeat(6000)}/tmp/x/`;
+  const started = performance.now();
+  const result = classifyCommand(command, root, project, { home });
+  const took = performance.now() - started;
+  assert.deepEqual([result.decision, result.findings.at(-1).detail], ['ASK', 'budget']);
+  assert.ok(took < 600, `${took} ms`);
+  // The list is ended while it is built.
+  let ticks = 0;
+  const stop = () => { ticks += 1; if (ticks > 100) throw new Error('stop'); };
+  assert.throws(() => operandRoles('rsync', ['-a', ...Array.from({ length: 50 }, (_, i) => `--include=${i}/***`), '--exclude=*', ...Array(50).fill('./'), '/tmp/x/'].map(text => Lit(text)), stop), /stop/);
+});

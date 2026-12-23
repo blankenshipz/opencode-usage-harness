@@ -320,7 +320,7 @@ class Classifier {
     if (AWKS.has(name)) { this.awk(name, args, call); return; }
     if (INTERPRETER.test(name)) { this.interpreter(name, args, call); return; }
     if (DISK_TOOLS.test(name)) { this.deny('delete', `${name} writes disks or devices`, 'X1'); return; }
-    const roles = operandRoles(name, args);
+    const roles = operandRoles(name, args, () => this.tick());
     if (roles) {
       this.operands(name, args, roles, call);
       if (name === 'tar' || name === 'gtar') this.tarOptions(name, args, call);
@@ -1133,6 +1133,7 @@ class Classifier {
     if (NETWORK.has(name) && tainted.length) {
       const roles = operandRoles(name, args);
       if (roles.sent?.some(value => value.taint?.secret)) this.deny('secret', `${name} sends a secret variable in the URL or body`, 'S4');
+      if (roles.printed?.some(value => value.taint?.secret)) this.deny('secret', `${name} prints a secret variable`, 'S4');
       if (roles.verbose) this.deny('secret', `${name} prints request headers that hold a secret variable`, 'S4');
     }
     const fed = call.record.redirects.some(r => r.op.startsWith('<<') && (r.body ?? r.target)?.taint?.secret);
@@ -1447,7 +1448,7 @@ class Classifier {
   outsideRepository(parsed, call, { workTree, gitDir }) {
     if (parsed.operands.length !== 2 || call.remote || call.container || !isExact(call.cwd) || (workTree && !isExact(workTree))) return false;
     return knownValues(call.cwd).some(cwd => {
-      const tops = workTree ? knownValues(workTree).map(text => joinPath(cwd, text)) : [gitDir ? cwd : this.gitInfo(cwd)?.toplevel].filter(Boolean);
+      const tops = this.workTrees(cwd, workTree, gitDir?.hint?.unset ? null : gitDir);
       const real = target => resolvePhysical(target, { links: this.links });
       // A path may be written by way of a symlink to the checkout, and a link in the checkout is a path in it.
       const within = target => tops.some(top => contains(path.posix.normalize(top), path.posix.normalize(target)) || contains(real(top), real(target)));
@@ -1455,6 +1456,20 @@ class Classifier {
       const operands = parsed.operands.map(value => knownValues(value).map(text => joinPath(cwd, text)).filter(target => this.mayHold(target)));
       return operands.every(targets => targets.length) && operands.flat().some(target => !within(target));
     });
+  }
+  /** The top directories of the checkout that git uses in `cwd`; none when it finds no repository, or only the inside of one. */
+  workTrees(cwd, workTree, gitDir) {
+    if (gitDir) {
+      // git does not look further when GIT_DIR or --git-dir is wrong. One that is not known may be.
+      const known = knownValues(gitDir);
+      if (!known.length || !known.every(text => isGitDirectory(joinPath(cwd, text)))) return [];
+    }
+    const toplevel = gitDir ? cwd : this.gitInfo(cwd)?.toplevel;
+    if (!toplevel) return [];
+    if (workTree) return knownValues(workTree).map(text => joinPath(cwd, text));
+    // In `.git`, or in a bare repository below the checkout, there is no work tree.
+    if (!gitDir) for (let dir = resolvePhysical(cwd, { links: this.links }); strictlyInside(toplevel, dir); dir = path.posix.dirname(dir)) if (baseName(dir) === '.git' || isGitDirectory(dir)) return [];
+    return [toplevel];
   }
   /**
    * `git diff` prints no file contents. In git, -s drops every format given before it and -p drops an earlier -s;
@@ -1690,6 +1705,22 @@ const configParameters = text => [...text.matchAll(/'([^']*)'(?:='([^']*)')?/g)]
   return value !== undefined ? [item, value] : at < 0 ? [item, ''] : [item.slice(0, at), item.slice(at + 1)];
 });
 const MAX_ALIAS = 4096;
+/** What git takes for a repository: HEAD, objects and refs, the last two maybe in another directory; or a file that names one. */
+function isGitDirectory(target) {
+  const text = file => { const stat = fs.statSync(file); return stat.isFile() && stat.size < 4096 ? fs.readFileSync(file, 'utf8') : ''; }; // never a device or a pipe
+  try {
+    let dir = target;
+    if (!isDirectory(dir)) {
+      const link = /^gitdir: (.+)/.exec(text(dir))?.[1];
+      if (!link) return false;
+      dir = path.posix.resolve(path.posix.dirname(dir), link);
+    }
+    if (!/^(ref:\s*refs\/|[0-9a-f]{40})/.test(text(path.posix.join(dir, 'HEAD')))) return false;
+    const linked = path.posix.join(dir, 'commondir');
+    const common = fs.existsSync(linked) ? path.posix.resolve(dir, text(linked).trim()) : dir;
+    return ['objects', 'refs'].every(name => isDirectory(path.posix.join(common, name)));
+  } catch { return false; }
+}
 /** Split an alias body the way git does (quotes and backslashes only), or null when a quote is open or it is too long. */
 function aliasWords(body) {
   const words = [];

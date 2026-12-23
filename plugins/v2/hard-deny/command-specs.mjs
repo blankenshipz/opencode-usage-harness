@@ -51,14 +51,14 @@ function sharedOption(value, { short, attached, known }) {
   }
   return null;
 }
-/** The options in a word such as `-F"$x"` or `-rA$n`, of which only the value at the end is not known, or null. */
+/** The options in a word such as `-F"$x"` or `-rA$n`, of which only the value at the end is not known (`joined`), or null. */
 function attachedOption(value, { short, attached }) {
   if (value.kind !== 'prefix' || !/^-[A-Za-z]/.test(value.prefix)) return null;
   const { kind: _kind, prefix, ...rest } = value;
   const opts = [];
   for (let j = 1; j < prefix.length && /\w/.test(prefix[j]); j += 1) {
     const name = `-${prefix[j]}`;
-    if (short.includes(prefix[j]) || attached.includes(prefix[j])) return [...opts, { name, value: Prefix(prefix.slice(j + 1), rest) }];
+    if (short.includes(prefix[j]) || attached.includes(prefix[j])) return [...opts, { name, value: Prefix(prefix.slice(j + 1), rest), joined: true }];
     opts.push({ name });
   }
   return null;
@@ -115,6 +115,9 @@ export function parseArgs(args, { short = '', attached = '', long = [], flags = 
 }
 export const hasOpt = (parsed, ...names) => parsed.opts.some(option => names.includes(option.name));
 export const optValues = (parsed, ...names) => parsed.opts.filter(option => names.includes(option.name) && option.value).map(option => option.value);
+
+/** Values in the word of their option (`-A"$x"`) that a request sends or shows. A secret in them is allowed only where it is a credential: `except`. */
+const joinedValues = (parsed, ...except) => parsed.opts.filter(option => option.joined && !except.includes(option.name)).map(option => option.value);
 
 /** Arguments joined with spaces, as `ssh`, `watch` and `eval` do. */
 export function joinWords(values) {
@@ -340,8 +343,8 @@ const grepRoles = (args, spec, name) => {
     used: leftOut(args, parsed, '--exclude', '--exclude-dir') });
 };
 
-/** Operand roles of a command that touches files, or null when the command is not modelled. */
-export function operandRoles(name, args) {
+/** Operand roles of a command that touches files, or null when the command is not modelled. tick: ends a long list when the time budget is spent. */
+export function operandRoles(name, args, tick = () => {}) {
   if (Object.hasOwn(READERS, name)) {
     const parsed = parseArgs(args, READERS[name]);
     const out = roles({ reads: name === 'openssl' || name === 'sqlite3' ? [] : parsed.operands });
@@ -469,7 +472,7 @@ export function operandRoles(name, args) {
       const local = sources.filter(value => !isRemote(value));
       // The rules are relative to a source only when its content is what is copied: `dir/`, `.`.
       const only = local.every(value => /(^|\/)\.?$/.test(textOf(value) ?? '-')) ? rsyncOnly(parsed) : null;
-      const trees = only ? local.flatMap(value => only.map(entry => Lit(`${textOf(value).replace(/\/$/, '')}/${entry}`))) : local;
+      const trees = only ? local.flatMap(value => only.map(entry => { tick(); return Lit(`${textOf(value).replace(/\/$/, '')}/${entry}`); })) : local;
       return roles({ trees, excludes: only ? [] : rsyncExcludes(parsed), used: leftOut(args, parsed, '--exclude'), texts: optValues(parsed, '-e', '--rsh', '--rsync-path'), stdinNames: optValues(parsed, '--files-from'),
         writeDirs: target && !dry && !isRemote(target) ? [target] : [], remoteDeletes: removing && !dry && target && isRemote(target) ? [target] : [], moves: hasOpt(parsed, '--remove-source-files') ? sources.filter(value => !isRemote(value)) : [] });
     }
@@ -491,13 +494,13 @@ export function operandRoles(name, args) {
         if (/^(--data-raw|--form-string|--url|--url-query)$/.test(option)) sent.push(value);
       }
       const urls = [...parsed.operands, ...optValues(parsed, '--url')];
-      return roles({ reads: [...reads.filter(value => !['-', '.'].includes(textOf(value))), ...urls.map(value => afterLead(value, /^file:\/\/(localhost)?/i)).filter(Boolean)], sent: [...sent, ...parsed.operands],
+      return roles({ reads: [...reads.filter(value => !['-', '.'].includes(textOf(value))), ...urls.map(value => afterLead(value, /^file:\/\/(localhost)?/i)).filter(Boolean)], sent: [...sent, ...parsed.operands, ...joinedValues(parsed, '-H', '-u')], printed: optValues(parsed, '-w', '--write-out'),
         overwrites: optValues(parsed, '-o', '--output', '-c', '--cookie-jar', '-D', '--dump-header', '--trace', '--trace-ascii', '--stderr').filter(value => textOf(value) !== '-').map(value => ({ value, dirs: optValues(parsed, '--output-dir') })),
         verbose: hasOpt(parsed, '-v', '--verbose', '--trace', '--trace-ascii'), headers: optValues(parsed, '-H', '--header', '-u', '--user', '--oauth2-bearer', '-b', '--cookie'), http: { method: textOf(optValues(parsed, '-X', '--request')[0]), urls } });
     }
     case 'wget': {
       const parsed = parseArgs(args, WGET);
-      return roles({ reads: [...optValues(parsed, '--post-file', '--body-file', '-i', '--input-file')], sent: [...parsed.operands, ...optValues(parsed, '--post-data', '--body-data')],
+      return roles({ reads: [...optValues(parsed, '--post-file', '--body-file', '-i', '--input-file')], sent: [...parsed.operands, ...optValues(parsed, '--post-data', '--body-data'), ...joinedValues(parsed)],
         overwrites: optValues(parsed, '-O', '--output-document', '-o', '--output-file', '--save-cookies').filter(value => textOf(value) !== '-').map(value => ({ value })),
         writeDirs: optValues(parsed, '-P', '--directory-prefix'), verbose: hasOpt(parsed, '-d', '--debug'), headers: optValues(parsed, '--header') });
     }
@@ -585,6 +588,11 @@ function xargs(args, call) {
     const attached = /^-([ile])(.*)$/.exec(text ?? '');
     if (attached) { if (attached[1] === 'i') token = attached[2] || '{}'; if (attached[1] === 'l') lines = true; continue; }
     if (text === '--replace') { token = '{}'; continue; }
+    if (text === null && args[i].kind === 'prefix') {
+      // `-n"$n"`: only the value is not known, and more options may follow. What `-i"$x"`, -l, -e and -E do is not.
+      if (/^-[0rtpxo]*[ileE]/.test(args[i].prefix)) return [{ text: Unknown() }];
+      if (/^--[\w-]+=/.test(args[i].prefix) || attachedOption(args[i], XARGS)) { list.push(args[i]); continue; }
+    }
     if (text === null || !text.startsWith('-') || text === '--') { list.push(...args.slice(i)); break; }
     list.push(args[i]);
     if (/^-[0rtpxo]*[IanPLsdE]$/.test(text) || (XARGS.long.includes(resolveLong(text, [...XARGS.long, ...XARGS.flags])))) { i += 1; if (args[i]) list.push(args[i]); }
@@ -597,7 +605,8 @@ function xargs(args, call) {
   const items = call.items(known);
   if (!parsed.rest.length) return [];
   const each = Number(textOf(optValues(parsed, '-n', '--max-args').at(-1)));
-  const size = token || lines || hasOpt(parsed, '-L', '--max-lines') ? 1 : each >= 1 ? Math.floor(each) : Infinity;
+  // A -n that is not known may be 1: each item is judged alone, besides the line with all of them.
+  const size = token || lines || hasOpt(parsed, '-L', '--max-lines') ? 1 : each >= 1 ? Math.floor(each) : hasOpt(parsed, '-n', '--max-args') ? 1 : Infinity;
   const build = some => ({ argv: substituteItems(parsed.rest, token, some) ?? [...parsed.rest, ...(token ? [] : some)], stdin: null });
   // -I and -d '\n' take a whole line as one item. The words are judged as well.
   // With -0 the whole input is one item, unless it has a NUL: then it is not a known one.
