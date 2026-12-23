@@ -24,6 +24,8 @@ const MIN_RETENTION_MS = 60 * 60 * 1000;
 const MAX_FUTURE_MS = 24 * 60 * 60 * 1000;
 const EVICTION_TIERS = ['unverifiable', 'expired', 'capacity'];
 const PENDING_PREFIX = '.pending-';
+// A record moved aside while its replacement is published: ".pending-<reference>-<uuid>".
+const MOVED_ASIDE_NAME = /^\.pending-([a-f0-9]{64})-[0-9a-f-]{36}$/;
 const ABANDONED_PENDING_AGE_MS = 60 * 60 * 1000;
 const MAX_PENDING_REMOVALS = 8;
 // A lock without a readable PID may be mid-write; treat it as abandoned after this.
@@ -145,19 +147,36 @@ function evictionCandidates(records, now, minRetentionMs) {
 }
 
 // Unpublished leftovers of a crashed writer. The caller holds the writer lock, so the
-// age guard only matters for a writer whose lock was taken over as stale.
+// age guard only matters for a writer whose lock was taken over as stale. A record that was
+// moved aside and never replaced is put back whatever its age, because a marker the model has
+// seen may point into it. Returns whether any record was put back.
 async function removeAbandonedPending(io, directory, entries, now) {
-  let attempts = 0;
+  let attempts = 0, restored = false;
   for (const entry of entries) {
-    if (attempts >= MAX_PENDING_REMOVALS) return;
     if (!entry.isDirectory() || !entry.name.startsWith(PENDING_PREFIX)) continue;
     const pending = path.join(directory, entry.name);
     try {
+      const reference = MOVED_ASIDE_NAME.exec(entry.name)?.[1];
+      if (reference) {
+        const destination = path.join(directory, reference);
+        const missing = await io.lstat(destination).then(() => false, error => {
+          if (error.code === 'ENOENT') return true;
+          throw error;
+        });
+        if (missing) {
+          await io.rename(pending, destination);
+          restored = true;
+          continue;
+        }
+      }
+      // The cap is on removals only; it must not keep a later record from being put back.
+      if (attempts >= MAX_PENDING_REMOVALS) continue;
       if (now - (await io.lstat(pending)).mtimeMs <= ABANDONED_PENDING_AGE_MS) continue;
       attempts++;
       await io.rm(pending, { recursive: true, force: true });
     } catch { /* Best effort: a later write retries. */ }
   }
+  return restored;
 }
 
 // Distinguishes a process from a later one with the same PID: its start time, and the boot
@@ -222,15 +241,20 @@ async function removeStaleLock(io, lockPath, identityOf) {
 
 // Removes and closes this writer's own lock. If it was taken over as stale, the lock now at
 // that path belongs to another writer and stays. The handle stays open until the end so that
-// the inode number cannot be reused by such a lock.
+// the inode number cannot be reused by such a lock. A failure is retried once, including the
+// ownership check, because a lock left behind keeps other processes out.
 async function releaseLock(io, lockPath, lock, mine) {
   try {
-    // Without `mine` the write failed right after creating the lock, too early for a takeover.
-    const current = mine && await io.lstat(lockPath);
-    if (!mine || (current.dev === mine.dev && current.ino === mine.ino)) await io.unlink(lockPath);
-  } catch (error) {
-    // Already gone, or removed by this process's next write.
-    if (mine && error.code !== 'ENOENT') {
+    for (let attempt = 0; attempt < 2; attempt++) {
+      try {
+        // Without `mine` the write failed right after creating the lock, too early for a takeover.
+        const current = mine && await io.lstat(lockPath);
+        if (!mine || (current.dev === mine.dev && current.ino === mine.ino)) await io.unlink(lockPath);
+        return;
+      } catch (error) { if (error.code === 'ENOENT') return; } // Already gone.
+    }
+    // Left for this process's next write to remove.
+    if (mine) {
       leakedLocks.add(lockId(mine));
       if (leakedLocks.size > MAX_LEAKED_LOCKS) leakedLocks.delete(leakedLocks.values().next().value);
     }
@@ -361,8 +385,10 @@ export function createOutputStore(directory = statePath('tool-output-store'), op
         if (error instanceof SyntaxError) return skip('snapshot_conflict');
         if (error.code !== 'ENOENT') throw error;
       }
-      const entries = await io.readdir(directory, { withFileTypes: true });
-      await removeAbandonedPending(io, directory, entries, now());
+      let entries = await io.readdir(directory, { withFileTypes: true });
+      if (await removeAbandonedPending(io, directory, entries, now())) {
+        entries = await io.readdir(directory, { withFileTypes: true }); // Count what was put back.
+      }
       const records = await scan(entries);
       // A duplicate without metadata is replaced below, so it neither takes a slot nor counts
       // toward the budget; otherwise replacing it could evict another record.
@@ -425,13 +451,14 @@ export function createOutputStore(directory = statePath('tool-output-store'), op
       let aside;
       if (broken && await lacksMetadata(io, destination)) {
         known.delete(reference);
-        const target = path.join(directory, `${PENDING_PREFIX}${crypto.randomUUID()}`);
+        const target = path.join(directory, `${PENDING_PREFIX}${reference}-${crypto.randomUUID()}`);
         await io.rename(destination, target);
         aside = target;
       }
       try { await io.rename(temporary, destination); }
       catch (error) {
-        if (aside) await io.rename(aside, destination).catch(() => {});
+        // If the retry fails too, removeAbandonedPending() puts it back on a later write.
+        if (aside) await io.rename(aside, destination).catch(() => io.rename(aside, destination)).catch(() => {});
         // A partly removed record is still in the way, left by an eviction that failed.
         if (error.code === 'ENOTEMPTY' || error.code === 'EEXIST') return skip('snapshot_conflict');
         throw error;

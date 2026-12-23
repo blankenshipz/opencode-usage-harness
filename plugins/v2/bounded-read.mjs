@@ -26,4 +26,5 @@ export async function readRegularFile(io, file, maxBytes) {
 }
 
 // Errors that mean the path itself is not an acceptable file, as opposed to a transient failure.
-export const isUnsafeFileError = error => error?.code === 'EUNSAFE' || error?.code === 'ELOOP';
+// Opening a Unix socket fails with ENXIO.
+export const isUnsafeFileError = error => ['EUNSAFE', 'ELOOP', 'ENXIO'].includes(error?.code);

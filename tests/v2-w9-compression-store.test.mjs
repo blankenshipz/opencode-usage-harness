@@ -35,12 +35,11 @@ const assertUnlocked = directory => assert.rejects(fs.lstat(lockOf(directory)), 
 const failure = code => Object.assign(new Error(code), { code });
 const sleep = ms => new Promise(resolve => setTimeout(resolve, ms));
 
-// io whose first `method` call on the lock fails with EIO.
+// io whose every `method` call on the lock fails with EIO, so that the retry fails too.
 const leaky = (directory, method) => {
-  let failed = false;
   return { ...fs,
     [method]: async (file, ...rest) => {
-      if (file === lockOf(directory) && !failed) { failed = true; throw failure('EIO'); }
+      if (file === lockOf(directory)) throw failure('EIO');
       return fs[method](file, ...rest);
     },
     // A pause before the lock is written, so that the write certainly changes its mtime.
