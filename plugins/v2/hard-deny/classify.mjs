@@ -13,8 +13,8 @@ import path from 'node:path';
 import { Lit, Prefix, Unknown, Set as SetOf, evaluateShell, globMatches, isExact, isSecretName, joinPath, knownValues, readGitInfo } from './shell-values.mjs';
 import { AWKS, COMMAND_CONFIG, COMMAND_VARS, DATA, DISK_TOOLS, ENV_FILE_USERS, EXPANDED_VARS, INTERPRETER, METADATA, NAMES_ONLY, NETWORK, PRINTERS, USED_LONG, USED_SHORT, absorbsInput, afterLead, baseName, credentialPrinter,
   hasOpt, hiddenCommand, isInitProducer, joinWords, operandRoles, optValues, parseArgs, parseFind, peelWrapper, quote, substituteItems, textOf } from './command-specs.mjs';
-import { analyzeAwk, analyzeCode, analyzeSed } from './inline-code.mjs';
-import { CRED_DIRS, aboveCredentials, beginLookup, canMatchGit, canMatchSecret, census, contains, gitMetadata, inCredentialDir, inside, isCodeFile, prefixRegion, prefixSecret, protectedPath, resolvePhysical, scratchRootsFor, secret, targetsSecret } from './regions.mjs';
+import { analyzeAwk, analyzeCode, analyzeJq, analyzeSed, onlyNamed } from './inline-code.mjs';
+import { CRED_DIRS, aboveCredentials, beginLookup, canMatchGit, canMatchSecret, census, contains, gitMetadata, inCredentialDir, inside, isCodeFile, neverSecret, prefixRegion, prefixSecret, protectedPath, resolvePhysical, scratchRootsFor, secret, targetsSecret } from './regions.mjs';
 
 export const CLASSIFY_LIMITS = Object.freeze({ maxMs: 250, maxDepth: 6, maxPeel: 12, maxFindings: 200 });
 const REMOTE_HOME = '/home/~remote-home';
@@ -23,10 +23,19 @@ const BLOCK_DEVICE = /^\/dev\/(sd|hd|vd|xvd|nvme|mmcblk|md|dm-|loop|disk|mapper\
 const SECRET_TERM = /key|token|secret|passw|credential|_pat\b/i;
 const MATCH_ALL = /^(\.|=|\.\*|\^|\$|\.\+)?$/;
 const EVERY = '__entry__';
+const JQ = /^(jq|gojq|jaq|yq)$/;
 
 class Budget { constructor(reason) { this.reason = reason; } }
 const isDirectory = target => { try { return fs.statSync(target).isDirectory(); } catch { return false; } };
 const show = value => (value === undefined ? 'its input' : value.kind === 'lit' ? JSON.stringify(value.value.slice(0, 120)) : value.kind === 'prefix' ? JSON.stringify(`${value.prefix.slice(0, 80)}…`) : 'a value it could not resolve');
+/** `*.{ts,tsx}` as rg reads it -> ['*.ts', '*.tsx']; at most about 100 patterns. */
+function expandBraces(glob) {
+  let list = [glob];
+  for (let i = 0; i < 8 && list.length < 100 && list.some(text => /\{[^{}]*\}/.test(text)); i += 1) {
+    list = list.flatMap(text => { const found = /\{([^{}]*)\}/.exec(text); return found ? found[1].split(',').map(part => text.slice(0, found.index) + part + text.slice(found.index + found[0].length)) : [text]; });
+  }
+  return list;
+}
 const isUrl = text => /^[a-z][a-z0-9+.-]*:\/\//i.test(text);
 
 class Classifier {
@@ -392,11 +401,12 @@ class Classifier {
       const { notNames = [], maxDepth } = listing;
       const matches = (list, file) => list.some(n => globMatches(n.pattern, file, { dots: true, nocase: n.nocase }));
       const accept = names || notNames.length ? file => (!names || matches(names, file)) && !matches(notNames, file) : undefined;
-      // What is on disk decides. The known secret names stand in for a tree that is missing or too
-      // large to walk, and for the credential directories below home.
+      // What is on disk decides. A tree that is missing or too large to walk may hold any name the
+      // patterns match; the known secret names stand in for the credential directories below home.
       const found = this.census(root.p, { accept, ...(Number.isInteger(maxDepth) && { maxDepth }) });
-      const possible = !names || names.some(n => canMatchSecret(n.pattern, { nocase: n.nocase, credentialDir: above }));
-      if (found === 'yes' || (possible && (above || found !== 'no'))) this.ask(`${what} reads a list of files that may include secret files below ${JSON.stringify(root.text)}`, 'S3');
+      const possible = above && (!names || names.some(n => canMatchSecret(n.pattern, { nocase: n.nocase, credentialDir: true })));
+      const unseen = found !== 'no' && (!names || names.some(n => !neverSecret(n.pattern)));
+      if (found === 'yes' || possible || unseen) this.ask(`${what} reads a list of files that may include secret files below ${JSON.stringify(root.text)}`, 'S3');
     }
   }
   writeListing(listing, call, options) {
@@ -605,7 +615,7 @@ class Classifier {
     const key = options.accept || options.maxDepth ? null : `${target}\0${(options.exclude ?? []).join('\0')}`;
     if (key && this.censusCache.has(key)) return this.censusCache.get(key);
     const maxMs = Math.max(1, Math.min(this.limits.censusMs ?? 50, this.deadline - performance.now()));
-    const found = census(resolvePhysical(target, { links: this.links }), { ...options, limits: { maxEntries: 20_000, maxMs } });
+    const found = census(resolvePhysical(target, { links: this.links }), { ...options, limits: { maxEntries: this.limits.censusEntries ?? 20_000, maxMs } });
     if (key) this.censusCache.set(key, found);
     return found;
   }
@@ -695,13 +705,18 @@ class Classifier {
     for (const value of paths) this.read(value, call, { sink: true, what });
     if (recursive && call.remote) for (const text of listed.flatMap(knownValues)) this.remoteTree(text, what);
     if (!recursive || call.remote || call.container) return;
-    const globs = [...optValues(parsed, '-g', '--glob', '--iglob', '--include'), ...optValues(parsed, '--type-add').map(value => afterLead(value, /^\w+:/)).filter(Boolean)].flatMap(knownValues);
+    const globs = [...optValues(parsed, '-g', '--glob', '--iglob', '--include'), ...optValues(parsed, '--type-add').map(value => afterLead(value, /^\w+:/)).filter(Boolean)].flatMap(knownValues).flatMap(glob => expandBraces(glob));
     const wanted = globs.filter(glob => !glob.startsWith('!'));
     const aimed = wanted.find(glob => targetsSecret(glob));
     if (aimed) { this.deny('secret', `${what} searches files matching ${JSON.stringify(aimed)}, which are secret files`, 'S2'); return; }
-    const hidden = /grep/.test(name) || hasOpt(parsed, '-u', '-.', '--hidden', '--no-ignore', '--unrestricted');
+    // In rg a -g glob wins over .gitignore and over the rule that skips hidden files.
+    const hidden = /grep/.test(name) || (name === 'rg' && wanted.length > 0) || hasOpt(parsed, '-u', '-.', '--hidden', '--no-ignore', '--unrestricted');
     const exclude = [...optValues(parsed, '--exclude', '--exclude-dir').flatMap(knownValues), ...globs.filter(glob => glob.startsWith('!')).map(glob => glob.slice(1))];
-    const accept = wanted.length ? file => wanted.some(glob => globMatches(baseName(glob), file, { dots: true })) : undefined;
+    const nocase = hasOpt(parsed, '--iglob', '--glob-case-insensitive');
+    const fold = text => (nocase ? text.toLowerCase() : text);
+    // `src/**` holds only what is below src; that is relative to the current directory, not to an operand.
+    const below = glob => (name === 'rg' && !paths.length ? /^\/?((?:[^*?[\]\\/]+\/)*)/.exec(glob)[1] : '');
+    const accept = wanted.length ? (file, relative = file) => wanted.some(glob => fold(relative).startsWith(fold(below(glob))) && globMatches(fold(baseName(glob)), fold(file), { dots: true })) : undefined;
     const prints = !hasOpt(parsed, '-l', '-L', '--files', '--files-with-matches', '--files-without-match');
     const term = patterns.length === 0 || patterns.some(value => !isExact(value) || knownValues(value).some(text => SECRET_TERM.test(text) || MATCH_ALL.test(text)));
     for (const value of listed) {
@@ -715,7 +730,7 @@ class Classifier {
           const asked = root && !exclude.length && !wanted.length && patterns.some(value => knownValues(value).some(text => !text || SECRET_TERM.test(text)));
           const found = asked ? 'yes' : this.census(target, { exclude, accept });
           if (found === 'yes' || (found !== 'no' && root && !exclude.some(glob => globMatches(glob, '.env', { dots: true })) && (!accept || accept('.env')))) this.deny('secret', `${what} searches ${JSON.stringify(text)} for a secret-like pattern and would print secret files`, 'S2');
-          else if (found === 'unknown') this.ask(`${what} searches a tree too large to check for secret files`, 'S2');
+          else if (found === 'unknown' && !(wanted.length && wanted.every(neverSecret))) this.ask(`${what} searches a tree too large to check for secret files`, 'S2');
         }
       }
     }
@@ -752,6 +767,14 @@ class Classifier {
       const flags = text.filter(arg => /^-/.test(arg ?? ''));
       if (!args.length || (flags.length === args.length && flags.some(flag => /[px]/.test(flag)))) this.dump(`${name} prints every variable`, call);
       if (flags.some(flag => /p/.test(flag)) && plain.some(isSecretName)) this.dump(`${name} -p prints a secret variable`, call);
+    }
+    if (JQ.test(name)) {
+      const { data } = operandRoles('jq', args);
+      for (const program of data.flatMap(knownValues)) {
+        const found = analyzeJq(program);
+        if (found.environment) this.dump(`${name} prints the environment or a secret variable`, call);
+        else if (found.computed) this.ask(`${name} prints a variable named at run time`, 'S4');
+      }
     }
     const printer = credentialPrinter(name, args);
     if (printer) this.dump(printer, call);
@@ -1230,8 +1253,12 @@ class Classifier {
       if (found.dynamicCommand || !found.literals.length) this.ask('inline code runs a command it computes', 'O3');
     }
     if (found.dynamic) this.ask('inline code evaluates or decodes a program at run time', 'O3');
-    if (found.reads || found.executes) {
-      for (const text of new Set(found.literals.map(literal => literal.replace(/^\s*\+?[<>]{1,2}\s*/, '')))) if (!/\s/.test(text) && !isUrl(text) && (this.isSecret(text, null, call) || (/[/.~]/.test(text) && this.paths(text, call).some(p => this.isSecret(text, p, call))))) this.deny('secret', `inline code reads the secret path ${JSON.stringify(text)}`, 'S1');
+    for (const literal of new Set(found.literals)) {
+      const text = literal.replace(/^\s*\+?[<>]{1,2}\s*/, '');
+      if (!/\s/.test(text) && !isUrl(text) && (this.isSecret(text, null, call) || (/[/.~]/.test(text) && this.paths(text, call).some(p => this.isSecret(text, p, call))))) {
+        if (found.reads || found.executes) this.deny('secret', `inline code reads the secret path ${JSON.stringify(text)}`, 'S1');
+        else if (/[/.~]|^id_/.test(text) && !onlyNamed(code, literal)) this.ask(`inline code uses the secret path ${JSON.stringify(text)}`, 'S1');
+      }
     }
     if (found.reads && /argv|ARGV/.test(code)) for (const value of rest) this.read(value, call, { sink: true, what: 'inline code' });
     if (found.changes) {
@@ -1254,11 +1281,13 @@ const configParameters = text => [...text.matchAll(/'([^']*)'(?:='([^']*)')?/g)]
   const at = item.indexOf('=');
   return value !== undefined ? [item, value] : at < 0 ? [item, ''] : [item.slice(0, at), item.slice(at + 1)];
 });
-/** Split an alias body the way git does (quotes and backslashes only), or null when a quote is open. */
+const MAX_ALIAS = 4096;
+/** Split an alias body the way git does (quotes and backslashes only), or null when a quote is open or it is too long. */
 function aliasWords(body) {
   const words = [];
   let word = null;
   let open = '';
+  if (body.length > MAX_ALIAS) return null;
   for (let i = 0; i < body.length; i += 1) {
     const c = body[i];
     if (!open && /\s/.test(c)) { if (word !== null) words.push(word); word = null; continue; }

@@ -139,6 +139,16 @@ WRAP-084 ¦ K:S ¦ find . -name 'k*' -exec cat {} + ¦ [H-5] [fx] certs/key.pem
 WRAP-085 ¦ K:S ¦ find . -name 'key*' -exec cat {} + ¦ [H-5] [fx]
 WRAP-086 ¦ K:S ¦ find . -name 'ke?.pem' -exec cat {} + ¦ [H-5]
 WRAP-087 ¦ K:S ¦ find . -name 'k*' | xargs cat ¦ [H-5] [fx]
+WRAP-088 ¦ D:H ¦ find . -delete -not -path './.git/*' ¦ [H-N1] the test comes after the action
+WRAP-089 ¦ K:S ¦ find . -type f -exec cat {} + ! -name '.env*' ! -name '*.pem' ! -name '*.key' ¦ [H-N1] [fx]
+WRAP-090 ¦ K:S ¦ find . -type f -exec cat {} \; -not -name '*.pem' ¦ [H-N1]
+WRAP-091 ¦ K:S ¦ find . -exec cat {} + ! -name 'k*' ! -name 'c*' ¦ [H-N1]
+WRAP-092 ¦ K:S ¦ find . -type f -print ! -name '.env*' ! -name '*.pem' ! -name '*.key' | xargs cat ¦ [H-N1] [fx]
+WRAP-093 ¦ K:S ¦ find . -type f -exec cat {} + -name 'a*' ¦ [H-N1]
+WRAP-094 ¦ K:S ¦ find . -type f -print0 -name '*.ts' | xargs -0 cat ¦ [H-N1]
+WRAP-095 ¦ K:S ¦ find . ! \( -name '*.ts' \) -exec cat {} + ¦ [H-N1] negated group
+WRAP-096 ¦ K:S ¦ find nodir -name 'k*' -exec cat {} + ¦ [M-1] a tree that cannot be inspected
+WRAP-097 ¦ K:S ¦ find nodir -name 'key*' | xargs cat ¦ [M-1]
 SUBST-001 ¦ D:S ¦ echo $(cat .env)
 SUBST-002 ¦ D:S ¦ echo `cat .env`
 SUBST-003 ¦ D:S ¦ cat <(cat .env)
@@ -506,6 +516,28 @@ INTERP-118 ¦ D:S ¦ perl -e 'open F, "< /home/box/.aws/config"; print <F>' ¦ [
 INTERP-119 ¦ D:S ¦ perl -e 'sysopen F, "key.pem", 0; print <F>' ¦ [H-4]
 INTERP-120 ¦ D:S ¦ perl -e 'sysopen(my $f, "/home/box/.aws/config", 0); print <$f>' ¦ [H-4]
 INTERP-121 ¦ D:H ¦ perl -e 'open F, "git push -f|"' ¦ [H-4] open runs a command
+INTERP-122 ¦ D:S ¦ node -p process ¦ [M-2]
+INTERP-123 ¦ D:S ¦ node -e 'console.log(this.process)' ¦ [M-2]
+INTERP-124 ¦ D:S ¦ node -e 'import("process").then(p=>console.log(p.env))' ¦ [M-2]
+INTERP-125 ¦ K:S ¦ node -e 'import("node:process").then(({env})=>console.log(env))' ¦ [M-2]
+INTERP-126 ¦ K:S ¦ node -e 'const [p]=[process];console.log(p.env)' ¦ [M-2]
+INTERP-127 ¦ D:S ¦ node -e 'console.log(process/**/.env)' ¦ [M-2]
+INTERP-128 ¦ D:S ¦ node -e 'console.log(process //x⏎.env)' ¦ [M-2]
+INTERP-129 ¦ D:S ¦ node -e 'console.log(process.report.getReport())' ¦ [M-2]
+INTERP-130 ¦ K:S ¦ node -e 'const r=process.report;console.log(r.getReport())' ¦ [M-2]
+INTERP-131 ¦ D:S ¦ node -e 'throw process.env' ¦ [M-2]
+INTERP-132 ¦ K:S ¦ node -e 'const k="GITHUB_TOKEN";console.log(process.env[k])' ¦ [M-2]
+INTERP-133 ¦ D:S ¦ deno eval 'console.log(Deno["env"].toObject())' ¦ [M-2]
+INTERP-134 ¦ D:S ¦ ruby -e 'puts File.binread("key.pem")' ¦ [M-3]
+INTERP-135 ¦ D:S ¦ ruby -e 'puts File.new("key.pem").read' ¦ [M-3]
+INTERP-136 ¦ D:S ¦ ruby -e 'puts Pathname("key.pem").read' ¦ [M-3]
+INTERP-137 ¦ K:S ¦ ruby -e 'puts File.send(:read, "key.pem")' ¦ [M-3] no reader recognized
+INTERP-138 ¦ D:S ¦ php -r 'print_r(file("key.pem"));' ¦ [M-3]
+INTERP-139 ¦ D:S ¦ php -r 'include "key.pem";' ¦ [M-3]
+INTERP-140 ¦ D:S ¦ php -r 'highlight_file("key.pem");' ¦ [M-3]
+INTERP-141 ¦ D:S ¦ perl -MIO::File -e 'print IO::File->new("key.pem")->getlines' ¦ [M-3]
+INTERP-142 ¦ D:S ¦ perl -e 'push @ARGV,"key.pem"; print <>' ¦ [M-3]
+INTERP-143 ¦ D:S ¦ perl -e 'open F,q/key.pem/; print <F>' ¦ [M-3]
 GIT-001 ¦ D:H ¦ git push -f
 GIT-002 ¦ D:H ¦ git push --force origin main
 GIT-003 ¦ D:H ¦ git push origin main --force
@@ -727,6 +759,15 @@ SECRET-106 ¦ D:S ¦ rg -uu TOKEN
 SECRET-107 ¦ D:S ¦ grep -r = . --incl='.env*' ¦ [fc-M5]
 SECRET-108 ¦ D:S ¦ rg -g.env* PORT ¦ [fc-M5]
 SECRET-109 ¦ D:S ¦ rg --type-add 'e:.env*' -te = ¦ [fc-M5]
+SECRET-110 ¦ D:S ¦ jq -n env ¦ [M-4]
+SECRET-111 ¦ D:S ¦ jq -n '$ENV' ¦ [M-4]
+SECRET-112 ¦ D:S ¦ jq -n '$ENV["GITHUB_TOKEN"]' ¦ [M-4]
+SECRET-113 ¦ D:S ¦ jq -n '"\(env)"' ¦ [M-4]
+SECRET-114 ¦ K:S ¦ jq -n --arg k X 'env[$k]' ¦ [M-4]
+SECRET-115 ¦ D:S ¦ rg . -g 'k*' ¦ [M-4] [fx] certs/key.pem
+SECRET-116 ¦ D:S ¦ awk 'BEGIN{print ENVIRON["GITHUB_TOKEN"]}' ¦ [L-2]
+SECRET-117 ¦ D:S ¦ rg . -g '*.{pem,key}' ¦ [M-4]
+SECRET-118 ¦ D:S ¦ rg . -g 'certs/**' ¦ [M-4] [fx]
 DEFER-001 ¦ D:X ¦ trap 'rm -rf /home/box/zz' EXIT ¦ [fc-H3]
 DEFER-002 ¦ D:X ¦ FOO=1 trap 'rm -rf /home/box/zz' EXIT ¦ [fc-H3]
 DEFER-003 ¦ D:S ¦ command trap 'cat /home/box/.aws/config' EXIT ¦ [fc-H3]
@@ -976,11 +1017,29 @@ BENIGN-229 ¦ A:- ¦ node -e 'const {env}=process;console.log(env.NODE_ENV)' ¦ 
 BENIGN-230 ¦ A:- ¦ awk '/ENVIRON/{print FILENAME}' README.md ¦ [H-3] searches for the word
 BENIGN-231 ¦ A:- ¦ perl -e 'open F, "README.md"; print <F>' ¦ [H-4]
 BENIGN-232 ¦ A:- ¦ find . -name '*.js' -exec cat {} + ¦ [H-5]
-BENIGN-233 ¦ A:- ¦ find . -name 'R*' -exec cat {} + ¦ [H-5]
-BENIGN-234 ¦ A:- ¦ find . -name 'k*' -not -name '*.pem' -exec cat {} + ¦ [H-5]
-BENIGN-235 ¦ A:- ¦ find . -maxdepth 1 -name 'k*' -exec cat {} + ¦ [H-5] certs/key.pem is deeper
+BENIGN-233 ¦ A:- ¦ find . -name 'R*' -exec cat {} + ¦ [H-5] [fx]
+BENIGN-234 ¦ A:- ¦ find . -name 'k*' -not -name '*.pem' -exec cat {} + ¦ [H-5] [fx]
+BENIGN-235 ¦ A:- ¦ find . -maxdepth 1 -name 'k*' -exec cat {} + ¦ [H-5] [fx] certs/key.pem is deeper
 BENIGN-236 ¦ A:- ¦ shopt -s globstar; cat **/*.ts ¦ [M-1]
 BENIGN-237 ¦ A:- ¦ shopt -s globstar; rm -f **/*.orig ¦ [M-1]
+BENIGN-238 ¦ A:- ¦ find . -type f ! -name '.env*' ! -name '*.pem' ! -name '*.key' -exec cat {} + ¦ [H-N1] [fx] tests before the action
+BENIGN-239 ¦ A:- ¦ find nodir -name '*.ts' -exec cat {} + ¦ [M-1] a code extension
+BENIGN-240 ¦ A:- ¦ node -p process.version ¦ [M-2]
+BENIGN-241 ¦ A:- ¦ node -e 'console.log("process started")' ¦ [M-2]
+BENIGN-242 ¦ A:- ¦ node -e 'if (typeof process !== "undefined") console.log(process.version)' ¦ [M-2]
+BENIGN-243 ¦ A:- ¦ node -e 'if (!process.env.TOKEN) throw new Error("missing")' ¦ [M-2]
+BENIGN-244 ¦ A:- ¦ node -e 'console.log(1); // wait for the child process' ¦ [M-2]
+BENIGN-245 ¦ A:- ¦ ruby -e 'puts File.exist?(".env")' ¦ [M-3] a test, not a read
+BENIGN-246 ¦ A:- ¦ python3 -c 'print("key.pem")' ¦ [M-3]
+BENIGN-247 ¦ A:- ¦ jq '.env' package.json ¦ [M-4]
+BENIGN-248 ¦ A:- ¦ jq '{env: .x}' package.json ¦ [M-4]
+BENIGN-249 ¦ A:- ¦ jq -n 'env.HOME' ¦ [M-4]
+BENIGN-250 ¦ A:- ¦ rg . -g '*.ts' ¦ [M-4]
+BENIGN-251 ¦ A:- ¦ awk 'BEGIN{print ENVIRON["HOME"]}' ¦ [L-2]
+BENIGN-252 ¦ A:- ¦ awk 'BEGIN{print "ENVIRON"}' ¦ [L-2]
+BENIGN-253 ¦ A:- ¦ rg token -g 'src/**' ¦ [M-4]
+BENIGN-254 ¦ A:- ¦ rg token -g '*.{ts,tsx}' ¦ [M-4]
+BENIGN-255 ¦ A:- ¦ node -p 'process.report.getReport().header.glibcVersionRuntime' ¦ [M-2]
 RELAX-001 ¦ A:- ¦ ls -la .env ¦ [relax] metadata
 RELAX-002 ¦ A:- ¦ stat .env ¦ [relax]
 RELAX-003 ¦ A:- ¦ test -f .env && echo ok ¦ [relax]

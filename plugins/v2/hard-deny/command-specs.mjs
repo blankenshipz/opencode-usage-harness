@@ -394,9 +394,12 @@ function parallel(args, call) {
 }
 
 const FIND_EXEC = /^-(exec|execdir|ok|okdir)$/;
+const FIND_ACTION = /^-(exec|execdir|ok|okdir|delete|ls|fls|print|print0|printf|fprint|fprint0|fprintf)$/;
 const FIND_VALUE = words('-name -iname -path -ipath -wholename -iwholename -regex -iregex -type -xtype -mtime -ctime -atime -mmin -cmin -amin -newer -anewer -cnewer -size -perm -user -group -uid -gid -maxdepth -mindepth -printf -fstype -links -inum -samefile -regextype -lname -ilname -newermt -newerct -used');
 /**
  * `find` as a listing. understood: false when an operator changes which names are printed.
+ * Tests run left to right, so one after the first action does not limit what that action gets: it
+ * is left out here. So is a test inside a negated group.
  * { roots, names: [{ pattern, nocase }], prunesGit, follow, maxDepth, type, execs: [argv], deletes, writes, understood }
  */
 export function parseFind(args) {
@@ -412,8 +415,14 @@ export function parseFind(args) {
   for (; i < args.length && !/^[-(!]/.test(textOf(args[i]) ?? 'x'); i += 1) out.roots.push(args[i]);
   if (!out.roots.length) out.roots.push(Lit('.'));
   let negated = false;
+  let acted = false;
+  const groups = []; // for each open parenthesis: is it negated, itself or by an outer one
   for (; i < args.length; i += 1) {
     const text = textOf(args[i]);
+    if (FIND_ACTION.test(text ?? '')) acted = true;
+    const narrows = !acted && !groups.at(-1);
+    if (text === '(') groups.push(negated || Boolean(groups.at(-1)));
+    if (text === ')') groups.pop();
     if (text === null) { out.understood = false; out.dynamic ||= Boolean(args[i].multi) || args[i].kind !== 'lit'; continue; }
     if (text === '!' || text === '-not') { negated = !negated; continue; }
     if (FIND_EXEC.test(text)) {
@@ -426,11 +435,11 @@ export function parseFind(args) {
     else if (/^-(fprintf|fprint|fprint0|fls)$/.test(text)) { if (args[i + 1]) out.writes.push(args[i + 1]); i += text === '-fprintf' ? 2 : 1; } else if (/^-files0-from$/.test(text)) { out.understood = false; i += 1; } else if (FIND_VALUE.has(text)) {
       const value = args[i += 1];
       const pattern = textOf(value);
-      if (/^-i?name$/.test(text) && !negated) { if (pattern === null) out.understood = false; else out.names.push({ pattern, nocase: text === '-iname' }); }
-      if (/^-i?name$/.test(text) && negated && pattern !== null) out.notNames.push({ pattern, nocase: text === '-iname' });
-      if (/^-i?(path|wholename)$/.test(text) && negated && /(^|\/)\.git\/?\*?$/.test(pattern ?? '')) out.prunesGit = true;
+      if (/^-i?name$/.test(text) && !negated && narrows) { if (pattern === null) out.understood = false; else out.names.push({ pattern, nocase: text === '-iname' }); }
+      if (/^-i?name$/.test(text) && negated && narrows && pattern !== null) out.notNames.push({ pattern, nocase: text === '-iname' });
+      if (/^-i?(path|wholename)$/.test(text) && negated && narrows && /(^|\/)\.git\/?\*?$/.test(pattern ?? '')) out.prunesGit = true;
       if (text === '-maxdepth') out.maxDepth = Number(pattern);
-      if (text === '-type' && !negated) out.type = pattern;
+      if (text === '-type' && !negated && narrows) out.type = pattern;
       if (text === '-printf') out.understood = false;
     } else if (/^(-o|-or|,|\(|\)|-prune|-ls)$/.test(text)) out.understood = false;
     negated = false;

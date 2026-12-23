@@ -144,7 +144,7 @@ export function census(dir, { exclude = [], accept, maxDepth = Infinity, limits 
       const name = relative ? `${relative}/${entry.name}` : entry.name;
       if (exclude.some(pattern => globMatches(pattern, entry.name, { dots: true }) || pattern.replace(/^\.\//, '') === name)) continue;
       if (entry.isDirectory()) { if (entry.name !== '.git' && entry.name !== 'node_modules' && depth(name) < maxDepth) queue.push(name); continue; }
-      if ((isSecretPath(name) || CRED_PATH.test(name)) && !isCodeFile(name) && (!accept || accept(entry.name))) return 'yes';
+      if ((isSecretPath(name) || CRED_PATH.test(name)) && !isCodeFile(name) && (!accept || accept(entry.name, name))) return 'yes';
     }
   }
   return 'no';
@@ -168,6 +168,18 @@ export function canMatchSecret(pattern, { nocase = false, credentialDir = false 
   // `ke?.pem` matches none of the listed names, but every name it matches is a secret one.
   return [...SECRET_NAMES, ...(credentialDir ? CRED_DIR_NAMES : [])].some(name => globMatches(pattern, name, { dots: true, nocase }))
     || (/\.\w+$/.test(pattern) && !isCodeFile(pattern) && isSecretPath(pattern.replace(/\[[^\]]+\]|[*?]/g, 'x')));
+}
+// Source and markup files, besides CODE_EXTENSIONS: a name that ends like this is not a credential.
+const SOURCE_EXTENSION = /\.(c|h|cc|cpp|hpp|rs|cs|php|css|scss|less|html|vue|svelte|pyc|snap)$/;
+/**
+ * No file this name pattern matches can be a secret one. For trees that cannot be inspected, where
+ * canMatchSecret() is not enough: `k*` matches no listed name, but it does match key.pem.
+ */
+export function neverSecret(pattern) {
+  const name = pattern.split('/').at(-1);
+  if (!/[*?[\\]/.test(name)) return !isSecretPath(name) && !CRED_PATH.test(name);
+  const literal = /[^*?[\]\\]*$/.exec(name)[0]; // what follows the last wildcard
+  return !name.startsWith('.') && (CODE_EXTENSIONS.some(extension => literal.endsWith(`.${extension}`)) || SOURCE_EXTENSION.test(literal));
 }
 export const canMatchGit = (pattern, { nocase = false } = {}) => GIT_NAMES.some(name => globMatches(pattern, name, { dots: true, nocase }));
 

@@ -245,3 +245,21 @@ test('an alias from the git configuration gets the arguments of the call', () =>
   const decide = command => classifyCommand(command, '/nonexistent-hd/proj', project, { home: '/nonexistent-hd', limits: { maxMs: 20_000 }, gitAlias: name => aliases[name] }).decision;
   assert.deepEqual(['git p -f', 'git sp -f', 'git p "$(cat x)"', 'git -c alias.p=status p -f', 'git p origin main', 'git st'].map(decide), ['DENY', 'DENY', 'ASK', 'ALLOW', 'ALLOW', 'ALLOW']);
 });
+
+test('a tree too large to walk asks unless the names cannot be secret ones', () => {
+  const dir = path.join(root, 'large');
+  fs.mkdirSync(dir);
+  for (const name of ['a.ts', 'b.ts', 'c.ts']) fs.writeFileSync(path.join(dir, name), '');
+  const decide = (command, censusEntries) => classifyCommand(command, dir, project, { home, limits: { ...limits, censusEntries } }).decision;
+  for (const command of ["find . -name 'k*' -exec cat {} +", "find . -name 'key*' -exec cat {} +", "find . -name 'k*' | xargs cat", "find . -name '*.md' -exec cat {} +", 'find . -type f -exec cat {} +']) {
+    assert.equal(decide(command, 1), 'ASK', command);
+    assert.equal(decide(command), 'ALLOW', command);
+  }
+  for (const command of ["find . -name '*.ts' -exec cat {} +", "find . -name package.json -exec cat {} +", "grep -rn token --include='*.ts' .", "rg token -g '*.ts'"]) assert.equal(decide(command, 1), 'ALLOW', command);
+});
+
+test('a long git alias body asks within the time budget', () => {
+  const started = performance.now();
+  assert.equal(classifyCommand(`git -c alias.x='${'a '.repeat(30_000)}' x`, root, project, { home }).decision, 'ASK');
+  assert.ok(performance.now() - started < 1_000);
+});

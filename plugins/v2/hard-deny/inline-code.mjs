@@ -57,7 +57,10 @@ export function analyzeSed(script) {
 // string and comment removal below. Only a regular expression used as a pattern is dropped, so that
 // searching a file for the word ENVIRON stays possible.
 function awkPrintsEnvironment(program) {
-  const text = program.replace(/(^|[({,;!~&|\s])\/[^/"\n]*\/(?=\s*(?:[){;,&|]|$))/g, '$1 0 ');
+  let text = program.replace(/(^|[({,;!~&|\s])\/[^/"\n]*\/(?=\s*(?:[){;,&|]|$))/g, '$1 0 ')
+    .replace(/\bENVIRON\s*\[\s*"([A-Za-z_]\w*)"\s*\]/g, (whole, name) => (isSecretName(name) ? whole : '0'));
+  // Without a slash there is no regular expression, so every quote belongs to a string.
+  if (!/\/|\bSYMTAB\b/.test(text)) text = text.replace(awkString, '0');
   if (!/\bENVIRON\b/.test(text)) return false;
   if (/\bprintf?\b/.test(text)) return true;
   // A pattern without an action prints the matching lines.
@@ -103,15 +106,15 @@ export function analyzeAwk(program) {
   return out;
 }
 
-const LITERAL = /(?<![\w)\]])(?:[rbfu]{0,2})(?:'((?:[^'\\\n]|\\.)*)'|"((?:[^"\\\n]|\\.)*)"|`((?:[^`\\]|\\.)*)`)|\bq[qw]?[({[]([^)}\]]*)[)}\]]/g;
+const LITERAL = /(?<![\w)\]])(?:[rbfu]{0,2})(?:'((?:[^'\\\n]|\\.)*)'|"((?:[^"\\\n]|\\.)*)"|`((?:[^`\\]|\\.)*)`)|(?:\bq[qw]?\s*|%[wWqQiI]?)[({[<]([^)}\]>]*)[)}\]>]|\bq[qw]?([/|!#,~%^])([^\n]*?)\5/g;
 const PRINTS = /\b(print|pprint|dumps?|console\.(log|error|info|dir|table)|puts|pp|p\s|say|warn|die|write|stringify|inspect|repr|str\(|items|keys|values|to_h|to_a|each|Dumper|log|echo|var_dump|print_r)\b/;
 const EXECUTES = /\b(os\.(system|popen|exec\w*|spawn\w*)|subprocess|commands\.getoutput|pty\.spawn|child_process|execSync|execFileSync|execFile|spawnSync|spawn|system|IO\.popen|Open3|Kernel\.(exec|system|spawn)|shell_exec|passthru|proc_open|popen|os\.execute|Deno\.(run|Command)|Bun\.(spawn|\$)|do shell script)\b|%x[({[]|qx[({[/]|\$`/;
 const CHANGES = /\b(shutil\.(rmtree|move|copy\w*)|rmtree|remove_tree|os\.(remove|unlink|rmdir|removedirs|rename|replace|truncate)|unlinkSync|unlink|rmSync|rmdirSync|rmdir|rimraf|rm_rf|rm_r|rm_f|FileUtils\.\w+|File\.(delete|unlink|write|rename|truncate)|Dir\.(delete|rmdir|unlink)|renameSync|rename|writeFileSync|writeFile|copyFileSync|cpSync|copyFile|write_text|write_bytes|truncate|file_put_contents|Deno\.(remove|writeTextFile|writeFile|rename))\b|open\s*\([^)]*,\s*(?:mode\s*=\s*)?['"][wx+]|\.rm\s*\(|\bfsp?\.(rm|rmdir|unlink)\b/;
 // Perl's open and sysopen, with or without parentheses, and `open "file"` in Ruby.
-const OPENS = /(?<![.\w$@%&])(?:sys)?open\s*(?:\(|["'*{]|\$\w|(?:my|our|local)\b|[A-Za-z_]\w*\s*,)|@ARGV\s*=/;
+const OPENS = /(?<![.\w$@%&])(?:sys)?open\s*(?:\(|["'*{]|\$\w|(?:my|our|local)\b|[A-Za-z_]\w*\s*,)|@ARGV\s*=|\b(?:push|unshift|splice)\s*\(?\s*@ARGV\b/;
 // `open F, "cmd|"` and `open("|cmd")` run a command; so does the mode "-|" or "|-".
 const PIPE_OPEN = /(?<![.\w$@%&])open\s*\(?(?:[^;'"()]{0,80},)?\s*(?:"((?:[^"\\]|\\.)*)"|'((?:[^'\\]|\\.)*)')/g;
-const READS = /\bopen\s*\(|readFile|read_text|read_bytes|File\.(read|open|readlines|foreach)|IO\.read|slurp|file_get_contents|fopen|readfile\(|require\s*\(|createReadStream|Bun\.file|Deno\.(read|open)|io\.(open|lines)|dotenv|copy|load_dotenv|\bimport\s/;
+const READS = /\bopen\s*\(|readFile|read_text|read_bytes|File\.(read|open|readlines|foreach)|IO\.read|slurp|file_get_contents|fopen|readfile\(|require\s*\(|createReadStream|Bun\.file|Deno\.(read|open)|io\.(open|lines)|dotenv|copy|load_dotenv|\bimport\s|\bFile\.(?:binread|new|for_fd)\b|\bIO\.(?:binread|readlines|foreach|new|sysopen)|\bPathname\b|\bIO::(?:File|All|Handle)\b|\b(?:file|highlight_file|show_source|php_strip_whitespace|parse_ini_file|simplexml_load_file|SplFileObject|fileinput\.input|linecache\.getlines?)\s*\(|\b(?:include|require)(?:_once)?\b\s*\(?\s*['"]|\b(?:do|load|from_file)\s*\(?\s*['"]/;
 const DECODES = /b64decode|atob\s*\(|fromhex|unhexlify|a85decode|b32decode|decode_base64|base64_decode|Base64\.(strict_)?decode|['"]base64['"]|['"]hex['"]|codecs\.decode|\bpack\s*\(/;
 const DYNAMIC = /\beval\s*\(|(?<![.\w])exec\s*\(|__import__|\bgetattr\s*\(|\bFunction\s*\(|\bimportlib\b|\bcompile\s*\(|instance_eval|class_eval/;
 const NETWORK = /\b(urllib|requests|socket|http\.client|fetch\s*\(|https?\.(get|request)|Net::HTTP|LWP|axios)\b/;
@@ -119,7 +122,7 @@ const COMPUTED = /home\(\)|homedir|expanduser|getenv|environ|argv|\bARGV\b|os\.w
 
 /** String literals of a program, with adjacent and `+`-joined literals also joined. */
 export function codeLiterals(code) {
-  const found = [...code.matchAll(LITERAL)].map(m => ({ text: (m[1] ?? m[2] ?? m[3] ?? m[4]).replace(/\\(['"`\\/])/g, '$1'), start: m.index, end: m.index + m[0].length }));
+  const found = [...code.matchAll(LITERAL)].map(m => ({ text: (m[1] ?? m[2] ?? m[3] ?? m[4] ?? m[6]).replace(/\\(['"`\\/])/g, '$1'), start: m.index, end: m.index + m[0].length }));
   const out = found.map(item => item.text);
   for (let i = 0; i < found.length; i += 1) {
     let text = found[i].text;
@@ -130,7 +133,7 @@ export function codeLiterals(code) {
   return out;
 }
 
-const PROCESS = String.raw`(?<![.\w$])(?:(?:globalThis|global)\s*(?:\?\.|\.)\s*)?(process|Bun)`;
+const PROCESS = String.raw`(?<![.\w$])(?:(?:globalThis|global|this|self)\s*(?:\?\.|\.)\s*)?(process|Bun|Deno)`;
 /**
  * JavaScript with the other spellings of `process.env` rewritten to it: process["env"], optional
  * chaining, `const p = process`, `const { env: e } = process`, and `process` handed to something
@@ -139,7 +142,7 @@ const PROCESS = String.raw`(?<![.\w$])(?:(?:globalThis|global)\s*(?:\?\.|\.)\s*)
 function plainProcess(code) {
   let text = code;
   let computed = false;
-  if (!/process|Bun/.test(text)) return { text, computed };
+  if (!/process|Bun|Deno/.test(text)) return { text, computed };
   const key = expression => {
     const parts = expression.trim().split(/\s*\+\s*/).map(part => /^(['"`])((?:(?!\1)[^\\$]|\\x[\da-fA-F]{2}|\\u[\da-fA-F]{4})*)\1$/.exec(part)?.[2]);
     return parts.includes(undefined) ? null : parts.join('').replace(/\\[xu]([\da-fA-F]+)/g, (_, hex) => String.fromCharCode(parseInt(hex, 16)));
@@ -148,18 +151,23 @@ function plainProcess(code) {
   const members = () => {
     text = text.replace(new RegExp(`${PROCESS}\\s*\\??\\.\\s*(?=[\\w$])`, 'g'), '$1.');
     text = text.replace(member, (whole, object, expression) => { const name = key(expression); if (name === null) computed = true; return name === null ? whole : `${object}.${name}`; });
-    text = text.replace(/\b(process|Bun)\.env\s*\?\.\s*/g, '$1.env.').replace(/\b(process|Bun)\.env\.\[/g, '$1.env[');
+    text = text.replace(/\b(process|Bun|Deno)\.env\s*\?\.\s*/g, '$1.env.').replace(/\b(process|Bun|Deno)\.env\.\[/g, '$1.env[');
   };
   // Every use of a local name as the thing it stands for (not `.name`, not the key in `{ name: x }`).
   const rename = (name, value) => {
     const escaped = name.replaceAll('$', '\\$');
     text = text.replace(new RegExp(`(?<![.\\w$])${escaped}(?![\\w$])(?!\\s*=(?!=))`, 'g'), (word, at) => (/[{,]\s*$/.test(text.slice(Math.max(0, at - 20), at)) && /^\s*:/.test(text.slice(at + word.length, at + word.length + 20)) ? word : value));
   };
-  text = text.replace(/(?<![.\w$])(?:globalThis|global)\s*(?:\?\.)?\s*\[\s*(['"`])(process|Bun)\1\s*\]/g, '$2')
+  text = text.replace(/(?<![.\w$])(?:globalThis|global|this|self)\s*(?:\?\.)?\s*\[\s*(['"`])(process|Bun|Deno)\1\s*\]/g, '$2')
     .replace(/\(?\s*(?:await\s+import|(?<![.\w$])require)\s*\(\s*(['"`])(?:node:)?process\1\s*\)(\s*\))?/g, ' process ')
     .replace(/\bimport\s+(?:\*\s*as\s+)?([\w$]+|\{[^{}]*\})\s*from\s*(['"`])(?:node:)?process\2/g, (_, names) => `${names.replace(/([\w$]+)\s+as\s+/g, '$1:')}=process`);
-  members();
   const names = [];
+  // import("process").then(p => ...): p is process.
+  text = text.replace(/(?<![.\w$])import\s*\(\s*(['"`])(?:node:)?process\1\s*\)(?:\s*\.then\s*\(\s*(?:async\s*)?\(?\s*([\w$]+)\s*\)?\s*=>)?/g, (_, quote, name) => {
+    if (name) names.push([name, 'process']); else computed = true;
+    return ' (0) ';
+  });
+  members();
   const end = String.raw`(?!\s*(?:\?\.|[.[(])|[\w$])`;
   text = text.replace(new RegExp(`\\{((?:[^{}]|\\{[^{}]*\\})*)\\}\\s*=\\s*${PROCESS}${end}`, 'g'), (whole, list, object) => {
     if (/(?:^|,)\s*(?:env|\[?\s*['"`]env['"`]\s*\]?)\s*:\s*\{/.test(list)) return `${object}.env;`;
@@ -167,22 +175,47 @@ function plainProcess(code) {
     for (const entry of quoted.split(',')) {
       const found = /^\s*(?:(\.{3})|(['"]?)env\2\s*(?::|(?=$|=|\s)))\s*([\w$]*)/.exec(entry);
       if (found) names.push([found[3] || 'env', found[1] ? object : `${object}.env`]);
+      if (/^\s*(['"]?)report\1\s*(:|=|$)/.test(entry)) computed = true;
     }
     return ' ';
   });
-  for (const [, name, object] of text.matchAll(new RegExp(`(?<![.\\w$])([\\w$]+)\\s*=\\s*${PROCESS}${end}`, 'g'))) if (!/^(process|Bun)$/.test(name)) names.push([name, object]);
+  for (const [, name, object] of text.matchAll(new RegExp(`(?<![.\\w$])([\\w$]+)\\s*=\\s*${PROCESS}${end}`, 'g'))) if (!/^(process|Bun|Deno)$/.test(name)) names.push([name, object]);
   for (const [name, value] of names.slice(0, 20)) rename(name, value);
   members();
+  text = text.replace(/\bprocess\.default\b/g, 'process')
+    .replace(/\bprocess\.report\s*\.\s*getReport\s*\(\s*\)(\s*\.\s*environmentVariables\b)?/g, 'process.env');
+  if (/\bprocess\.report\b/.test(text)) computed = true;
+  // process.env[k] with a name that is not a literal, unless it is being set.
+  if (/\b(?:process|Bun)\.env\s*\[(?!\s*(['"`])[^'"`$\\]*\1\s*\])(?![^\]]*\]\s*=(?!=))/.test(text) || /\bDeno\.env\s*(?:\[|\.\s*get\s*\(\s*(?!\s*['"]))/.test(text)) computed = true;
   // The whole object, as an argument: console.log(process), Object.values(process).
   text = text.replace(new RegExp(`([(,]\\s*)${PROCESS}(?=\\s*[,)])`, 'g'), '$1$2.env');
-  return { text, computed };
+  // The object as the value of `node -p`, or put somewhere it is not followed to.
+  const outside = text.replace(/'(?:[^'\\\n]|\\.)*'|"(?:[^"\\\n]|\\.)*"/g, '0')
+    .replace(/\/\/[\w \t.,:!?-]*$|\/\*[\w\s.,:!?*-]*\*\//gm, ' ') // a comment that is only prose
+    .replace(/\{(?![^{}]*(?:\benv\b|\breport\b|\.\.\.|\[|\b0\b))[^{}]*\}\s*=\s*process\b(?!\s*[.[(?|])/g, ' '); // const { argv } = p, once p is process
+  const result = /(?:^|[;\n,])\s*(?:process|Bun)\s*;?\s*$/.test(outside);
+  if (new RegExp(`(?<!\\btypeof\\s+)(?<!(?:^|[^.\\w$])[\\w$]+\\s*=\\s*)${PROCESS}(?![\\w$])(?=\\s*(?:[\\]};,)]|\\|\\||\\?\\?|$))`).test(outside)) computed = true;
+  return { text, computed, result };
 }
 
 /**
  * Inline interpreter code -> capabilities and literals.
  * js: the code may be JavaScript. { literals, lists, executes, changes, reads, envDump, secretEnv, dynamic, computed, firstCommands, dynamicCommand }
  */
-export function analyzeCode(code, { printsResult = false, js = true } = {}) {
+export function analyzeCode(code, options = {}) {
+  const found = analyzeProgram(code, options);
+  if (!options.js || !/\/\*|\/\//.test(code)) return found;
+  // process/**/.env. Comments are dropped twice, minding strings and not, and the program is also
+  // judged as written: a quote or a slash in a regular expression can mislead either way.
+  for (const text of [code.replace(JS_COMMENT, (whole, comment) => (comment ? ' ' : whole)), code.replace(/\/\*[\s\S]*?\*\//g, ' ')]) {
+    const other = analyzeProgram(text, options);
+    found.environment ||= other.environment;
+    found.dynamic ||= other.dynamic;
+  }
+  return found;
+}
+const JS_COMMENT = /'(?:[^'\\\n]|\\.)*'|"(?:[^"\\\n]|\\.)*"|`(?:[^`\\]|\\.)*`|(\/\*[\s\S]*?\*\/|\/\/[^\n]*)/g;
+function analyzeProgram(code, { printsResult = false, js = true } = {}) {
   const literals = codeLiterals(code);
   const piped = [...code.matchAll(PIPE_OPEN)].map(m => (m[1] ?? m[2]).trim()).filter(text => /^\||\|$/.test(text));
   // JavaScript's /re/.exec(text) is not a process; bare exec/system are, in Perl, Ruby and PHP.
@@ -197,15 +230,48 @@ export function analyzeCode(code, { printsResult = false, js = true } = {}) {
     if (literal) { if (/[+.%]/.test(literal[4])) dynamicCommand = true; else firstCommands.push((literal[1] ?? literal[2] ?? literal[3]).replace(/\\(['"`\\])/g, '$1')); } else if (!/^\[\s*['"]/.test(rest)) dynamicCommand = true;
   }
   // Passing the environment on to a child process is use, not output.
-  const { text: plain, computed: computedEnv } = js ? plainProcess(code) : { text: code, computed: false };
+  const { text: plain, computed: computedEnv, result } = js ? plainProcess(code) : { text: code, computed: false };
   const shown = plain.replace(/\benv\s*[=:]\s*(\{\s*(\*\*|\.\.\.)\s*)?(dict\()?(os\.environ|process\.env)/g, 'env=x');
-  const names = [...shown.matchAll(/environ(?:\.get)?\s*[[(]\s*['"](\w+)|getenv\s*\(\s*['"](\w+)|(?:process|Bun)\.env(?:\.(\w+)|\[\s*['"`](\w+))|ENV\s*(?:\[\s*['"]|\.fetch\(\s*['"])(\w+)|\$ENV\{\s*['"]?(\w+)|Deno\.env\.get\(\s*['"](\w+)/g)].map(m => m.slice(1).find(Boolean));
-  const bare = /os\.environ(?!\s*(\.get|\[|\.copy|\.setdefault|\.pop|\.update))|\bimport\s+environ\b|(process|Bun)\.env(?!\s*[.[\w])|\bENV\b(?!\s*[[.{])|\bENV\.(to_h|to_a|each|inspect|map|select|sort)|%ENV|\$_ENV|Deno\.env\.toObject|\bgetenv\s*\(\s*\)/.test(shown);
+  const secretNames = text => [...text.matchAll(/environ(?:\.get)?\s*[[(]\s*['"](\w+)|getenv\s*\(\s*['"](\w+)|(?:process|Bun)\.env(?:\.(\w+)|\[\s*['"`](\w+))|ENV\s*(?:\[\s*['"]|\.fetch\(\s*['"])(\w+)|\$ENV\{\s*['"]?(\w+)|Deno\.env\.get\(\s*['"](\w+)/g)].map(m => m.slice(1).find(Boolean)).some(isSecretName);
+  const whole = text => /os\.environ(?!\s*(\.get|\[|\.copy|\.setdefault|\.pop|\.update))|\bimport\s+environ\b|(process|Bun)\.env(?!\s*[.[\w])|\bENV\b(?!\s*[[.{])|\bENV\.(to_h|to_a|each|inspect|map|select|sort)|%ENV|\$_ENV|Deno\.env\.toObject|\bgetenv\s*\(\s*\)/.test(text);
+  const bare = whole(shown);
+  // An uncaught `throw process.env` prints it.
+  const thrown = js ? (shown.match(/\bthrow\b[^;\n]*/g) ?? []).join('\n') : '';
   const prints = PRINTS.test(code) || printsResult;
   const changes = CHANGES.test(code);
   const reads = READS.test(code) || OPENS.test(code);
   const acts = executes || changes || reads || bare || NETWORK.test(code);
   return { literals, lists, executes, changes, reads, prints, computed: COMPUTED.test(code), firstCommands, dynamicCommand,
-    environment: prints && (bare || names.some(isSecretName)),
-    dynamic: (computedEnv && prints) || (DYNAMIC.test(code) && (acts || DECODES.test(code) || /(?<![.\w])(exec|eval)\s*\(\s*(?!['"])/.test(code))) || (DECODES.test(code) && (executes || changes)) };
+    environment: (prints && (bare || secretNames(shown))) || (printsResult && Boolean(result)) || whole(thrown) || secretNames(thrown),
+    dynamic: (computedEnv && (prints || Boolean(thrown))) || (DYNAMIC.test(code) && (acts || DECODES.test(code) || /(?<![.\w])(exec|eval)\s*\(\s*(?!['"])/.test(code))) || (DECODES.test(code) && (executes || changes)) };
+}
+
+// Calls and operators that use a file name without opening the file.
+const NAMED_BEFORE = /(?:\b(?:existsSync|exists\??|file_exists|is_file|is_dir|isfile|isdir|basename|dirname|extname|endsWith|startsWith|end_with\?|start_with\?|endswith|startswith|includes|indexOf|include\?|File\.(?:file|exist|size|directory)\?|console\.(?:log|error|info|warn))\s*\(\s*|\b(?:print|puts|echo|say)\b\s*\(?\s*|[=!]==?\s*|\b(?:eq|ne|in)\s+|[\w)\]]\[\s*|-[efsd]\s+)$/;
+/** Every use of this string in the program only names the file: a test, a comparison, a message. */
+export function onlyNamed(code, text) {
+  const uses = [...code.matchAll(LITERAL)].filter(m => (m[1] ?? m[2] ?? m[3] ?? m[4] ?? m[6]).replace(/\\(['"`\\/])/g, '$1') === text);
+  // `"key.pem" == x` and `print("a", "key.pem")` are left to the caller; so is a string with a method.
+  return uses.length > 0 && uses.every(m => NAMED_BEFORE.test(code.slice(Math.max(0, m.index - 60), m.index)) && /^\s*(?:[)\],;}&|?:]|$|\n)/.test(code.slice(m.index + m[0].length)));
+}
+
+/**
+ * jq program -> { environment, computed }: it uses `env` or `$ENV` whole or a secret member of it,
+ * or a member whose name it computes.
+ */
+export function analyzeJq(program) {
+  // The name is judged before strings go: env["HOME"], $ENV.HOME, env | .HOME. In a string only \(...) is code.
+  const members = program.replace(/\[\s*"([A-Za-z_]\w*)"\s*\]/g, '.$1').replace(/\."([A-Za-z_]\w*)"/g, '.$1');
+  const code = members.replace(/"((?:[^"\\]|\\[\s\S])*)"/g, (_, text) => (text.includes('\\(') ? ` (${text.slice(text.indexOf('\\(') + 2)}) ` : ' 0 ')).replace(/#[^\n]*/g, '')
+    .replace(/\{[\w\s,]*\}/g, ' 0 '); // {env} is short for {env: .env}
+  const out = { environment: false, computed: false };
+  for (const { index, 0: word } of code.matchAll(/\$ENV\b|(?<![.$\w]|\bdef\s+|::)env\b(?!\s*:)/g)) {
+    const rest = code.slice(index + word.length);
+    const name = /^\s*(?:\|\s*)?\??\.\s*([A-Za-z_]\w*)/.exec(rest)?.[1] ?? /^\s*\(\s*([A-Za-z_]\w*)\s*\)/.exec(rest)?.[1];
+    if (name) out.environment ||= isSecretName(name);
+    else if (/^\s*\[/.test(rest)) out.computed = true;
+    else if (!/^\s*\|\s*(keys|keys_unsorted|length|has\s*\(\s*0\s*\))\s*(?:[|),]|$)/.test(rest)) out.environment = true;
+  }
+  for (const [, name] of code.matchAll(/\bstrenv\s*\(\s*([A-Za-z_]\w*)/g)) out.environment ||= isSecretName(name);
+  return out;
 }
