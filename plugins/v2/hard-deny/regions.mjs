@@ -126,25 +126,89 @@ export function aboveCredentials(dir, home, options) {
  */
 export const isCodeFile = target => { const name = target.split('/').at(-1); return !name.startsWith('.') && CODE_EXTENSIONS.some(extension => name.endsWith(`.${extension}`)); };
 
-/** Look for a secret-named file on disk: 'yes' | 'no' | 'unknown' (stopped early) | 'missing'. */
-export function census(dir, { exclude = [], accept, maxDepth = Infinity, limits = CENSUS_LIMITS, now = () => performance.now() } = {}) {
+/** One line of an ignore file, or one rg -g glob -> { show, anchored, directory, parts }, or null. */
+export function ignoreRule(line) {
+  let text = line.replace(/\r$/, '').replace(/(?<!\\)\s+$/, '');
+  if (!text || text.startsWith('#')) return null;
+  const show = text.startsWith('!');
+  if (show) text = text.slice(1);
+  const directory = text.endsWith('/');
+  const anchored = text.replace(/\/$/, '').includes('/');
+  const parts = text.split('/').filter(Boolean);
+  // `(` could start an extended shell pattern, which means something else here.
+  if (!parts.length || (!show && text.includes('('))) return null;
+  return { show, anchored, directory, parts };
+}
+/** `name` is relative to the directory of the ignore file. */
+export function ruleMatches({ anchored, directory, parts }, name, isDirectory) {
+  if (directory && !isDirectory) return false;
+  const names = name.split('/');
+  if (!anchored) return matches(parts[0], names.at(-1), { dots: true });
+  // As in matching `*` against characters: go back only to the last `**`.
+  let p = 0, n = 0, star = -1, mark = 0;
+  while (n < names.length) {
+    if (parts[p] === '**') { if (p === parts.length - 1) return true; star = p; mark = n; p += 1; } else if (p < parts.length && matches(parts[p], names[n], { dots: true })) { p += 1; n += 1; } else if (star >= 0) { mark += 1; n = mark; p = star + 1; } else return false;
+  }
+  return p === parts.length;
+}
+const IGNORE_FILES = ['.rgignore', '.ignore', '.gitignore']; // the first with a matching rule decides
+function ignoreScope(dir, parent, names) {
+  const files = IGNORE_FILES.map(file => {
+    if (names && !names.has(file)) return [];
+    const full = path.posix.join(dir, file);
+    try { return fs.statSync(full).size > 256 * 1024 ? [] : fs.readFileSync(full, 'utf8').split('\n').map(ignoreRule).filter(Boolean).reverse(); } catch { return []; }
+  });
+  return { dir, parent, files, repository: names ? names.has('.git') : fs.existsSync(path.posix.join(dir, '.git')) };
+}
+/** rg without options leaves this file or directory out: ignored, or hidden and not re-included. */
+function rgSkips(scope, full, isDirectory) {
+  const verdict = () => {
+    for (let i = 0; i < IGNORE_FILES.length; i += 1) {
+      const scopes = [];
+      let at = scope;
+      for (; at; at = at.parent) { scopes.push(at); if (i === 2 && at.repository) break; }
+      if (i === 2 && !at) continue; // .gitignore counts only inside a repository
+      for (const { dir, files } of scopes) {
+        const rule = files[i].find(candidate => ruleMatches(candidate, path.posix.relative(dir, full), isDirectory));
+        if (rule) return rule.show ? 'show' : 'skip';
+      }
+    }
+    return path.posix.basename(full).startsWith('.') ? 'skip' : 'show';
+  };
+  return verdict() === 'skip';
+}
+
+/**
+ * Look for a secret-named file on disk: 'yes' | 'no' | 'unknown' (stopped early) | 'missing'.
+ * skip(relative): a directory not to enter. ignore: 'rules' leaves out what rg does by default,
+ * 'hidden' only names that start with a dot.
+ */
+export function census(dir, { exclude = [], accept, skip, ignore, maxDepth = Infinity, limits = CENSUS_LIMITS, now = () => performance.now() } = {}) {
   const deadline = now() + limits.maxMs;
   let stat;
   try { stat = fs.statSync(dir); } catch { return 'missing'; }
   if (!stat.isDirectory()) return 'no';
-  const queue = [''];
+  let top = null;
+  if (ignore === 'rules') {
+    const above = [];
+    for (let at = path.posix.dirname(dir); ; at = path.posix.dirname(at)) { above.unshift(at); if (at === '/') break; }
+    for (const at of dir === '/' ? [] : above) top = ignoreScope(at, top);
+  }
+  const queue = [['', top]];
   const depth = name => name.split('/').length; // of an entry; the entries of `dir` itself are at 1
   let entries = 0;
   while (queue.length) {
-    const relative = queue.pop();
+    const [relative, parent] = queue.pop();
     let names;
     try { names = fs.readdirSync(path.posix.join(dir, relative), { withFileTypes: true }); } catch { continue; }
+    const scope = ignore === 'rules' ? ignoreScope(path.posix.join(dir, relative), parent, new Set(names.map(entry => entry.name))) : null;
+    const left = (entry, name) => (scope ? rgSkips(scope, path.posix.join(dir, name), entry.isDirectory()) : ignore === 'hidden' && entry.name.startsWith('.'));
     for (const entry of names) {
       if ((entries += 1) > limits.maxEntries || (entries % 64 === 0 && now() > deadline)) return 'unknown';
       const name = relative ? `${relative}/${entry.name}` : entry.name;
       if (exclude.some(pattern => globMatches(pattern, entry.name, { dots: true }) || pattern.replace(/^\.\//, '') === name)) continue;
-      if (entry.isDirectory()) { if (entry.name !== '.git' && entry.name !== 'node_modules' && depth(name) < maxDepth) queue.push(name); continue; }
-      if ((isSecretPath(name) || CRED_PATH.test(name)) && !isCodeFile(name) && (!accept || accept(entry.name, name))) return 'yes';
+      if (entry.isDirectory()) { if (entry.name !== '.git' && entry.name !== 'node_modules' && depth(name) < maxDepth && !skip?.(name) && !left(entry, name)) queue.push([name, scope]); continue; }
+      if ((isSecretPath(name) || CRED_PATH.test(name)) && !isCodeFile(name) && (!accept || accept(entry.name, name)) && !left(entry, name)) return 'yes';
     }
   }
   return 'no';

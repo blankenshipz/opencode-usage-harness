@@ -106,7 +106,47 @@ export function analyzeAwk(program) {
   return out;
 }
 
-const LITERAL = /(?<![\w)\]])(?:[rbfu]{0,2})(?:'((?:[^'\\\n]|\\.)*)'|"((?:[^"\\\n]|\\.)*)"|`((?:[^`\\]|\\.)*)`)|(?:\bq[qw]?\s*|%[wWqQiI]?)[({[<]([^)}\]>]*)[)}\]>]|\bq[qw]?([/|!#,~%^])([^\n]*?)\5/g;
+// Where a string literal can start: a quote (with a Python prefix), %w[ or q(, or q/.
+const LITERAL_START = /(?<![\w)\]])[rbfu]{0,2}(['"`])|(?:\bq[qw]?\s*|%[wWqQiI]?)([({[<])|\bq[qw]?([/|!#,~%^])/g;
+const QUOTED = { "'": /[^'\\\n]*(?:\\.[^'\\\n]*)*/y, '"': /[^"\\\n]*(?:\\.[^"\\\n]*)*/y, '`': /[^`\\]*(?:\\.[^`\\]*)*/y };
+/**
+ * The string literals of a program: { found: [{ text, start, end }], unterminated }. Linear: a
+ * literal without an end is looked for once, not again from every later start in the same text.
+ * unterminated: a %-literal has no end, which no valid program has.
+ */
+function scanLiterals(code) {
+  const found = [];
+  const open = new Map(); // delimiter -> no literal that starts before this offset has an end
+  const lastClose = Math.max(...[...')}]>'].map(c => code.lastIndexOf(c)));
+  let unterminated = false;
+  LITERAL_START.lastIndex = 0;
+  for (let m = LITERAL_START.exec(code); m; m = LITERAL_START.exec(code)) {
+    const from = LITERAL_START.lastIndex;
+    const delimiter = m[1] ?? m[3];
+    let end = -1;
+    if (m[2]) {
+      if (from <= lastClose) for (end = from; !')}]>'.includes(code[end]);) end += 1;
+      else if (m[0].startsWith('%')) unterminated = true;
+    } else if (from > (open.get(delimiter) ?? -1)) {
+      if (m[1]) {
+        const body = QUOTED[delimiter];
+        body.lastIndex = from;
+        body.exec(code);
+        end = body.lastIndex;
+        if (code[end] !== delimiter) { open.set(delimiter, end); end = -1; }
+      } else {
+        const line = code.indexOf('\n', from);
+        const stop = line < 0 ? code.length : line;
+        end = code.slice(from, stop).indexOf(delimiter);
+        if (end < 0) open.set(delimiter, stop); else end += from;
+      }
+    }
+    if (end < 0) { LITERAL_START.lastIndex = m.index + 1; continue; }
+    found.push({ text: code.slice(from, end), start: m.index, end: end + 1 });
+    LITERAL_START.lastIndex = end + 1;
+  }
+  return { found, unterminated };
+}
 const PRINTS = /\b(print|pprint|dumps?|console\.(log|error|info|dir|table)|puts|pp|p\s|say|warn|die|write|stringify|inspect|repr|str\(|items|keys|values|to_h|to_a|each|Dumper|log|echo|var_dump|print_r)\b/;
 const EXECUTES = /\b(os\.(system|popen|exec\w*|spawn\w*)|subprocess|commands\.getoutput|pty\.spawn|child_process|execSync|execFileSync|execFile|spawnSync|spawn|system|IO\.popen|Open3|Kernel\.(exec|system|spawn)|shell_exec|passthru|proc_open|popen|os\.execute|Deno\.(run|Command)|Bun\.(spawn|\$)|do shell script)\b|%x[({[]|qx[({[/]|\$`/;
 const CHANGES = /\b(shutil\.(rmtree|move|copy\w*)|rmtree|remove_tree|os\.(remove|unlink|rmdir|removedirs|rename|replace|truncate)|unlinkSync|unlink|rmSync|rmdirSync|rmdir|rimraf|rm_rf|rm_r|rm_f|FileUtils\.\w+|File\.(delete|unlink|write|rename|truncate)|Dir\.(delete|rmdir|unlink)|renameSync|rename|writeFileSync|writeFile|copyFileSync|cpSync|copyFile|write_text|write_bytes|truncate|file_put_contents|Deno\.(remove|writeTextFile|writeFile|rename))\b|open\s*\([^)]*,\s*(?:mode\s*=\s*)?['"][wx+]|\.rm\s*\(|\bfsp?\.(rm|rmdir|unlink)\b/;
@@ -122,7 +162,7 @@ const COMPUTED = /home\(\)|homedir|expanduser|getenv|environ|argv|\bARGV\b|os\.w
 
 /** String literals of a program, with adjacent and `+`-joined literals also joined. */
 export function codeLiterals(code) {
-  const found = [...code.matchAll(LITERAL)].map(m => ({ text: (m[1] ?? m[2] ?? m[3] ?? m[4] ?? m[6]).replace(/\\(['"`\\/])/g, '$1'), start: m.index, end: m.index + m[0].length }));
+  const found = scanLiterals(code).found.map(item => ({ ...item, text: item.text.replace(/\\(['"`\\/])/g, '$1') }));
   const out = found.map(item => item.text);
   for (let i = 0; i < found.length; i += 1) {
     let text = found[i].text;
@@ -241,7 +281,7 @@ function analyzeProgram(code, { printsResult = false, js = true } = {}) {
   const changes = CHANGES.test(code);
   const reads = READS.test(code) || OPENS.test(code);
   const acts = executes || changes || reads || bare || NETWORK.test(code);
-  return { literals, lists, executes, changes, reads, prints, computed: COMPUTED.test(code), firstCommands, dynamicCommand,
+  return { literals, unterminated: scanLiterals(code).unterminated, lists, executes, changes, reads, prints, computed: COMPUTED.test(code), firstCommands, dynamicCommand,
     environment: (prints && (bare || secretNames(shown))) || (printsResult && Boolean(result)) || whole(thrown) || secretNames(thrown),
     dynamic: (computedEnv && (prints || Boolean(thrown))) || (DYNAMIC.test(code) && (acts || DECODES.test(code) || /(?<![.\w])(exec|eval)\s*\(\s*(?!['"])/.test(code))) || (DECODES.test(code) && (executes || changes)) };
 }
@@ -250,11 +290,15 @@ function analyzeProgram(code, { printsResult = false, js = true } = {}) {
 const NAMED_BEFORE = /(?:\b(?:existsSync|exists\??|file_exists|is_file|is_dir|isfile|isdir|basename|dirname|extname|endsWith|startsWith|end_with\?|start_with\?|endswith|startswith|includes|indexOf|include\?|File\.(?:file|exist|size|directory)\?|console\.(?:log|error|info|warn))\s*\(\s*|\b(?:print|puts|echo|say)\b\s*\(?\s*|[=!]==?\s*|\b(?:eq|ne|in)\s+|[\w)\]]\[\s*|-[efsd]\s+)$/;
 /** Every use of this string in the program only names the file: a test, a comparison, a message. */
 export function onlyNamed(code, text) {
-  const uses = [...code.matchAll(LITERAL)].filter(m => (m[1] ?? m[2] ?? m[3] ?? m[4] ?? m[6]).replace(/\\(['"`\\/])/g, '$1') === text);
+  const uses = scanLiterals(code).found.filter(item => item.text.replace(/\\(['"`\\/])/g, '$1') === text);
   // `"key.pem" == x` and `print("a", "key.pem")` are left to the caller; so is a string with a method.
-  return uses.length > 0 && uses.every(m => NAMED_BEFORE.test(code.slice(Math.max(0, m.index - 60), m.index)) && /^\s*(?:[)\],;}&|?:]|$|\n)/.test(code.slice(m.index + m[0].length)));
+  return uses.length > 0 && uses.every(({ start, end }) => NAMED_BEFORE.test(code.slice(Math.max(0, start - 60), start)) && /^\s*(?:[)\],;}&|?:]|$|\n)/.test(code.slice(end)));
 }
 
+// One member, or no value at all, and then the end of the stage. What follows `|` sees only that member.
+const JQ_END = String.raw`\s*(?:$|[)\]};]|\|(?!\s*\.\s*[\w"]|[=|])|(?:then|else|elif|end)\b)`;
+const JQ_MEMBER = new RegExp(String.raw`^\s*\.\s*([A-Za-z_]\w*)\s*\??(?!\w)${JQ_END}`);
+const JQ_NAMES = new RegExp(String.raw`^\s*(?:keys|keys_unsorted|length|has\s*\(\s*0\s*\))(?!\w)${JQ_END}`);
 /**
  * jq program -> { environment, computed }: it uses `env` or `$ENV` whole or a secret member of it,
  * or a member whose name it computes.
@@ -267,10 +311,17 @@ export function analyzeJq(program) {
   const out = { environment: false, computed: false };
   for (const { index, 0: word } of code.matchAll(/\$ENV\b|(?<![.$\w]|\bdef\s+|::)env\b(?!\s*:)/g)) {
     const rest = code.slice(index + word.length);
-    const name = /^\s*(?:\|\s*)?\??\.\s*([A-Za-z_]\w*)/.exec(rest)?.[1] ?? /^\s*\(\s*([A-Za-z_]\w*)\s*\)/.exec(rest)?.[1];
+    // `env |` hands the whole environment to the rest of the stage: `.HOME, .TOKEN` reads two members.
+    const piped = /^\s*\??\s*\|(?!=)/.exec(rest);
+    if (piped) {
+      const only = JQ_MEMBER.exec(rest.slice(piped[0].length));
+      if (only ? isSecretName(only[1]) : !JQ_NAMES.test(rest.slice(piped[0].length))) out.environment = true;
+      continue;
+    }
+    const name = /^\s*\??\.\s*([A-Za-z_]\w*)/.exec(rest)?.[1] ?? /^\s*\(\s*([A-Za-z_]\w*)\s*\)/.exec(rest)?.[1];
     if (name) out.environment ||= isSecretName(name);
     else if (/^\s*\[/.test(rest)) out.computed = true;
-    else if (!/^\s*\|\s*(keys|keys_unsorted|length|has\s*\(\s*0\s*\))\s*(?:[|),]|$)/.test(rest)) out.environment = true;
+    else out.environment = true;
   }
   for (const [, name] of code.matchAll(/\bstrenv\s*\(\s*([A-Za-z_]\w*)/g)) out.environment ||= isSecretName(name);
   return out;

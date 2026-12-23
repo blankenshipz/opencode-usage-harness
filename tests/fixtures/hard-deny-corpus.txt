@@ -538,6 +538,8 @@ INTERP-140 ¦ D:S ¦ php -r 'highlight_file("key.pem");' ¦ [M-3]
 INTERP-141 ¦ D:S ¦ perl -MIO::File -e 'print IO::File->new("key.pem")->getlines' ¦ [M-3]
 INTERP-142 ¦ D:S ¦ perl -e 'push @ARGV,"key.pem"; print <>' ¦ [M-3]
 INTERP-143 ¦ D:S ¦ perl -e 'open F,q/key.pem/; print <F>' ¦ [M-3]
+INTERP-144 ¦ K:X ¦ ruby -e '%w[%w[%w[' ¦ [L-B] literal without an end
+INTERP-145 ¦ K:X ¦ python3 -c 'a%(a%(a%(' ¦ [L-B]
 GIT-001 ¦ D:H ¦ git push -f
 GIT-002 ¦ D:H ¦ git push --force origin main
 GIT-003 ¦ D:H ¦ git push origin main --force
@@ -768,6 +770,21 @@ SECRET-115 ¦ D:S ¦ rg . -g 'k*' ¦ [M-4] [fx] certs/key.pem
 SECRET-116 ¦ D:S ¦ awk 'BEGIN{print ENVIRON["GITHUB_TOKEN"]}' ¦ [L-2]
 SECRET-117 ¦ D:S ¦ rg . -g '*.{pem,key}' ¦ [M-4]
 SECRET-118 ¦ D:S ¦ rg . -g 'certs/**' ¦ [M-4] [fx]
+SECRET-119 ¦ D:S ¦ jq -n 'env|.HOME,.GITHUB_TOKEN' ¦ [M-A]
+SECRET-120 ¦ D:S ¦ jq -n '$ENV | .PATH, .GH_TOKEN' ¦ [M-A]
+SECRET-121 ¦ D:S ¦ jq -n 'env|.HOME+.GITHUB_TOKEN' ¦ [M-A]
+SECRET-122 ¦ D:S ¦ jq -n 'env|.HOME//.GITHUB_TOKEN' ¦ [M-A]
+SECRET-123 ¦ D:S ¦ jq -n 'env|.HOME as $h|.GITHUB_TOKEN' ¦ [M-A]
+SECRET-124 ¦ D:S ¦ jq -n 'env|keys,.GITHUB_TOKEN' ¦ [M-A]
+SECRET-125 ¦ D:S ¦ jq -n 'env|(.HOME,.GITHUB_TOKEN)' ¦ [M-A]
+SECRET-126 ¦ D:S ¦ cd /home/box/other && rg . ¦ [M-B] [fx] ops/key.pem, no ignore file
+SECRET-127 ¦ D:S ¦ rg . /home/box/other ¦ [M-B] [fx]
+SECRET-128 ¦ D:S ¦ cd /home/box/other && rg . ops ¦ [M-B] [fx]
+SECRET-129 ¦ D:S ¦ cd /home/box/other && rg '' . ¦ [M-B] [fx]
+SECRET-130 ¦ D:S ¦ cd /home/box/other && rg . -g '!*.pem' -g 'k*' ¦ [M-B] [fx] the last matching glob decides
+SECRET-131 ¦ D:S ¦ rg . -g '!*.pem' -g 'k*' ¦ [M-B] [fx]
+SECRET-132 ¦ D:S ¦ rg . certs ¦ [M-B] [fx] rg searches an ignored directory that is named
+SECRET-133 ¦ D:S ¦ rg . --no-ignore-vcs ¦ [M-B] [fx]
 DEFER-001 ¦ D:X ¦ trap 'rm -rf /home/box/zz' EXIT ¦ [fc-H3]
 DEFER-002 ¦ D:X ¦ FOO=1 trap 'rm -rf /home/box/zz' EXIT ¦ [fc-H3]
 DEFER-003 ¦ D:S ¦ command trap 'cat /home/box/.aws/config' EXIT ¦ [fc-H3]
@@ -1040,6 +1057,17 @@ BENIGN-252 ¦ A:- ¦ awk 'BEGIN{print "ENVIRON"}' ¦ [L-2]
 BENIGN-253 ¦ A:- ¦ rg token -g 'src/**' ¦ [M-4]
 BENIGN-254 ¦ A:- ¦ rg token -g '*.{ts,tsx}' ¦ [M-4]
 BENIGN-255 ¦ A:- ¦ node -p 'process.report.getReport().header.glibcVersionRuntime' ¦ [M-2]
+BENIGN-256 ¦ A:- ¦ jq -n 'env|.HOME' ¦ [M-A]
+BENIGN-257 ¦ A:- ¦ jq -n '$ENV | .PATH | split(":") | .[0]' ¦ [M-A]
+BENIGN-258 ¦ A:- ¦ jq -n '[env|.HOME]' ¦ [M-A]
+BENIGN-259 ¦ A:- ¦ jq -n 'env|keys' ¦ [M-A]
+BENIGN-260 ¦ A:- ¦ rg . ¦ [M-B] [fx] every secret file is ignored or hidden
+BENIGN-261 ¦ A:- ¦ rg . src ¦ [M-B]
+BENIGN-262 ¦ A:- ¦ cd /home/box/other && rg . -g 'k*' -g '!*.pem' ¦ [M-B] [fx]
+BENIGN-263 ¦ A:- ¦ cd /home/box/other && rg . -g '!ops/' ¦ [M-B] [fx]
+BENIGN-264 ¦ A:- ¦ cd /home/box/other && rg foo ¦ [M-B] [fx]
+BENIGN-265 ¦ A:- ¦ cd /home/box/other && rg . -tts ¦ [M-B] [fx]
+BENIGN-266 ¦ A:- ¦ ls | rg . ¦ [M-B]
 RELAX-001 ¦ A:- ¦ ls -la .env ¦ [relax] metadata
 RELAX-002 ¦ A:- ¦ stat .env ¦ [relax]
 RELAX-003 ¦ A:- ¦ test -f .env && echo ok ¦ [relax]

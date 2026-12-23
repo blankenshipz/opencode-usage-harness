@@ -1,6 +1,7 @@
 // Golden corpus for the hard-deny classifier: every case of tests/fixtures/hard-deny-corpus.txt on
 // two roots, the on-disk fixture and a path that does not exist ([fx] cases: fixture only).
 //   D -> DENY with the stated rule    K -> ASK    A -> ALLOW without findings
+import './setup-isolation.mjs';
 import assert from 'node:assert/strict';
 import path from 'node:path';
 import test, { after } from 'node:test';
@@ -27,7 +28,7 @@ after(() => {
 });
 
 const corpus = loadCorpus();
-test('the corpus is complete', () => assert.equal(corpus.length, 1065));
+test('the corpus is complete', () => assert.equal(corpus.length, 1093));
 
 for (const entry of corpus) {
   test(`${entry.id} ${entry.expected}:${entry.rule} ${JSON.stringify(entry.command)}`, () => {

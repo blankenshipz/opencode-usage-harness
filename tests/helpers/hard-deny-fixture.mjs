@@ -102,6 +102,7 @@ export function createHardDenyFixture({ base = path.join(os.homedir(), '.cache',
     for (const name of DIRECTORIES) fs.mkdirSync(path.join(project, name), { recursive: true });
     fs.symlinkSync(home, path.join(project, 'l'));
     repository(other, { 'README.md': '# Other\n' });
+    write(other, { 'ops/key.pem': PLACEHOLDER }); // untracked, and no ignore file covers it
     return { root, home, project, other, user: FIXTURE_USER, cleanup };
   } catch (error) {
     cleanup();

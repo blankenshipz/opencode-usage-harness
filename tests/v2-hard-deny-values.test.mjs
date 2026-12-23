@@ -1,4 +1,5 @@
 // Hard-deny classifier L2 (abstract values) and the on-disk fixture.
+import './setup-isolation.mjs';
 import assert from 'node:assert/strict';
 import { spawnSync } from 'node:child_process';
 import fs from 'node:fs';

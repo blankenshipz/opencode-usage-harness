@@ -1,4 +1,5 @@
 // Hard-deny classifier L0 (limits) and L1 (parser).
+import './setup-isolation.mjs';
 import assert from 'node:assert/strict';
 import { spawnSync } from 'node:child_process';
 import test from 'node:test';
@@ -305,13 +306,13 @@ test('walk can prune, helpers tolerate odd input', () => {
 
 const corpus = loadCorpus();
 
-test('corpus: 1065 cases, 669 deny, 118 ask, 278 allow', () => {
+test('corpus: 1093 cases, 684 deny, 120 ask, 289 allow', () => {
   const count = verdict => corpus.filter(entry => entry.expected === verdict).length;
-  assert.deepEqual([corpus.length, count('D'), count('K'), count('A')], [1065, 669, 118, 278]);
-  assert.equal(new Set(corpus.map(entry => entry.id)).size, 1065);
+  assert.deepEqual([corpus.length, count('D'), count('K'), count('A')], [1093, 684, 120, 289]);
+  assert.equal(new Set(corpus.map(entry => entry.id)).size, 1093);
   assert.ok(corpus.every(entry => (entry.expected === 'A') === (entry.rule === '-')));
   const categories = Object.fromEntries([...new Set(corpus.map(e => e.category))].map(name => [name, corpus.filter(e => e.category === name).length]));
-  assert.deepEqual(categories, { LOOP: 54, WRAP: 97, SUBST: 51, VAR: 64, QUOTE: 55, PATH: 76, INTERP: 143, GIT: 112, SECRET: 118, DEFER: 17, BENIGN: 255, RELAX: 23 });
+  assert.deepEqual(categories, { LOOP: 54, WRAP: 97, SUBST: 51, VAR: 64, QUOTE: 55, PATH: 76, INTERP: 145, GIT: 112, SECRET: 133, DEFER: 17, BENIGN: 266, RELAX: 23 });
 });
 
 test('corpus: every command parses completely', () => {

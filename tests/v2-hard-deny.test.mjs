@@ -7,6 +7,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { hardDenyCheck, hardDenyMessage } from '../plugins/v2/full-auto.mjs';
 import { classifyCommand, hardDenyCheckV2 } from '../plugins/v2/hard-deny/index.mjs';
+import { analyzeCode } from '../plugins/v2/hard-deny/inline-code.mjs';
 
 const root = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'hard-deny-')));
 fs.mkdirSync(path.join(root, 'mobile'));
@@ -256,6 +257,41 @@ test('a tree too large to walk asks unless the names cannot be secret ones', () 
     assert.equal(decide(command), 'ALLOW', command);
   }
   for (const command of ["find . -name '*.ts' -exec cat {} +", "find . -name package.json -exec cat {} +", "grep -rn token --include='*.ts' .", "rg token -g '*.ts'"]) assert.equal(decide(command, 1), 'ALLOW', command);
+});
+
+test('rg with a match-all pattern is judged by the files it would print', () => {
+  const tree = (name, files) => {
+    const dir = path.join(root, name);
+    for (const [file, text] of Object.entries(files)) { fs.mkdirSync(path.dirname(path.join(dir, file)), { recursive: true }); fs.writeFileSync(path.join(dir, file), text); }
+    return dir;
+  };
+  const open = tree('rg-open', { 'key.pem': '', 'sub/key.pem': '', 'src/a.ts': '', '.env': '' });
+  const ignored = tree('rg-ignored', { '.git/HEAD': '', '.gitignore': '*.pem\n', 'certs/key.pem': '', '.env': '' });
+  const unignored = tree('rg-unignored', { '.git/HEAD': '', '.gitignore': '*.pem\n!sub/key.pem\n', 'sub/key.pem': '' });
+  const shown = tree('rg-shown', { '.git/HEAD': '', '.gitignore': '.env\n', '.ignore': '!.env\n', '.env': '' });
+  const plain = tree('rg-no-repository', { '.gitignore': '*.pem\n', 'key.pem': '' });
+  const cases = [
+    [open, 'DENY', ['rg .', 'rg . sub', "rg '' .", "rg . -g '!*.pem' -g 'k*'", 'rg -L .', 'rg . -t txt']],
+    [open, 'ALLOW', ['rg . src', 'rg foo', 'rg token', "rg . -g '*.ts'", "rg . -g '!*.pem'", "rg . -g 'k*' -g '!*.pem'", "rg . --iglob '!*.pem' -g 'k*'", "rg . -g '!/key.pem' -g '!sub/'", 'rg . -tts', 'rg -l .', 'ls | rg .']],
+    [ignored, 'ALLOW', ['rg .', 'rg . certs']], [ignored, 'DENY', ['rg . --no-ignore-vcs', 'rg . --no-ignore', 'rg . --hidden']],
+    [unignored, 'DENY', ['rg .']], [shown, 'DENY', ['rg .']], [plain, 'DENY', ['rg .']],
+    [path.join(root, 'rg-missing'), 'ASK', ['rg .']],
+  ];
+  for (const [dir, expected, commands] of cases) for (const command of commands) assert.equal(classifyCommand(command, dir, { roots: [dir] }, { home, limits }).decision, expected, `${path.basename(dir)}: ${command}`);
+});
+
+test('string literals without an end are scanned in linear time and ask', () => {
+  for (const size of [45_000, 200_000]) {
+    for (const unit of ['%w[', '%(', 'x%{']) {
+      const code = unit.repeat(size / unit.length);
+      let started = performance.now();
+      assert.equal(analyzeCode(code, { js: false }).unterminated, true);
+      assert.ok(performance.now() - started < 250, `${unit} x ${size}: analysis`);
+      started = performance.now();
+      assert.equal(classifyCommand(`ruby -e '${code}'`, root, project, { home }).decision, 'ASK');
+      assert.ok(performance.now() - started < 250, `${unit} x ${size}: classification`);
+    }
+  }
 });
 
 test('a long git alias body asks within the time budget', () => {
