@@ -33,10 +33,11 @@ export function afterLead(value, pattern) {
 }
 /**
  * getopt-style split. short: letters that take a value; long: long options that take a value;
+ * attached: letters whose optional value is only what follows in the same word (`-U3`);
  * flags: other long options (needed to resolve abbreviations); stop: end at the first operand.
  * Returns { opts: [{ name, value }], operands, rest } with rest = arguments from the first operand.
  */
-export function parseArgs(args, { short = '', long = [], flags = [], stop = false } = {}) {
+export function parseArgs(args, { short = '', attached = '', long = [], flags = [], stop = false } = {}) {
   const opts = [];
   const operands = [];
   const known = [...long, ...flags];
@@ -61,6 +62,7 @@ export function parseArgs(args, { short = '', long = [], flags = [], stop = fals
       continue;
     }
     for (let j = 1; j < text.length; j += 1) {
+      if (attached.includes(text[j])) { opts.push({ name: `-${text[j]}`, ...(j + 1 < text.length && { value: Lit(text.slice(j + 1)) }) }); break; }
       if (!short.includes(text[j])) { opts.push({ name: `-${text[j]}` }); continue; }
       opts.push({ name: `-${text[j]}`, value: j + 1 < text.length ? Lit(text.slice(j + 1)) : args[i += 1] ?? Unknown() });
       break;
@@ -104,7 +106,12 @@ export const USED_LONG = ['--config', '--kubeconfig', '--identity', '--identity-
 export const ENV_FILE_USERS = words('docker podman nerdctl docker-compose podman-compose node nodejs bun deno op dotenv');
 export const USED_SHORT = { ssh: 'iF', scp: 'iF', sftp: 'iF', 'ssh-add': '', curl: 'EK', docker: '', rclone: '', ansible: '', 'ansible-playbook': '', dotenv: 'ef', mosh: '' };
 
-const DIFF = { short: 'CUIxXFW', long: ['--exclude', '--exclude-from', '--label', '--from-file', '--to-file'], flags: ['--recursive', '--brief', '--report-identical-files', '--new-file', '--unidirectional-new-file', '--no-dereference', '--ignore-file-name-case'] };
+// The option lists of grep, diff and git (command-specs and classify) are complete: with one missing, its value is
+// taken for an option, or a flag that is not listed (`--binary`) for the abbreviation of one that takes a value.
+const DIFF = { short: 'CUIxXFWDS', long: ['--exclude', '--exclude-from', '--label', '--from-file', '--to-file', '--width', '--show-function-line', '--tabsize', '--starting-file', '--ignore-matching-lines', '--ifdef', '--line-format', '--horizon-lines', '--palette',
+  ...['old', 'new', 'unchanged'].flatMap(type => [`--${type}-line-format`, `--${type}-group-format`]), '--changed-group-format'],
+  flags: ['--recursive', '--brief', '--report-identical-files', '--new-file', '--unidirectional-new-file', '--no-dereference', '--ignore-file-name-case', '--no-ignore-file-name-case', '--normal', '--context', '--unified', '--ed', '--rcs', '--side-by-side', '--left-column', '--suppress-common-lines', '--show-c-function', '--expand-tabs', '--initial-tab', '--suppress-blank-empty', '--paginate',
+    '--ignore-case', '--ignore-tab-expansion', '--ignore-trailing-space', '--ignore-space-change', '--ignore-all-space', '--ignore-blank-lines', '--text', '--strip-trailing-cr', '--minimal', '--speed-large-files', '--color', '--help', '--version'] };
 // Simple readers: letters and long options that take a value.
 const READERS = {
   cat: {}, tac: {}, nl: { short: 'bdfhilnsvw' }, less: { short: 'bhjkoOpPtTxyz' }, more: { short: 'n' }, head: { short: 'cn', long: ['--lines', '--bytes'] },
@@ -116,18 +123,19 @@ const READERS = {
   tsort: {}, shuf: { short: 'nio' }, split: { short: 'abCln' }, csplit: { short: 'bfn' }, uuencode: {}, iconv: { short: 'fto' }, look: {}, view: {}, vim: {}, vi: {}, nano: {}, emacs: {}, sqlite3: {}, openssl: {},
   md5sum: {}, sha256sum: {}, sha1sum: {}, pygmentize: {}, glow: {}, mdcat: {}, gzip: {}, bzip2: {}, xz: {}, zstd: {},
 };
-const GREP = { short: 'ABCDdefm', long: ['--after-context', '--before-context', '--context', '--regexp', '--file', '--max-count', '--include', '--exclude', '--exclude-dir', '--exclude-from', '--label', '--color', '--directories', '--devices', '--binary-files'],
-  flags: ['--recursive', '--dereference-recursive', '--quiet', '--silent', '--count', '--ignore-case', '--line-number', '--invert-match', '--files-with-matches', '--files-without-match', '--word-regexp', '--no-filename', '--only-matching', '--null', '--fixed-strings', '--extended-regexp', '--perl-regexp'] };
+const GREP = { short: 'ABCDdefm', long: ['--after-context', '--before-context', '--context', '--regexp', '--file', '--max-count', '--include', '--exclude', '--exclude-dir', '--exclude-from', '--label', '--directories', '--devices', '--binary-files', '--group-separator'],
+  flags: ['--recursive', '--dereference-recursive', '--quiet', '--silent', '--count', '--ignore-case', '--line-number', '--invert-match', '--files-with-matches', '--files-without-match', '--word-regexp', '--no-filename', '--only-matching', '--null', '--fixed-strings', '--extended-regexp', '--perl-regexp', '--basic-regexp', '--color', '--colour', '--binary', '--unix-byte-offsets', '--text', '--null-data', '--no-ignore-case', '--line-regexp', '--no-messages', '--byte-offset',
+    '--line-buffered', '--with-filename', '--initial-tab', '--no-group-separator', '--version', '--help'] };
 const RG = { short: 'ABCEefgjMmrtTd', long: ['--after-context', '--before-context', '--context', '--regexp', '--file', '--glob', '--iglob', '--max-count', '--type', '--type-not', '--type-add', '--type-clear', '--replace', '--threads', '--max-depth', '--max-columns', '--max-filesize', '--sort', '--sortr', '--color', '--colors', '--ignore-file', '--pre', '--encoding', '--engine'],
   flags: ['--hidden', '--no-ignore', '--unrestricted', '--files', '--count', '--quiet', '--json', '--files-with-matches', '--ignore-case', '--line-number', '--no-ignore-vcs'] };
-const UGREP = { short: `${GREP.short}gtOMNJK`, long: [...GREP.long, '--glob', '--iglob', '--file-type', '--file-extension'], flags: [...GREP.flags, '--ignore-files'] };
+const UGREP = { short: `${GREP.short}gtOMNJK`, long: [...GREP.long.filter(option => option !== '--group-separator'), '--glob', '--iglob', '--file-type', '--file-extension'], flags: [...GREP.flags, '--ignore-files'] };
 const AG = { short: 'ABCGgmpW', long: ['--after', '--before', '--context', '--depth', '--file-search-regex', '--ignore', '--ignore-dir', '--max-count', '--pager', '--path-to-ignore', '--width', '--workers', '--color-line-number', '--color-match', '--color-path'],
   flags: ['--hidden', '--unrestricted', '--skip-vcs-ignores', '--all-types', '--all-text', '--follow', '--count', '--invert-match', '--files-with-matches', '--files-without-matches', '--literal', '--silent'] };
 const ACK = { short: 'ABCgmtT', long: ['--after-context', '--before-context', '--context', '--match', '--max-count', '--output', '--pager', '--type', '--type-add', '--type-set', '--type-del', '--ignore-dir', '--ignore-directory', '--ignore-file', '--files-from', '--ackrc'],
   flags: ['--count', '--follow', '--invert-match', '--files-with-matches', '--files-without-matches', '--literal', '--ignore-case'] };
 // yq v4, with -L of the jq wrapper of the same name. -s is not listed: there it is --slurp, in v4 --split-exp.
-const YQ = { short: 'fLopI', long: ['--from-file', '--front-matter', '--output-format', '--input-format', '--indent', '--split-exp', '--split-exp-file', '--expression', '--csv-separator', '--tsv-separator', '--xml-attribute-prefix', '--xml-content-name', '--xml-directive-name', '--xml-proc-inst-prefix', '--lua-prefix', '--lua-suffix', '--properties-separator', '--string-interpolation'],
-  flags: ['--null-input', '--inplace', '--exit-status', '--no-colors', '--colors', '--no-doc', '--prettyPrint', '--unwrapScalar', '--verbose', '--nul-output'] };
+const YQ = { short: 'fLopI', long: ['--from-file', '--front-matter', '--output-format', '--input-format', '--indent', '--split-exp', '--split-exp-file', '--expression', '--csv-separator', '--tsv-separator', '--xml-attribute-prefix', '--xml-content-name', '--xml-directive-name', '--xml-proc-inst-prefix', '--lua-prefix', '--lua-suffix', '--properties-separator'],
+  flags: ['--null-input', '--inplace', '--exit-status', '--no-colors', '--colors', '--no-doc', '--prettyPrint', '--unwrapScalar', '--verbose', '--nul-output', '--string-interpolation'] };
 const CP = { short: 'St', long: ['--suffix', '--target-directory', '--mode', '--owner', '--group'], flags: ['--recursive', '--archive', '--symbolic-link', '--link', '--force', '--no-target-directory', '--reflink', '--remove-destination', '--backup', '--preserve', '--parents', '--dereference', '--no-clobber', '--update', '--verbose', '--interactive'] };
 export const CURL = { short: 'AbcCdDeEFHKmoPQrTuUwxXyYz', long: ['--data', '--data-binary', '--data-ascii', '--data-raw', '--data-urlencode', '--json', '--form', '--form-string', '--upload-file', '--output', '--output-dir', '--url', '--url-query', '--header',
   '--proxy-header', '--user', '--proxy-user', '--oauth2-bearer', '--user-agent', '--cookie', '--cookie-jar', '--proxy', '--config', '--cacert', '--capath', '--cert', '--key', '--referer', '--max-time', '--connect-timeout', '--write-out', '--request', '--retry', '--retry-delay',
@@ -183,6 +191,9 @@ function tarRoles(args) {
 /** Names a command leaves out, in both spellings (`--exclude x`, `--exclude=x`): they are not files it reads. */
 const leftOut = (args, parsed, ...names) => [...optValues(parsed, ...names), ...args.filter(value => knownValues(value).length && isExact(value) && knownValues(value).every(text => /^--exclude(-dir)?=/.test(text)))];
 
+/** One known text: of `-x "$x"` with several possibilities, none is left out for sure. */
+export const certain = value => textOf(value) !== null;
+
 const grepRoles = (args, spec, name) => {
   const parsed = parseArgs(args, spec);
   const patterns = optValues(parsed, '-e', '--regexp', '--match');
@@ -207,7 +218,8 @@ export function operandRoles(name, args) {
       out.reads.push(...optValues(parsed, '--from-file', '--to-file'));
       out.used = leftOut(args, parsed, '-x', '--exclude');
       if (!hasOpt(parsed, '-q', '--brief')) {
-        out.excludes = optValues(parsed, '-x', '--exclude');
+        // -x matches base names: a pattern with a slash leaves nothing out.
+        out.excludes = optValues(parsed, '-x', '--exclude').filter(certain).filter(value => !textOf(value).includes('/'));
         // Of a file that only one of two trees has, diff prints just the name; -N and -P print it, and names may be paired without their case.
         const paired = !hasOpt(parsed, '-N', '-P', '--new-file', '--unidirectional-new-file', '--ignore-file-name-case');
         if (hasOpt(parsed, '-r', '--recursive')) { out.paired = paired && out.reads.length === 2; out.trees = out.reads; out.reads = []; } else { out.paired = paired; out.shallow = [...out.reads]; }

@@ -333,8 +333,8 @@ test('diff without -r compares the top level of two directories', () => {
   const dir = path.join(root, 'diff-level');
   for (const file of ['a/key.pem', 'a/a.txt', 'b/a.txt', 'c/key.pem', 'deep/sub/key.pem']) { fs.mkdirSync(path.dirname(path.join(dir, file)), { recursive: true }); fs.writeFileSync(path.join(dir, file), ''); }
   const decide = (command, extra) => classifyCommand(command, dir, { roots: [dir] }, { home, limits: { ...limits, ...extra } }).decision;
-  for (const command of ['diff a c', 'diff -u c a', 'sdiff a c', 'diff -N a b', 'diff -N b a', 'diff -P missing a', 'diff -N a missing', 'diff --ignore-file-name-case a b', 'diff --from-file=a b c', 'diff -x a.txt a c']) assert.equal(decide(command), 'DENY', command);
-  for (const command of ['diff a b', 'diff a missing', 'diff -q a c', 'diff --brief a c', 'diff -N deep b', 'diff -N a b/a.txt', 'diff a/a.txt b', "diff -x '*.pem' a c", 'diff --exclude=key.pem -N a b']) assert.equal(decide(command), 'ALLOW', command);
+  for (const command of ['diff a c', 'diff -u c a', 'sdiff a c', 'diff -N a b', 'diff -N b a', 'diff -P missing a', 'diff -N a missing', 'diff --ignore-file-name-case a b', 'diff --from-file=a b c', 'diff -x a.txt a c', 'diff a missing']) assert.equal(decide(command), 'DENY', command);
+  for (const command of ['diff a b', 'diff -q a c', 'diff --brief a c', 'diff -N deep b', 'diff -N a b/a.txt', 'diff a/a.txt b', "diff -x '*.pem' a c", 'diff --exclude=key.pem -N a b']) assert.equal(decide(command), 'ALLOW', command);
   assert.equal(decide('diff a c', { censusEntries: 0 }), 'ASK');
 });
 
@@ -425,4 +425,61 @@ test('a long git alias body asks within the time budget', () => {
   const started = performance.now();
   assert.equal(classifyCommand(`git -c alias.x='${'a '.repeat(30_000)}' x`, root, project, { home }).decision, 'ASK');
   assert.ok(performance.now() - started < 1_000);
+});
+
+// --- Wave 8 review findings M1-M8 ---
+
+test('M1: git grep prints lines again after the --no- form of a names, count or quiet option', () => searchCases('w8-m1', {
+  DENY: ['-l --no-name-only', '-l --no-files-with-matches', '--name-only --no-name-o', '-L --no-files-without-match', '-c --no-count', '-q --no-quiet', '-l -L --no-name-only --no-files-without-match', '--max-count 5', '-O -v'].map(options => `git grep --untracked ${options} -e .`),
+  ALLOW: ['-l', '--no-name-only -l', '-l --no-files-without-match', '-L --no-name-only', '--no-count -c', '--no-quiet -q'].map(options => `git grep --untracked ${options} -e .`),
+}));
+
+test('M2: only what grep and diff really leave out is left out of the check', () => {
+  const dir = path.join(root, 'w8-m2');
+  for (const file of ['a/.env', 'a/certs/key.pem', 'b/.env', 'b/certs/key.pem', 'c/certs/key.pem', 'c/a.txt']) { fs.mkdirSync(path.dirname(path.join(dir, file)), { recursive: true }); fs.writeFileSync(path.join(dir, file), ''); }
+  const decide = (command, at) => classifyCommand(command, path.join(dir, at), { roots: [path.join(dir, at)] }, { home, limits }).decision;
+  for (const command of ['grep -r --exclude-dir=.env --exclude-dir=certs secret .', "grep -r --exclude-dir='*nv' --exclude-dir=certs secret .", 'grep -r --exclude=./.env --exclude-dir=certs secret .', 'grep -r --exclude=.env --exclude-dir=./certs secret .', 'grep -r --exclude=.env --exclude=certs secret .',
+    "grep -r --exclude=.env --exclude-dir=certs --include='*' secret .", 'for x in .env y; do grep -r --exclude-dir=certs --exclude=$x secret .; done', 'diff -x ./.env . ../b', 'diff -N -x ./.env . ../b', 'diff -r -x certs -x ./.env . ../b', 'diff -r -x .env -x certs/key.pem . ../b']) assert.equal(decide(command, 'a'), 'DENY', command);
+  for (const command of ['grep -r --exclude=.env --exclude-dir=certs secret .', "grep -r --exclude='.e*' --exclude='*.pem' secret .", 'grep -r --exclude=.env --exclude-dir=certs/ secret .', 'grep -r --exclude={.env,key.pem} secret .', 'diff -x .env . ../b', 'diff -r -x .env -x certs . ../b']) assert.equal(decide(command, 'a'), 'ALLOW', command);
+  assert.equal(decide('grep -r --exclude-dir=certs secret .', 'c'), 'ALLOW');
+});
+
+test('M3: yq --string-interpolation takes no value', () => searchCases('w8-m3', {
+  DENY: ["yq --string-interpolation 'strenv(GITHUB_TOKEN)' a.yml", "yq --string-interpolation '.a' .env", "yq --string-interpolation=false '.a' .env"],
+  ALLOW: ["yq --string-interpolation '.a' a.yml"],
+}));
+
+test('M4: the syntax of a pattern is read from options, not from their values', () => searchCases('w8-m4', {
+  DENY: ["grep -r --group-separator -E 'z\\?' .", 'grep -r --binary . ops', 'grep -r --color . ops', 'grep -r --colour . ops', "git grep --untracked -E --no-extended-regexp 'z\\?'", "git grep --untracked -P --no-perl-regexp 'z\\?'", "git grep --untracked -E --no-fixed-strings 'z\\?'", "git grep --untracked -E --no-basic-regexp 'z\\?'"],
+  ALLOW: ["grep -r --group-separator=x -E 'z\\?' .", "grep -rE --color 'z\\?' .", "git grep --untracked --no-extended-regexp -E 'z\\?'"],
+}));
+
+test('M5: rg -f - keeps an empty last pattern line', () => searchCases('w8-m5', {
+  DENY: ["rg -f - <<< $'zz\\n'", "echo $'zz\\n' | rg -f -", "echo 'zz\n' | rg -f -", "echo -n $'zz\\n\\n' | rg -f -", "printf 'foo\\n\\n' | rg -f -", "printf '\\n' | rg -f -", 'rg -f - <<EOF\nfoo\n\nEOF', 'rg -f - <<< .', "rg -f - <<< ''"],
+  ALLOW: ['echo foo | rg -f -', 'rg -f - <<< foo', "echo -n $'zz\\n' | rg -f -", "printf 'foo\\nbar\\n' | rg -f -", 'rg -f - <<EOF\nfoo\nEOF', 'echo -n | rg -f -'],
+}));
+
+test('M6: git diff --no-index options and their values', () => searchCases('w8-m6', {
+  DENY: ['--word-diff', '-I --stat', '--ignore-matching-lines --stat', '--anchored --stat', '--output-indicator-new --stat', '--diff-algorithm --name-only', '--name-only -s -p', '--name-status --no-patch -U1', '--stat -s --unified', '--stat --word-diff -p', '-p -Xchanges', '-s --check', '--quiet --no-quiet', '--stat --quiet --no-quiet -u']
+    .map(options => `git diff --no-index ${options} ops docs`),
+  ALLOW: ['--word-diff --stat', '-I x --stat', '-p -s', '--name-only -p', '-s --name-only -p', '--stat-width 80', '--no-quiet --quiet', '-Xfiles', '--stat -U -s'].map(options => `git diff --no-index ${options} ops docs`),
+}));
+
+test('M7: diff counts what the command itself creates', () => {
+  const dir = path.join(root, 'w8-m7');
+  for (const file of ['ops/key.pem', 'docs/a.txt', 'changed/key.pem', 'dest/a.txt']) { fs.mkdirSync(path.dirname(path.join(dir, file)), { recursive: true }); fs.writeFileSync(path.join(dir, file), ''); }
+  const decide = command => classifyCommand(command, dir, { roots: [dir] }, { home, limits }).decision;
+  for (const make of ['mkdir -p t && touch t/key.pem && diff ops t', 'ln -s changed t2 && diff ops t2', 'ln -s changed t2 && diff t2 ops', 'touch docs/key.pem && diff ops docs', 'touch docs/key.pem && diff -r ops docs', 'echo x > docs/key.pem; diff ops docs', 'echo x >> docs/key.pem; diff ops docs', 'cp a.txt docs/key.pem; diff ops docs', 'cp -r x/. docs; diff ops docs', 'ln -s ../changed/key.pem docs/key.pem; diff ops docs']) assert.equal(decide(make), 'DENY', make);
+  for (const make of ['touch docs/b.txt && diff ops docs', 'mkdir -p docs && diff ops docs', 'mkdir docs/new; diff ops docs', 'ln -s dest t2 && diff ops t2', 'mkdir t && diff docs t', 'diff ops -']) assert.equal(decide(make), 'ALLOW', make);
+});
+
+test('M8: diff with many operands stays within the time budget', () => {
+  const dir = path.join(root, 'w8-m8');
+  for (let i = 0; i < 400; i += 1) { fs.mkdirSync(path.join(dir, `d${i}`), { recursive: true }); fs.writeFileSync(path.join(dir, `d${i}`, `${i}.pem`), ''); }
+  fs.writeFileSync(path.join(dir, 'README.md'), '');
+  const files = count => Array(count).fill('README.md').join(' ');
+  const run = (command, extra) => { const started = performance.now(); const { decision } = classifyCommand(command, dir, { roots: [dir] }, { home, ...extra }); return [decision, performance.now() - started]; };
+  // The quadratic version took 3 s and 9.7 s; the budget is 250 ms, with room for a busy machine.
+  for (const command of [`diff ${files(1000)}`, `diff --from-file=README.md ${files(2000)}`, `diff ${Array.from({ length: 400 }, (_, i) => `d${i}`).join(' ')}`]) assert.ok(run(command)[1] < 600, command.slice(0, 40));
+  assert.equal(run(`diff --from-file=README.md ${files(2000)}`, { limits })[0], 'ALLOW'); // with time to finish
 });

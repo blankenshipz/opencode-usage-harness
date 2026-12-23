@@ -11,7 +11,7 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import { Lit, Prefix, Unknown, Set as SetOf, evaluateShell, globMatches, isExact, isSecretName, joinPath, knownValues, readGitInfo } from './shell-values.mjs';
-import { AWKS, COMMAND_CONFIG, COMMAND_VARS, DATA, DISK_TOOLS, ENV_FILE_USERS, EXPANDED_VARS, INTERPRETER, METADATA, NAMES_ONLY, NETWORK, PRINTERS, USED_LONG, USED_SHORT, absorbsInput, afterLead, baseName, credentialPrinter,
+import { AWKS, COMMAND_CONFIG, COMMAND_VARS, DATA, DISK_TOOLS, ENV_FILE_USERS, EXPANDED_VARS, INTERPRETER, METADATA, NAMES_ONLY, NETWORK, PRINTERS, USED_LONG, USED_SHORT, absorbsInput, afterLead, baseName, certain, credentialPrinter,
   hasOpt, hiddenCommand, isInitProducer, joinWords, operandRoles, optValues, parseArgs, parseFind, peelWrapper, quote, substituteItems, textOf } from './command-specs.mjs';
 import { analyzeAwk, analyzeCode, analyzeJq, analyzeSed, onlyNamed } from './inline-code.mjs';
 import { CRED_DIRS, aboveCredentials, beginLookup, canMatchGit, canMatchSecret, census, contains, expandBraces, gitMetadata, ignoreRules, inCredentialDir, inside, isCodeFile, mayReinclude, neverSecret, prefixRegion, prefixSecret, protectedPath, resolvePhysical, ruleMatches, scratchRootsFor, secret, targetsSecret } from './regions.mjs';
@@ -99,6 +99,28 @@ const RG_TYPES = { json: /\.(json|sarif)$/, yaml: /\.ya?ml$/, toml: /\.toml$/, m
   ...Object.fromEntries('js ts py python rust go ruby java kotlin swift c cpp cs csharp php css html lua perl scala vue svelte sql'.split(' ').map(type => [type, /^\b$/])) };
 const JQ = /^(jq|gojq|jaq|yq)$/;
 
+// The options of `git grep` and `git diff`, from `git <verb> --git-completion-helper` (2.47). `long` ones take a value.
+const list = text => text.split(' ');
+const GIT_GREP = { short: 'ABCefm', attached: 'O', long: list('--max-depth --context --before-context --after-context --threads --max-count'),
+  flags: list('--cached --no-index --untracked --exclude-standard --recurse-submodules --invert-match --ignore-case --word-regexp --text --textconv --recursive --extended-regexp --basic-regexp '
+  + '--fixed-strings --perl-regexp --line-number --column --full-name --files-with-matches --name-only --files-without-match --only-matching --count --color --break --heading --show-function '
+  + '--function-context --and --or --not --quiet --all-match --index --no-cached --no-untracked --no-exclude-standard --no-recurse-submodules --no-invert-match --no-ignore-case '
+  + '--no-word-regexp --no-text --no-textconv --no-recursive --no-extended-regexp --no-basic-regexp --no-fixed-strings --no-perl-regexp --no-line-number --no-column --no-full-name '
+  + '--no-files-with-matches --no-name-only --no-files-without-match --no-only-matching --no-count --no-color --no-break --no-heading --no-context --no-before-context --no-after-context '
+  + '--no-threads --no-show-function --no-function-context --no-quiet --no-all-match --no-max-count --open-files-in-pager --no-open-files-in-pager') };
+const GIT_DIFF = { short: 'SGOlI', attached: 'UXBMC', long: list('--stat-width --stat-name-width --stat-graph-width --stat-count --ws-error-highlight --src-prefix --dst-prefix --line-prefix --inter-hunk-context --output-indicator-new '
+  + '--output-indicator-old --output-indicator-context --ignore-matching-lines --diff-algorithm --anchored --word-diff-regex --color-moved-ws --rotate-to --skip-to --find-object --diff-filter '
+  + '--output'),
+  flags: list('--patch --no-patch --unified --function-context --raw --patch-with-raw --patch-with-stat --numstat --shortstat --dirstat --cumulative --dirstat-by-file --check --summary --name-only '
+  + '--name-status --stat --compact-summary --binary --full-index --color --abbrev --no-prefix --default-prefix --break-rewrites --find-renames --irreversible-delete --find-copies '
+  + '--find-copies-harder --no-renames --rename-empty --follow --minimal --ignore-all-space --ignore-space-change --ignore-space-at-eol --ignore-cr-at-eol --ignore-blank-lines '
+  + '--indent-heuristic --patience --histogram --word-diff --color-words --color-moved --relative --text --exit-code --quiet --ext-diff --textconv --ignore-submodules --submodule '
+  + '--ita-invisible-in-index --ita-visible-in-index --pickaxe-all --pickaxe-regex --no-function-context --no-compact-summary --no-full-index --no-color --no-abbrev --no-find-copies-harder '
+  + '--no-rename-empty --no-follow --no-ignore-matching-lines --no-indent-heuristic --no-color-moved --no-color-moved-ws --no-relative --no-text --no-exit-code --no-quiet --no-ext-diff '
+  + '--no-textconv --cached --staged --no-index --merge-base') };
+/** Of an option and the forms that take it back, the last one is `on`. */
+const lastOf = (parsed, on, off) => on.includes(parsed.opts.findLast(({ name }) => on.includes(name) || off.includes(name))?.name);
+
 class Budget { constructor(reason) { this.reason = reason; } }
 const isDirectory = target => { try { return fs.statSync(target).isDirectory(); } catch { return false; } };
 const show = value => (value === undefined ? 'its input' : value.kind === 'lit' ? JSON.stringify(value.value.slice(0, 120)) : value.kind === 'prefix' ? JSON.stringify(`${value.prefix.slice(0, 80)}…`) : 'a value it could not resolve');
@@ -116,6 +138,7 @@ class Classifier {
     this.deadline = performance.now() + this.limits.maxMs;
     this.findings = [];
     this.links = new Map();
+    this.made = []; // physical paths written earlier in this command
     this.censusCache = new Map();
     this.aliases = 0;
     this.gitAliases = new Map(); // set with `git config` earlier in this command
@@ -198,7 +221,7 @@ class Classifier {
         if (!count) this.read(target, call, { sink: record.type === 'redirect' || this.readsInput(record), what: 'input redirect' });
         continue;
       }
-      if (op.includes('>>')) { this.secretWrite(target, call); continue; }
+      if (op.includes('>>')) { this.secretWrite(target, call); this.creates(target, call); continue; }
       if (/[>]/.test(op)) {
         this.secretWrite(target, call);
         this.write(target, call, { mode: 'overwrite', what: `redirect ${fd ?? ''}${op}` });
@@ -291,6 +314,8 @@ class Classifier {
     if (roles) { this.operands(name, args, roles, call); return; }
     if (DATA.has(name) || PRINTERS.has(name)) return;
     if (METADATA.has(name)) {
+      // `mkdir` of a directory that is there adds nothing to it.
+      if (name === 'touch' || name === 'mkdir') for (const value of parseArgs(args, { short: name === 'touch' ? 'drt' : 'm' }).operands) if (name === 'touch' || !knownValues(value).every(text => this.paths(text, call).every(isDirectory))) this.creates(value, call);
       if (!call.remote && !call.container) for (const value of args) if (!value.globs) for (const text of knownValues(value)) if (this.paths(text, call).some(p => protectedPath(p, text))) this.deny('secret', `${name} names the protected location ${JSON.stringify(text)}`, 'S1');
       return;
     }
@@ -357,20 +382,23 @@ class Classifier {
   /** The text a command reads from a pipe, a here-document or a here-string, or null when it is not known. */
   stdinText({ stdin }) {
     if (stdin?.kind === 'pipe') return this.literalOutput(this.topLevel(stdin.commands ?? []));
-    return ['heredoc', 'herestring'].includes(stdin?.kind) ? textOf(stdin.value) : null;
+    const text = ['heredoc', 'herestring'].includes(stdin?.kind) ? textOf(stdin.value) : null;
+    return text !== null && stdin.kind === 'herestring' ? `${text}\n` : text; // bash adds a newline to a here-string
   }
   topLevel(commands) {
     const level = Math.min(...commands.map(c => c.context.substitution));
     return commands.filter(c => c.context.substitution === level && c.type === 'command');
   }
+  /** The exact text that one echo or printf writes, with the newline echo adds, or null. */
   literalOutput(top) {
     if (top.length !== 1 || top[0].redirects.length) return null;
     const [head, ...rest] = top[0].argv;
     if (!rest.every(value => value.kind === 'lit')) return null;
     const args = rest.map(value => value.value);
     if (textOf(head) === 'echo') {
-      while (/^-[neE]+$/.test(args[0] ?? '')) { if (args[0].includes('e') && args.some(arg => arg.includes('\\'))) return null; args.shift(); }
-      return args.join(' ');
+      let end = '\n';
+      while (/^-[neE]+$/.test(args[0] ?? '')) { if (args[0].includes('n')) end = ''; if (args[0].includes('e') && args.some(arg => arg.includes('\\'))) return null; args.shift(); }
+      return args.join(' ') + end;
     }
     if (textOf(head) !== 'printf' || !args.length || args[0] === '-v') return null;
     const format = args.shift().replace(/\\n/g, '\n').replace(/\\t/g, '\t');
@@ -537,6 +565,7 @@ class Classifier {
     if (call.container) return;
     if (value.hint?.processSubstitution) return;
     if (call.remote) { this.remoteWrite(value, mode, what); return; }
+    if (mode !== 'delete') this.creates(value, call);
     for (const text of knownValues(value)) {
       const targets = this.paths(text, call);
       for (const target of targets) this.writable(target, call, what, text, mode);
@@ -666,22 +695,59 @@ class Classifier {
     const root = this.roots.some(r => contains(resolvePhysical(target, { links: this.links }), r));
     if (aboveCredentials(target, this.home, { links: this.links })) { this.deny('secret', `${what} reads everything below ${JSON.stringify(text)}, which holds credential directories`, 'S2'); return; }
     // A twin that is not there (yet) says nothing about what will be printed.
-    const accept = twins.length && twins.every(isDirectory) ? (file, relative) => twins.some(dir => fs.existsSync(path.posix.join(dir, relative))) : undefined;
+    const accept = twins.length && twins.every(dir => isDirectory(resolvePhysical(dir, { links: this.links }))) ? (file, relative) => twins.some(dir => this.mayHold(path.posix.join(dir, relative))) : undefined;
     const found = this.census(target, { exclude: patterns, accept });
     // A project root that cannot be inspected is assumed to hold its .env.
     if (found === 'yes' || (found === 'missing' && root && !patterns.some(pattern => globMatches(pattern, '.env', { dots: true })))) this.deny('secret', `${what} reads everything below ${JSON.stringify(text)}, which holds secret files`, 'S2');
     else if (found === 'unknown') this.ask(`${what} reads a tree too large to check for secret files (${JSON.stringify(text)})`, 'S2');
   }
-  /** `diff a b` with directories: the files directly in them. paired: only those that another operand has too are printed. */
-  readLevel(value, others, call, { what, excludes, paired }) {
+  /** Something that may exist by the time it is read: on disk, or made earlier in this command. */
+  mayHold(target) {
+    this.tick();
+    const real = resolvePhysical(target, { links: this.links });
+    return fs.existsSync(real) || this.made.some(made => contains(made, real));
+  }
+  creates(value, call) {
+    if (call.remote || call.container || this.made.length >= 1000) return;
+    for (const text of knownValues(value)) for (const target of this.paths(text, call)) this.made.push(resolvePhysical(target, { links: this.links }));
+  }
+  /**
+   * `diff a b` with directories: the files directly in them. paired: only those that another operand has too are printed.
+   * Every operand is looked at once, so the work grows with their number and not with its square.
+   */
+  readLevel(values, call, { what, excludes, paired }) {
     if (call.remote || call.container) return;
-    const paths = operand => knownValues(operand).flatMap(text => this.paths(text, call));
-    const beside = others.flatMap(paths);
-    const twins = beside.filter(isDirectory);
-    // A file is compared with the one file of that name; -N takes a path that is not there for an empty directory.
-    if (!twins.length && (paired || !beside.some(target => !fs.existsSync(target)))) return;
-    const accept = paired ? (file, relative) => twins.some(dir => fs.existsSync(path.posix.join(dir, relative))) : undefined;
-    for (const target of paths(value).filter(isDirectory)) {
+    const directories = new Map(); // physical path -> { target, at: positions of the operands that name it }
+    const absent = new Set(); // positions of operands that are not there (yet), or not known: they may be any directory
+    const seen = new Map();
+    values.forEach((value, at) => {
+      this.tick();
+      if (value.hint?.processSubstitution || textOf(value) === '-') return; // not a directory
+      if (!isExact(value)) absent.add(at);
+      for (const target of knownValues(value).flatMap(text => this.paths(text, call))) {
+        let found = seen.get(target);
+        if (!found) {
+          const real = resolvePhysical(target, { links: this.links });
+          found = { real, kind: isDirectory(real) ? 'directory' : fs.existsSync(real) ? 'file' : 'absent' };
+          seen.set(target, found);
+        }
+        if (found.kind === 'absent') absent.add(at);
+        if (found.kind !== 'directory') continue;
+        if (!directories.has(found.real)) directories.set(found.real, { target, at: new Set() });
+        directories.get(found.real).at.add(at);
+      }
+    });
+    const besides = (set, at) => set.size > Number(set.has(at));
+    for (const [real, { target, at: positions }] of directories) {
+      this.tick();
+      const [at] = positions;
+      const open = besides(absent, at);
+      // A file is compared with the one file of that name.
+      if (!open && directories.size === 1 && positions.size === 1) continue;
+      const accept = paired && !open ? (file, relative) => {
+        for (const [dir, other] of directories) if ((dir !== real || other.at.size > 1) && this.mayHold(path.posix.join(dir, relative))) return true;
+        return false;
+      } : undefined;
       const found = this.census(target, { exclude: excludes.flatMap(knownValues), accept, maxDepth: 1 });
       if (found === 'yes') this.deny('secret', `${what} compares the files in ${JSON.stringify(target)}, which holds secret files`, 'S2');
       else if (found === 'unknown') this.ask(`${what} compares a directory too large to check for secret files (${JSON.stringify(target)})`, 'S2');
@@ -705,8 +771,8 @@ class Classifier {
   census(target, options = {}) {
     this.tick();
     const dir = resolvePhysical(target, { links: this.links }); // an `ln -s` in the same command can change it
-    const { accept, skip, maxDepth, ignore, modules, ag, anyGit, follow, exclude = [] } = options;
-    const key = accept || skip || maxDepth ? null : [dir, ignore, modules, ag, anyGit, follow, ...exclude].join('\0');
+    const { accept, skip, maxDepth, ignore, modules, ag, anyGit, follow, exclude = [], excludeFiles = [], excludeDirs = [] } = options;
+    const key = accept || skip || maxDepth ? null : JSON.stringify([dir, ignore, modules, ag, anyGit, follow, exclude, excludeFiles, excludeDirs]);
     if (key && this.censusCache.has(key)) return this.censusCache.get(key);
     const maxMs = Math.max(1, Math.min(this.limits.censusMs ?? 50, this.deadline - performance.now()));
     const found = census(dir, { ...options, home: this.home, limits: { maxEntries: this.limits.censusEntries ?? 20_000, maxMs } });
@@ -743,7 +809,7 @@ class Classifier {
     const label = name;
     for (const item of roles.reads) { const { value = item, base } = item.kind ? {} : item; this.read(value, call, { sink: roles.sink && !base, what: label }); }
     for (const value of roles.trees) this.read(value, roles.dir ? this.child(call, { chdir: roles.dir }) : call, { tree: true, sink: true, what: label, excludes: roles.excludes, other: roles.paired ? roles.trees.find(tree => tree !== value) : undefined });
-    for (const value of roles.shallow ?? []) this.readLevel(value, roles.shallow.filter(dir => dir !== value), call, { what: label, excludes: roles.excludes, paired: roles.paired });
+    if (roles.shallow) this.readLevel(roles.shallow, call, { what: label, excludes: roles.excludes, paired: roles.paired });
     if (roles.search) this.search(roles.search, call);
     for (const { value, created, base, link, dirs } of roles.overwrites) {
       // `cp .env.example .env` creates a secret file from a public one.
@@ -802,12 +868,13 @@ class Classifier {
     const patternFiles = name === 'rg' ? optValues(parsed, '-f', '--file') : [];
     const fromStdin = patternFiles.filter(value => /^=?-$/.test(textOf(value) ?? ''));
     const fed = fromStdin.length ? this.stdinText(call) : null;
-    const patterns = fed === null ? stated : [...stated, ...fed.replace(/\n$/, '').split('\n').map(line => Lit(line))]; // an empty line matches every line
+    const patterns = fed === null ? stated : [...stated, ...(fed ? fed.replace(/\n$/, '').split('\n').map(line => Lit(line)) : [])]; // an empty line matches every line, an empty input none
     const listed = [...paths];
     if (recursive && !listed.length && (greps && name !== 'ugrep' || fromStdin.length || !this.hasProgram(call))) listed.push(Lit('.'));
     for (const value of paths) this.read(value, call, { sink: true, what });
     if (recursive && call.remote) for (const text of listed.flatMap(knownValues)) this.remoteTree(text, what);
     if (!recursive || call.remote || call.container) return;
+    if (fed === '' && !patterns.length && patternFiles.length === fromStdin.length && !hasOpt(parsed, '-v', '--invert-match', '--passthru', '--passthrough')) return;
     const rg = name === 'rg' || ag;
     const texts = values => values.flatMap(knownValues).flatMap(glob => expandBraces(glob));
     // In the order rg applies them: --iglob comes after -g.
@@ -823,7 +890,13 @@ class Classifier {
     // In rg a -g glob wins over .gitignore and over the rule that skips hidden files.
     const hidden = greps || name === 'ack' || name === 'ug' || (ag && hasOpt(parsed, '-U', '-a', '-t', '--skip-vcs-ignores', '--all-types', '--all-text')) || (rg && wanted.length > 0) || hasOpt(parsed, '-u', '-.', '--hidden', '--no-ignore', '--unrestricted');
     const negated = globs.filter(glob => glob.startsWith('!'));
-    const exclude = [...optValues(parsed, '--exclude', '--exclude-dir', ...(ag ? ['--ignore', '--ignore-dir'] : [])).flatMap(knownValues), ...(rg ? [] : negated.map(glob => glob.slice(1)))];
+    const exclude = [...(ag ? optValues(parsed, '--ignore', '--ignore-dir').flatMap(knownValues) : []), ...(rg ? [] : negated.map(glob => glob.slice(1)))];
+    // grep: --exclude leaves out files and --exclude-dir directories, both by base name, so a pattern with a slash
+    // leaves nothing out. Of --include and --exclude the last one that matches decides.
+    const lastInclude = parsed.opts.findLastIndex(option => option.name === '--include');
+    const names = values => values.filter(certain).map(textOf).filter(pattern => !pattern.includes('/'));
+    const excludeFiles = names(optValues({ opts: parsed.opts.slice(lastInclude + 1) }, '--exclude'));
+    const excludeDirs = names(optValues(parsed, '--exclude-dir').filter(certain).map(value => Lit(textOf(value).replace(/\/+$/, ''))));
     const nocase = hasOpt(parsed, '--iglob', '--glob-case-insensitive');
     const fold = text => (nocase ? text.toLowerCase() : text);
     // `src/**` holds only what is below src; that is relative to the current directory, not to an operand.
@@ -838,10 +911,10 @@ class Classifier {
     // rg by itself leaves out hidden and ignored files; anything else that is there is printed by a pattern that matches every line.
     // -v prints the lines that do not match, --passthru all of them.
     const inverted = hasOpt(parsed, '-v', '--invert-match', '--passthru', '--passthrough');
-    // The last option that names a syntax decides. git grep can get PCRE from its configuration too.
-    const syntax = greps || name === 'ug' ? parsed.opts.findLast(option => /^(-[EGP]|--(basic|extended|perl)-regexp)$/.test(option.name))?.name : undefined;
+    // The last option that names a syntax decides; git grep's `--no-` forms go back to the default. git grep can get PCRE from its configuration too.
+    const syntax = greps || name === 'ug' ? parsed.opts.findLast(option => /^(-[EGP]|--(no-)?(basic|extended|perl)-regexp|--no-fixed-strings)$/.test(option.name))?.name : undefined;
     const engine = {
-      bre: syntax ? /^(-G|--basic-regexp)$/.test(syntax) : /^(grep|rgrep|zgrep|git grep)$/.test(name),
+      bre: syntax ? /^(-G|--basic-regexp|--no-.*)$/.test(syntax) : /^(grep|rgrep|zgrep|git grep)$/.test(name),
       pcre: ag || name === 'ack' || name === 'git grep' || hasOpt(parsed, '-P', '--pcre2', '--perl-regexp', '--auto-hybrid-regex', '--engine'),
     };
     // rg reads `-e=e` as the pattern `e`.
@@ -875,11 +948,11 @@ class Classifier {
           if (!(hidden || plain) || !term || !prints || sourceOnly) continue;
           const root = this.roots.some(r => contains(resolvePhysical(target, { links: this.links }), r));
           // A search for secret names over the whole project is denied whatever is there today.
-          const asked = !plain && root && !exclude.length && !negated.length && !wanted.length && patterns.some(value => knownValues(value).some(text => !text || SECRET_TERM.test(text)));
-          const found = asked ? 'yes' : this.census(target, { exclude, accept, skip, ignore, modules, ag, anyGit, follow });
+          const asked = !plain && root && !exclude.length && !excludeFiles.length && !excludeDirs.length && !negated.length && !wanted.length && patterns.some(value => knownValues(value).some(text => !text || SECRET_TERM.test(text)));
+          const found = asked ? 'yes' : this.census(target, { exclude, excludeFiles, excludeDirs, accept, skip, ignore, modules, ag, anyGit, follow });
           if (plain && found === 'missing') { if (root && open) this.ask(`${what} prints every file of a project it could not check for secret files`, 'S2'); continue; }
           if (plain && !open) { if (found === 'yes') this.ask(`${what} searches ${JSON.stringify(text)}, which holds secret files, for a pattern it could not resolve`, 'S2'); continue; }
-          if (found === 'yes' || (found !== 'no' && !plain && root && !exclude.some(glob => globMatches(glob, '.env', { dots: true })) && (!accept || accept('.env')))) this.deny('secret', `${what} searches ${JSON.stringify(text)} for a secret-like pattern and would print secret files`, 'S2');
+          if (found === 'yes' || (found !== 'no' && !plain && root && ![...exclude, ...excludeFiles].some(glob => globMatches(glob, '.env', { dots: true })) && (!accept || accept('.env')))) this.deny('secret', `${what} searches ${JSON.stringify(text)} for a secret-like pattern and would print secret files`, 'S2');
           else if (found === 'unknown' && !(wanted.length && wanted.every(glob => neverSecret(glob, { nocase }))) && !typed?.every(type => type.source === '^\\b$')) this.ask(`${what} searches a tree too large to check for secret files`, 'S2');
         }
       }
@@ -1212,8 +1285,7 @@ class Classifier {
       case 'difftool': case 'mergetool': for (const value of optValues(options({ short: 'xt', long: ['--extcmd', '--tool'] }), '-x', '--extcmd')) this.runs(value, call); this.secretArguments('git', args, call); return;
       case 'archive': for (const value of optValues(options({ short: 'o', long: ['--output', '--format', '--prefix', '--remote', '--exec'] }), '-o', '--output')) this.write(value, call, { mode: 'overwrite', what: 'git archive output' }); return;
       case 'grep': {
-        const parsed = parseArgs(args, { short: 'ABCefmO', long: ['--max-depth', '--threads'], flags: ['--no-index', '--invert-match', '--untracked', '--cached', '--recurse-submodules', '--name-only', '--line-number',
-          '--not', '--and', '--or', '--all-match', '--files-with-matches', '--files-without-match', '--count', '--quiet', '--basic-regexp', '--extended-regexp', '--perl-regexp', '--open-files-in-pager'] });
+        const parsed = parseArgs(args, GIT_GREP);
         // Before `--`, parentheses group the patterns; after it they are paths.
         const afterDashes = new Set(parsed.rest);
         parsed.operands = parsed.operands.filter(value => afterDashes.has(value) || !/^[()]$/.test(textOf(value) ?? ''));
@@ -1224,17 +1296,19 @@ class Classifier {
           const pager = hasOpt(parsed, '-O', '--open-files-in-pager');
           const opts = parsed.opts.flatMap(({ name }) => {
             if (/^(-v|--invert-match|--not)$/.test(name)) return [{ name: '-v' }];
-            if (/^(-l|-L|--name-only|--files-with-matches|--files-without-match)$/.test(name)) return pager ? [] : [{ name: '-l' }];
-            return /^(-[EGP]|--(basic|extended|perl)-regexp)$/.test(name) ? [{ name }] : [];
+            return /^(-[EGP]|--(no-)?(basic|extended|perl)-regexp|--no-fixed-strings)$/.test(name) ? [{ name }] : [];
           });
-          this.search({ name: 'git grep', parsed: { opts, operands: [] }, patterns: hasOpt(parsed, '-e') ? optValues(parsed, '-e') : parsed.operands.slice(0, 1), paths, recursive: true, quiet: !pager && hasOpt(parsed, '-q', '--quiet', '-c', '--count') }, call);
+          // Each `--no-` form takes back its own option: `-l --no-name-only` prints the lines again.
+          const names = lastOf(parsed, ['-l', '--name-only', '--files-with-matches'], ['--no-name-only', '--no-files-with-matches']) || lastOf(parsed, ['-L', '--files-without-match'], ['--no-files-without-match']);
+          if (names && !pager) opts.push({ name: '-l' });
+          const quiet = !pager && (lastOf(parsed, ['-q', '--quiet'], ['--no-quiet']) || lastOf(parsed, ['-c', '--count'], ['--no-count']));
+          this.search({ name: 'git grep', parsed: { opts, operands: [] }, patterns: hasOpt(parsed, '-e') ? optValues(parsed, '-e') : parsed.operands.slice(0, 1), paths, recursive: true, quiet }, call);
         }
         return;
       }
       case 'diff': {
         // Outside the index git compares two trees with everything below them, and prints files that only one of them has.
-        const parsed = parseArgs(args, { short: 'SGOl', long: ['--output', '--diff-filter', '--word-diff-regex', '--src-prefix', '--dst-prefix', '--line-prefix', '--inter-hunk-context'],
-          flags: ['--no-index', '--name-only', '--name-status', '--stat', '--shortstat', '--numstat', '--summary', '--compact-summary', '--dirstat', '--raw', '--quiet', '--no-quiet', '--no-patch', '--patch', '--patch-with-stat', '--patch-with-raw', '--unified', '--binary', '--exit-code', '--cached', '--staged', '--no-ext-diff', '--no-color', '--no-renames', '--no-prefix'] });
+        const parsed = parseArgs(args, GIT_DIFF);
         if (hasOpt(parsed, '--no-index') && !this.namesOnly(parsed)) for (const value of parsed.operands) this.read(value, call, { tree: true, sink: true, what: 'git diff --no-index' });
         this.secretArguments('git', args, call);
         return;
@@ -1247,12 +1321,21 @@ class Classifier {
       }
     }
   }
-  /** `git diff` prints no file contents. `--stat -p` does; of -s and -p the last one counts. */
+  /**
+   * `git diff` prints no file contents. In git, -s drops every format given before it and -p drops an earlier -s;
+   * names win over a patch, a patch is printed along with statistics, and --check prints lines.
+   */
   namesOnly(parsed) {
-    if (hasOpt(parsed, '--name-only', '--name-status') || (hasOpt(parsed, '--quiet') && !hasOpt(parsed, '--no-quiet'))) return true;
-    const last = parsed.opts.findLast(({ name }) => /^(-[spuU]|--(no-patch|patch|patch-with-stat|patch-with-raw|unified|binary))$/.test(name))?.name;
-    if (last) return last === '-s' || last === '--no-patch';
-    return !hasOpt(parsed, '--check') && hasOpt(parsed, '--stat', '--shortstat', '--numstat', '--summary', '--compact-summary', '--dirstat', '--raw');
+    if (lastOf(parsed, ['--quiet'], ['--no-quiet'])) return true;
+    let formats = new Set();
+    for (const { name } of parsed.opts) {
+      if (name === '-s' || name === '--no-patch') formats = new Set(['none']);
+      else if (name === '--name-only' || name === '--name-status') formats.add('names');
+      else if (/^(-[puU]|--(patch|patch-with-stat|patch-with-raw|unified|binary))$/.test(name)) formats.add('patch');
+      else if (name === '--check') formats.add('check');
+      else if (/^(-X|--(stat|stat-(width|name-width|graph-width|count)|shortstat|numstat|summary|compact-summary|dirstat|dirstat-by-file|cumulative|raw))$/.test(name)) formats.add('statistics');
+    }
+    return !formats.has('check') && (formats.has('names') || (formats.size > 0 && !formats.has('patch')));
   }
   /** X2: destructive git must run in a repository inside the project. */
   repository(call, { workTree, gitDir }, what) {

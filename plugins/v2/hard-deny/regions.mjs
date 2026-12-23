@@ -245,7 +245,7 @@ export function mayReinclude(file) {
  * anyGit: `.gitignore` counts outside a repository too.
  * follow: symlinks are followed. One to a directory is not walked, so the answer is at best 'unknown'.
  */
-export function census(dir, { exclude = [], accept, skip, ignore, modules = ignore === 'rules', ag = false, anyGit = false, follow = false, home, maxDepth = Infinity, limits = CENSUS_LIMITS, now = () => performance.now() } = {}) {
+export function census(dir, { exclude = [], excludeFiles = [], excludeDirs = [], accept, skip, ignore, modules = ignore === 'rules', ag = false, anyGit = false, follow = false, home, maxDepth = Infinity, limits = CENSUS_LIMITS, now = () => performance.now() } = {}) {
   const deadline = now() + limits.maxMs;
   let stat;
   try { stat = fs.statSync(dir); } catch { return 'missing'; }
@@ -280,6 +280,7 @@ export function census(dir, { exclude = [], accept, skip, ignore, modules = igno
       if (follow && entry.isSymbolicLink()) {
         try { linked = fs.realpathSync(path.posix.join(dir, name)); directory = fs.statSync(linked).isDirectory(); } catch { continue; } // dangling: nothing to print
       }
+      if ((directory ? excludeDirs : excludeFiles).some(pattern => globMatches(pattern, entry.name, { dots: true }))) continue;
       if (directory) {
         // For rg the ignore rules decide about node_modules; elsewhere it is never walked.
         if (entry.name === '.git' || (entry.name === 'node_modules' && !modules) || depth(name) >= maxDepth || skip?.(name) || left(entry, name, true)) continue;
