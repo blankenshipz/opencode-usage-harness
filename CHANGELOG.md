@@ -11,6 +11,7 @@
 ### Telemetry
 
 - **Completion ledger under contention.** The writer waits for a locked database for its whole time budget, including while the database is first switched to WAL, instead of failing after 5 seconds or immediately. The concurrent-writer test no longer depends on machine load.
+- **Completion ledger writer slack.** The writer stops 2 seconds (or half of a short timeout) before the kill timer, so a slow interpreter start no longer gets it killed mid-wait.
 
 ### Deploy safety
 

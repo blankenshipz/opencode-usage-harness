@@ -5,7 +5,7 @@ import { mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { spawn, spawnSync } from 'node:child_process';
 import os from 'node:os';
 import path from 'node:path';
-import { recordCompletion, deduplicateCompletionRecords, readCompletionLedger } from '../plugins/v2/completion-ledger.mjs';
+import { recordCompletion, runPython, deduplicateCompletionRecords, readCompletionLedger } from '../plugins/v2/completion-ledger.mjs';
 
 // Generous budget: machine load can slow these cases down but not fail them.
 const timeout = 120_000;
@@ -58,6 +58,22 @@ for (const existing of [false, true]) test(`a writer waits for a locked ${existi
     assert.equal(await pending, true);
     assert.deepEqual(readCompletionLedger({ database }).map(r => r.session_id), existing ? ['first', 'waited'] : ['waited'], 'the refused write left no row');
   } finally { await lock?.release(); rmSync(directory, { recursive: true, force: true }); }
+});
+
+test('the write budget always ends before the kill timer', async () => {
+  const budgetFor = async timeout => {
+    let budget;
+    const launch = (_python, args) => { budget = Number(args[3]); throw new Error('not launched'); };
+    await assert.rejects(runPython({ python: 'python3', database: 'unused', input: '{}', timeout, launch }), /ledger write failed/);
+    return budget;
+  };
+  assert.equal(await budgetFor(undefined), 6, 'default 8 s');
+  assert.equal(await budgetFor(8000), 6);
+  assert.equal(await budgetFor(1500), 0.75);
+  for (const timeout of [500, 20]) {
+    const budget = await budgetFor(timeout);
+    assert.ok(budget > 0 && budget < timeout / 1000, `${timeout} ms`);
+  }
 });
 
 test('historical completion reporting counts each session/message tuple once', () => {

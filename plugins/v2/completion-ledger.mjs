@@ -53,10 +53,10 @@ finally:
 const cleanEnvironment = env => Object.fromEntries(['HOME', 'PATH', 'LANG'].flatMap(name =>
   env[name] === undefined ? [] : [[name, env[name]]]));
 
-function runPython({ python, database, input, timeout = 8000, maxOutput = 4096, env = process.env, launch = spawn }) {
+export function runPython({ python, database, input, timeout = 8000, maxOutput = 4096, env = process.env, launch = spawn }) {
   return new Promise((resolve, reject) => {
-    // One second of the kill timer is left for interpreter start-up.
-    const budget = Math.max(1, (timeout - 1000) / 1000);
+    // Two seconds of the kill timer (half of a short one) are left for interpreter start-up and exit.
+    const budget = (timeout - Math.min(2000, timeout / 2)) / 1000;
     let child;
     try { child = launch(python, ['-c', writer, database, String(budget)], { env: cleanEnvironment(env), stdio: ['pipe', 'pipe', 'pipe'] }); }
     catch { reject(new Error('completion telemetry ledger write failed')); return; }
