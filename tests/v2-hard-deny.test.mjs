@@ -607,3 +607,67 @@ test('delta5 M3: mounts and scripts in a directory named by a placeholder', () =
     ALLOW: [...loop('docs dest', ['docker run -v vol:/x alpine true', 'docker run -v /srv/data:/x alpine true', 'bash build.sh', 'python3 x.py', 'npm test', 'git status']), 'ls docs | xargs -I{} env -C docs/{} docker run -v .:/x alpine true', 'for d in docs dest; do parallel env -C$d/{} docker run -v .:/x alpine true ::: a; done'],
   });
 });
+
+// --- Wave 10, chunk A ---
+
+test('W10: options from TAR_OPTIONS count', () => deltaCases('w10-tar-options', {
+  DENY: ['TAR_OPTIONS=--anchored tar cf - --exclude=key.pem ops', 'TAR_OPTIONS=--anchored gtar cf - --exclude=key.pem ops', 'export TAR_OPTIONS=--anchored; tar cf - --exclude=key.pem ops', 'env TAR_OPTIONS=--anchored tar cf - --exclude=key.pem ops',
+    "TAR_OPTIONS=--anchored sh -c 'tar cf - --exclude=key.pem ops'", "export TAR_OPTIONS=--anchored; sh -c 'tar cf - --exclude=key.pem ops'", 'TAR_OPTIONS="-v --anchored" tar cf - --exclude=key.pem ops', 'if t; then export TAR_OPTIONS=--anchored; fi; tar cf - --exclude=key.pem ops',
+    'for o in -v --anchored; do TAR_OPTIONS=$o tar cf - --exclude=key.pem ops; done', 'TAR_OPTIONS=--add-file=ops tar cf - docs', 'TAR_OPTIONS="-C /" tar xf a.tar', 'TAR_OPTIONS="-C /" tar xf a.tar -C home/box',
+    // Not exported, or not certain to be: it leaves nothing out.
+    'TAR_OPTIONS=--exclude=key.pem; tar cf - ops', 'export TAR_OPTIONS=--exclude=key.pem; tar cf - ops'],
+  // Not known, or with the quoting rules of tar; more values than are checked.
+  ASK: ['TAR_OPTIONS="$x" tar cf - --exclude=key.pem ops', 'TAR_OPTIONS="-v$x" tar xf a.tar', `TAR_OPTIONS="--label='a b'" tar cf - docs`, "TAR_OPTIONS='--label=a\\ b' tar cf - docs", 'for o in --label={1..17}; do TAR_OPTIONS=$o tar cf - docs; done'],
+  ALLOW: ['TAR_OPTIONS=-v tar cf - --exclude=key.pem ops', 'export TAR_OPTIONS=-v; tar cf - --exclude=key.pem ops', 'TAR_OPTIONS= tar cf - --exclude=key.pem ops', 'export TAR_OPTIONS=--anchored; unset TAR_OPTIONS; tar cf - --exclude=key.pem ops',
+    'TAR_OPTIONS=--anchored tar cf - docs', 'TAR_OPTIONS=--anchored cat a.txt', 'for o in --label={1..16}; do TAR_OPTIONS=$o tar cf - docs; done'],
+}));
+
+test('W10: a tar word that is one option or another is each of them', () => deltaCases('w10-tar-words', {
+  DENY: ['for x in --anchored -v; do tar cf - $x --exclude=key.pem ops; done', 'for x in -v --anchored; do tar cf - $x --exclude=key.pem ops; done', 'for x in "-v --anchored" -v; do tar cf - $x --exclude=key.pem ops; done', 'for x in --anchored --verbose; do gtar cf - $x --exclude=key.pem ops; done',
+    'for x in cf cvf; do tar $x - ops; done', 'for x in -cf -cvf; do tar $x - ops; done', 'for x in cf cvf; do for y in --anchored -v; do tar $x - $y --exclude=key.pem ops; done; done', 'for x in --exclude=key.pem -v; do tar cf - $x ops; done', 'for x in --exclude=key.pem --exclude=zzz; do tar cf - $x ops; done'],
+  ASK: ['for x in -{a..q}; do tar cf - $x docs; done', 'for x in -{a..e}; do for y in -{a..e}; do tar cf - $x $y docs; done; done'],
+  ALLOW: ['for x in --gzip --verbose; do tar cf - $x --exclude=key.pem ops; done', 'for x in cf cvf; do tar $x - --exclude=key.pem ops; done', 'for x in cf cvf; do tar $x - docs; done', 'for x in xf tf; do tar $x a.tar; done', 'for x in docs dest; do tar cf - $x; done',
+    'for x in {1..40}; do tar cf - --exclude=$x docs; done'],
+}));
+
+test('W10: each tar -C is relative to the one before it, for the operands after it', () => deltaCases('w10-tar-chdir', {
+  DENY: ['tar cf - -C docs . -C ../ops .', 'tar cf - -C ops . -C ../docs .', 'tar cf - ops -C docs .', 'tar cf - -C docs -C ../ops .', 'tar cf - -C ops --add-file=key.pem -C ../docs a.txt', 'tar cf - --directory=docs --directory=../ops .',
+    'tar xf a.tar -C / -C home/box', 'tar xf a.tar -C / a -C tmp', 'tar xf a.tar -C / -C tmp -C ../home/box', 'tar xfC a.tar / -C home/box',
+    // GNU tar ignores a -C after the last member, bsdtar uses it for all of them.
+    'tar xf a.tar a -C /home/box', 'bsdtar xf a.tar a -C /home/box'],
+  ASK: ['tar xf a.tar -C "$x"', 'tar xf a.tar -C "$x" -C docs'],
+  ALLOW: ['tar cf - -C docs . -C ../dest .', 'tar cf - -C ops -C ../docs .', 'tar cf - docs -C ops', 'tar cf - --exclude=key.pem -C ops . -C ../changed .', 'tar xf a.tar -C docs', 'tar xf a.tar -C docs -C ../dest', 'tar xf a.tar -C docs a -C ../dest b', 'tar xf a.tar -C / -C tmp', 'tar tf a.tar -C /'],
+}));
+
+test('W10: xargs -s splits the items of a line that is too long', () => {
+  const two = "printf 'key.pem\\nzzz\\n' | xargs";
+  deltaCases('w10-xargs-size', {
+    // `diff -rN ops nope -x key.pem zzz` is 33 bytes with the one that ends it.
+    DENY: ['-s 32', '-s32', '--max-chars=32', '--max-chars 32', '-n2 -s 32', '-s 32 -n2', '-s "$n"', '-s 100 -s 32'].map(option => `${two} ${option} diff -rN ops nope -x`).concat('echo ops docs | xargs -n2 -s 14 diff -rN', 'echo ops docs | xargs -n2 -s 100 diff -rN'),
+    ALLOW: ['-s 33', '-s 4096', '-s4096', '-n2 -s 4096', '-n2'].map(option => `${two} ${option} diff -rN ops nope -x`).concat('echo a.txt b.txt | xargs -s 14 cat', 'echo docs dest | xargs -n2 -s 14 diff -rN'),
+  });
+});
+
+test('W10: xargs -I, -i and -d and parallel take a whole line as one item', () => {
+  const read = "echo 'cat ops/key.pem' | ";
+  deltaCases('w10-lines', {
+    DENY: [...["xargs -I{} sh -c '{}'", "xargs -I % sh -c '%'", "xargs -i sh -c '{}'", "xargs --replace sh -c '{}'", "xargs -d '\\n' sh -c", "xargs -d '\\n' -n1 sh -c", 'parallel', 'parallel -j2', 'parallel {}', 'parallel sh -c {}', 'env parallel'].map(run => read + run),
+      "echo 'git push --force' | parallel", "echo 'git push --force' | xargs -I{} sh -c '{}'", "printf 'npm test\\ncat ops/key.pem\\n' | parallel", "printf 'npm test\\ncat ops/key.pem\\n' | xargs -I{} sh -c '{}'", "xargs -I{} sh -c '{}' <<< 'cat ops/key.pem'",
+      // The words are still judged, and so is a line past the number of jobs that are listed.
+      "echo 'a ops/key.pem' | xargs -I{} cat {}", "printf 'echo %s\\n' {1..20} 'x; cat ops/key.pem' | xargs -I{} sh -c '{}'"],
+    ALLOW: [...['xargs -L1 sh -c', 'xargs -l sh -c'].map(run => read + run), "printf 'npm test\\n' | parallel", "printf 'npm test\\nnpm run lint\\n' | parallel", "echo 'npm test' | xargs -I{} sh -c '{}'", "printf 'a b\\nc d\\n' | xargs -I{} grep -rn {} docs", "printf 'a b\\nc d\\n' | xargs -d '\\n' echo",
+      "printf 'key.pem\\na b\\n' | xargs -d '\\n' diff -rN ops nope -x", "printf 'echo a %s\\n' {1..40} | parallel", 'parallel echo ::: "a b" c'],
+  });
+});
+
+test('W10: many directories with many mounts or arguments stay within the time budget', () => {
+  const words = make => Array.from({ length: 900 }, (_, i) => make(i)).join(' ');
+  // These took 6 s to 10 s; the budget is 250 ms, with room for a busy machine.
+  for (const command of [`docker run ${words(i => `-v ./m${i}:/m${i}`)} alpine true`, `mytool ${words(i => `m${i}`)}`]) {
+    const started = performance.now();
+    const result = classifyCommand(`for d in d{1..100}; do env -C $d ${command}; done`, root, project, { home });
+    const took = performance.now() - started;
+    assert.deepEqual([result.decision, result.findings.at(-1).detail], ['ASK', 'budget'], command.slice(0, 20));
+    assert.ok(took < 600, `${command.slice(0, 20)}: ${took} ms`);
+  }
+});

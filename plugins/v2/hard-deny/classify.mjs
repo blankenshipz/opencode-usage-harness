@@ -12,7 +12,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { Lit, Prefix, Unknown, Set as SetOf, evaluateShell, globMatches, isExact, isSecretName, joinPath, knownValues, readGitInfo, unfilled } from './shell-values.mjs';
 import { AWKS, COMMAND_CONFIG, COMMAND_VARS, DATA, DISK_TOOLS, ENV_FILE_USERS, EXPANDED_VARS, INTERPRETER, METADATA, NAMES_ONLY, NETWORK, PRINTERS, USED_LONG, USED_SHORT, absorbsInput, afterLead, baseName, certain, credentialPrinter,
-  hasOpt, hiddenCommand, isInitProducer, joinWords, operandRoles, optValues, parseArgs, parseFind, peelWrapper, quote, substituteItems, textOf } from './command-specs.mjs';
+  hasOpt, hiddenCommand, isInitProducer, joinWords, operandRoles, optValues, parseArgs, parseFind, peelWrapper, quote, substituteItems, tarForms, textOf } from './command-specs.mjs';
 import { analyzeAwk, analyzeCode, analyzeJq, analyzeSed, onlyNamed } from './inline-code.mjs';
 import { CRED_DIRS, aboveCredentials, beginLookup, canMatchGit, canMatchSecret, census, contains, expandBraces, gitMetadata, ignoreRules, inCredentialDir, inside, isCodeFile, mayReinclude, neverSecret, prefixRegion, prefixSecret, protectedPath, resolvePhysical, ruleMatches, scratchRootsFor, secret, strictlyInside, targetsSecret } from './regions.mjs';
 
@@ -299,7 +299,7 @@ class Classifier {
     if (alias && this.aliases++ < 20) this.text(args.every(arg => arg.kind === 'lit') ? Lit([alias, ...args.map(arg => quote(arg.value))].join(' ')) : Lit(alias), { ...this.childState(call), stdin: call.stdin });
     this.leaks(name, args, call);
     if (name === 'git') { this.git(args, call); return; }
-    const inner = peelWrapper(name, args, { items: known => this.items(call, known), program: this.hasProgram(call) });
+    const inner = peelWrapper(name, args, { items: known => this.items(call, known), lines: known => this.lines(call, known), program: this.hasProgram(call) });
     if (inner) { this.wrapped(name, args, inner, call); return; }
     switch (name) {
       case 'source': case '.': this.source(args, call); return;
@@ -319,7 +319,11 @@ class Classifier {
     if (INTERPRETER.test(name)) { this.interpreter(name, args, call); return; }
     if (DISK_TOOLS.test(name)) { this.deny('delete', `${name} writes disks or devices`, 'X1'); return; }
     const roles = operandRoles(name, args);
-    if (roles) { this.operands(name, args, roles, call); return; }
+    if (roles) {
+      this.operands(name, args, roles, call);
+      if (name === 'tar' || name === 'gtar') this.tarOptions(name, args, call);
+      return;
+    }
     if (DATA.has(name) || PRINTERS.has(name)) return;
     if (METADATA.has(name)) {
       // `mkdir` of a directory that is there adds nothing to it.
@@ -331,6 +335,13 @@ class Classifier {
     const hidden = hiddenCommand(name, args);
     if (hidden >= 0) this.command({ ...this.child(call), argv: args.slice(hidden) });
     else if (NAMES_ONLY.has(name)) return;
+  }
+  /** Judge what tar does with the options it gets from TAR_OPTIONS or from a word with several possible texts. */
+  tarOptions(name, args, call) {
+    const inherited = call.record.env.vars.get('TAR_OPTIONS');
+    const { forms, complete } = tarForms(args, call.assigns.get('TAR_OPTIONS') ?? (inherited && !inherited.unset ? inherited.value : null));
+    for (const form of forms) this.operands(name, form.args, form.roles, call); // its own args: operands() skips values by identity
+    if (!complete) this.ask(`${name} gets options that could not all be checked`, 'S3');
   }
   wrapped(name, args, inner, call) {
     if (['docker', 'podman', 'nerdctl', 'docker-compose', 'podman-compose'].includes(name)) {
@@ -435,6 +446,11 @@ class Classifier {
     const text = this.stdinText(call);
     if (text !== null) return /['"\\]/.test(text) ? unknown(null) : text.split(/\s+/).filter(Boolean).map(word => Lit(word));
     return unknown(stdin.kind === 'pipe' ? this.produce(stdin.commands) : null);
+  }
+  /** The lines of a known stdin, as xargs -I and parallel take them; none when it is not known (items() says so). */
+  lines(call, known) {
+    const text = known ? this.stdinText(call) : null;
+    return text === null || /['"\\]/.test(text) ? [] : text.split('\n').map(line => line.trimStart()).filter(Boolean).map(line => Lit(line));
   }
 
   // --- listings: what a feeder command prints ---
@@ -843,6 +859,7 @@ class Classifier {
       const lead = value.kind === 'prefix' ? value.prefix : text ?? '';
       if (USED_LONG.some(option => lead.startsWith(`${option}=`)) || (ENV_FILE_USERS.has(name) && !call.elevated && /^--env-file(-if-exists)?=/.test(lead))) continue;
       for (const known of knownValues(value)) {
+        this.tick();
         const forms = [known];
         const assigned = /^(?:--?[\w-]+|[A-Za-z_][\w.]*)=([\s\S]+)$/.exec(known)?.[1];
         if (assigned) forms.push(assigned.replace(/^@/, ''));
@@ -861,7 +878,10 @@ class Classifier {
   operands(name, args, roles, call) {
     const label = name;
     for (const item of roles.reads) { const { value = item, base } = item.kind ? {} : item; this.read(value, call, { sink: roles.sink && !base, what: label }); }
-    for (const [i, value] of roles.trees.entries()) this.read(value, roles.dir ? this.child(call, { chdir: roles.dir }) : call, { tree: true, sink: true, what: label, excludes: roles.treeExcludes?.[i]() ?? roles.excludes, other: roles.paired ? roles.trees.find(tree => tree !== value) : undefined });
+    // tar -C: places[n] is where the first n of them lead, each relative to the one before it.
+    const places = [call];
+    for (const chdir of roles.dirs ?? []) { this.tick(); places.push(this.child(places.at(-1), { chdir })); }
+    for (const [i, value] of roles.trees.entries()) this.read(value, places[roles.treeDepths?.[i] ?? 0], { tree: true, sink: true, what: label, excludes: roles.treeExcludes?.[i]() ?? roles.excludes, other: roles.paired ? roles.trees.find(tree => tree !== value) : undefined });
     if (roles.shallow) this.readLevel(roles.shallow, call, { what: label, excludes: roles.excludes, paired: roles.paired });
     if (roles.search) this.search(roles.search, call);
     for (const { value, created, base, link, dirs } of roles.overwrites) {
@@ -870,6 +890,7 @@ class Classifier {
       this.write(value, dirs?.length ? this.child(call, { chdir: dirs[0] }) : call, { mode: link ? 'delete' : 'overwrite', what: `${label} overwrite` });
     }
     for (const value of roles.creates) this.creates(value, call);
+    for (const depth of roles.extractDepths ?? []) this.write(depth ? roles.dirs[depth - 1] : Lit('.'), places[Math.max(0, depth - 1)], { mode: 'directory', what: `${label} into` });
     for (const value of roles.writeDirs) this.write(value, call, { mode: 'directory', what: `${label} into` });
     for (const value of [...roles.deletes, ...(roles.moves ?? [])]) {
       this.write(value, call, { mode: 'delete', what: `${label} target` });
@@ -1037,6 +1058,7 @@ class Classifier {
     for (const text of knownValues(value)) {
       if (!/^[/.~]/.test(text)) continue;
       for (const target of this.paths(text, call)) {
+        this.tick();
         // Only credential directories: a mounted file is the container's to use.
         if (inCredentialDir(target, this.home, { links: this.links }) || protectedPath(target, text) || aboveCredentials(target, this.home, { links: this.links })) this.deny('secret', `a container mount exposes ${JSON.stringify(text)}, which holds credentials`, 'S2');
       }

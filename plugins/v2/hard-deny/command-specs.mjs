@@ -201,22 +201,29 @@ function destination(parsed) {
 /**
  * What GNU tar really leaves out of each operand: an exclude counts only for the operands after it, matched as the options
  * before it say. After --anchored a name matches at the top only, after --no-wildcards `*` is a plain character.
- * [{ value, excludes() }], with the operands of --add-file. A function: with thousands of operands the time budget can end it.
+ * Each -C is relative to the one before it and holds for the operands after it: depth = how many are in force.
+ * [{ value, depth, excludes() }], with the operands of --add-file. A function: with thousands of operands the time budget can end it.
  */
 function tarTrees(parsed) {
   const excludes = [];
   const added = [];
   let anchored = false;
   let wildcards = true;
+  const moves = []; // for each -C: the number of operands before it
   for (const { name, value, after } of parsed.opts) {
-    if (name === '--anchored' || name === '--no-anchored') anchored = name === '--anchored';
+    if (name === '-C' || name === '--directory') moves.push(after);
+    else if (name === '--anchored' || name === '--no-anchored') anchored = name === '--anchored';
     else if (name === '--wildcards' || name === '--no-wildcards') wildcards = name === '--wildcards';
     else if (name === '--exclude' && value && certain(value) && !anchored && (wildcards || !/[*?[\\]/.test(textOf(value)))) excludes.push({ value, after });
-    else if (name === '--add-file' && value) { const count = excludes.length; added.push({ value, excludes: () => names(value, excludes.slice(0, count)) }); }
+    else if (name === '--add-file' && value) { const count = excludes.length; added.push({ value, depth: moves.length, excludes: () => names(value, excludes.slice(0, count)) }); }
   }
   // `./x` is the name of a member only when `.` is what is archived.
   const names = (operand, found) => found.map(({ value }) => value).filter(value => !textOf(value).startsWith('./') || /^\.\/*$/.test(textOf(operand) ?? ''));
-  return [...parsed.operands.map((value, at) => ({ value, excludes: () => names(value, excludes.filter(({ after }) => after <= at)) })), ...added];
+  let depth = 0;
+  return [...parsed.operands.map((value, at) => {
+    while (moves[depth] <= at) depth += 1;
+    return { value, depth, excludes: () => names(value, excludes.filter(({ after }) => after <= at)) };
+  }), ...added];
 }
 /** The first rule that matches decides in rsync: an exclude after an --include that may let a secret file through is not relied on. */
 function rsyncExcludes(parsed) {
@@ -225,7 +232,8 @@ function rsyncExcludes(parsed) {
   const end = parsed.opts.findIndex(lets);
   return optValues({ opts: end < 0 ? parsed.opts : parsed.opts.slice(0, end) }, '--exclude').filter(value => !textOf(value)?.startsWith('./'));
 }
-function tarRoles(args) {
+/** lead: the options that TAR_OPTIONS puts before the arguments. */
+function tarRoles(args, lead = []) {
   // `tar czf out.tgz dir`: a first word without a dash is a letter cluster whose values follow in order.
   let list = args;
   const first = textOf(args[0]);
@@ -234,18 +242,47 @@ function tarRoles(args) {
     list = [...[...first].filter(letter => !TAR_VALUE.includes(letter)).map(letter => Lit(`-${letter}`)),
       ...values.flatMap((letter, i) => (args[1 + i] ? [Lit(`-${letter}`), args[1 + i]] : [])), ...args.slice(1 + values.length)];
   }
-  const parsed = parseArgs(list, { short: TAR_VALUE, long: TAR_LONG, flags: TAR_FLAGS });
+  const parsed = parseArgs([...lead, ...list], { short: TAR_VALUE, long: TAR_LONG, flags: TAR_FLAGS });
   const creates = hasOpt(parsed, '-c', '--create', '-r', '--append', '-u', '--update');
   const extracts = hasOpt(parsed, '-x', '--extract', '--get');
-  const [dir] = optValues(parsed, '-C', '--directory').slice(-1);
+  const dirs = optValues(parsed, '-C', '--directory');
   const archive = optValues(parsed, '-f', '--file').filter(value => textOf(value) !== '-' && !isRemote(value));
   const trees = tarTrees(parsed);
-  const out = roles({ dir, used: leftOut(args, parsed, '--exclude'), texts: [...optValues(parsed, '--to-command', '-I', '--use-compress-program', '--rsh-command'),
+  const out = roles({ dirs, used: leftOut(args, parsed, '--exclude'), texts: [...optValues(parsed, '--to-command', '-I', '--use-compress-program', '--rsh-command'),
     ...optValues(parsed, '--checkpoint-action').map(value => afterLead(value, /^exec=/)).filter(Boolean)], stdinNames: creates ? optValues(parsed, '-T', '--files-from') : [] });
-  if (creates) { out.trees = trees.map(({ value }) => value); out.treeExcludes = trees.map(({ excludes }) => excludes); out.overwrites = archive.map(value => ({ value, base: true })); if (hasOpt(parsed, '--remove-files')) out.deletes = parsed.operands; }
-  if (extracts && !hasOpt(parsed, '-O', '--to-stdout')) out.writeDirs = [dir ?? Lit('.')];
+  if (creates) { out.trees = trees.map(({ value }) => value); out.treeExcludes = trees.map(({ excludes }) => excludes); out.treeDepths = trees.map(({ depth }) => depth); out.overwrites = archive.map(value => ({ value, base: true })); if (hasOpt(parsed, '--remove-files')) out.deletes = parsed.operands; }
+  // Each member goes to the directory in force there. bsdtar puts every member into the last one, so that one always counts.
+  if (extracts && !hasOpt(parsed, '-O', '--to-stdout')) out.extractDepths = [...new Set([...trees.map(({ depth }) => depth), dirs.length])];
   if (!creates) out.reads = archive.map(value => ({ value, base: true }));
   return out;
+}
+
+const MAX_TAR_FORMS = 16;
+/**
+ * The other command lines that a tar call may be, each { args, roles }: the options in TAR_OPTIONS come before its arguments,
+ * and a word that is one option or another (`for x in --anchored -v; do tar $x ...`) is each of them in turn. The caller
+ * judges them besides the line as it is written, so TAR_OPTIONS cannot loosen a verdict where tar may not get it.
+ * environment: the value of TAR_OPTIONS, or null. complete: false when there are more forms, or options that are not known.
+ */
+export function tarForms(args, environment) {
+  let complete = true;
+  let leads = [[]];
+  if (environment) {
+    const texts = environment.placeholder ? [] : knownValues(environment);
+    const plain = texts.filter(text => !/['"\\]/.test(text)); // tar has quoting rules of its own
+    complete = texts.length > 0 && plain.length === texts.length && plain.length <= MAX_TAR_FORMS;
+    if (plain.length) leads = plain.slice(0, MAX_TAR_FORMS).map(text => text.split(/\s+/).filter(Boolean).map(word => Lit(word, { taint: environment.taint })));
+  }
+  let lines = [[]];
+  for (const [at, value] of args.entries()) {
+    const texts = textOf(value) === null ? knownValues(value) : [];
+    // An --exclude with several values leaves nothing out for sure (tarTrees); split, each one would.
+    const split = texts.length > 1 && !texts.every(text => text.startsWith('--exclude=')) && texts.some(text => text.startsWith('-') || (at === 0 && /^[A-Za-z0-9]+$/.test(text)));
+    if (split && lines.length * texts.length * leads.length <= MAX_TAR_FORMS) lines = lines.flatMap(line => texts.map(text => [...line, Lit(text, { taint: value.taint })]));
+    else { if (split) complete = false; for (const line of lines) line.push(value); }
+  }
+  const forms = leads.flatMap(lead => lines.filter(() => lead.length || lines.length > 1).map(line => ({ args: line, roles: tarRoles(line, lead) })));
+  return { forms, complete };
 }
 
 /** Names a command leaves out, in both spellings (`--exclude x`, `--exclude=x`): they are not files it reads. */
@@ -522,14 +559,30 @@ function xargs(args, call) {
   if (!parsed.rest.length) return [];
   const each = Number(textOf(optValues(parsed, '-n', '--max-args').at(-1)));
   const size = token || lines || hasOpt(parsed, '-L', '--max-lines') ? 1 : each >= 1 ? Math.floor(each) : Infinity;
-  return jobs(items, some => ({ argv: substituteItems(parsed.rest, token, some) ?? [...parsed.rest, ...(token ? [] : some)], stdin: null }), size);
+  const build = some => ({ argv: substituteItems(parsed.rest, token, some) ?? [...parsed.rest, ...(token ? [] : some)], stdin: null });
+  // -I and -d '\n' take a whole line as one item. The words are judged as well.
+  const whole = token || delimiter.length ? wholeLines(call, known) : [];
+  // -s: a command line that is longer is split between any two items, so each item is judged alone too.
+  const limits = optValues(parsed, '-s', '--max-chars');
+  const limited = list => limits.length > 0 && size > 1 && !(parsed.rest.every(certain)
+    && Number(textOf(limits.at(-1))) >= [...parsed.rest, ...list].reduce((sum, value) => sum + Buffer.byteLength(textOf(value) ?? '') + 1, 0));
+  return [items, ...(whole.length ? [whole] : [])].flatMap(list => [...jobs(list, build, size), ...(limited(list) ? jobs(list, build).slice(1) : [])]);
+}
+/** The lines of a known input, where at least one is more than one word; else none, as they are the items already. */
+function wholeLines(call, known) {
+  const found = call.lines?.(known) ?? [];
+  return found.some(line => /\s/.test(textOf(line))) ? found : [];
 }
 function parallel(args, call) {
   const parsed = parseArgs(args, { short: 'jNnCaSLsP', long: ['--jobs', '--delay', '--timeout', '--joblog', '--retries', '--colsep', '--arg-file', '--sshlogin', '--results', '--tmpdir', '--workdir', '--max-args'], stop: true });
   const at = parsed.rest.findIndex(value => /^:::\+?$/.test(textOf(value) ?? ''));
   const files = parsed.rest.findIndex(value => /^::::\+?$/.test(textOf(value) ?? ''));
   const end = [at, files].filter(i => i >= 0).sort((a, b) => a - b)[0] ?? parsed.rest.length;
-  const items = files >= 0 || hasOpt(parsed, '-a', '--arg-file') ? call.items(false) : at >= 0 ? parsed.rest.slice(at + 1).filter(value => textOf(value) !== ':::') : call.items(true);
+  const listed = files >= 0 || hasOpt(parsed, '-a', '--arg-file');
+  const items = listed ? call.items(false) : at >= 0 ? parsed.rest.slice(at + 1).filter(value => textOf(value) !== ':::') : call.items(true);
+  // An input line is one item. The words are judged as well.
+  const whole = listed || at >= 0 ? [] : wholeLines(call, true);
+  if (whole.length) return [items, whole].flatMap(list => parallel(args, { items: () => list }));
   const rest = parsed.rest.slice(0, end);
   if (!rest.length) return items.map(value => ({ text: value }));
   // "cat $dir/{}" with several directories: each text is a command line of its own.
