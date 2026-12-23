@@ -400,7 +400,7 @@ const FIND_VALUE = words('-name -iname -path -ipath -wholename -iwholename -rege
  * { roots, names: [{ pattern, nocase }], prunesGit, follow, maxDepth, type, execs: [argv], deletes, writes, understood }
  */
 export function parseFind(args) {
-  const out = { roots: [], names: [], prunesGit: false, follow: false, maxDepth: null, type: null, execs: [], deletes: false, writes: [], understood: true, dynamic: false };
+  const out = { roots: [], names: [], notNames: [], prunesGit: false, follow: false, maxDepth: null, type: null, execs: [], deletes: false, writes: [], understood: true, dynamic: false };
   let i = 0;
   for (; i < args.length; i += 1) {
     const text = textOf(args[i]);
@@ -427,6 +427,7 @@ export function parseFind(args) {
       const value = args[i += 1];
       const pattern = textOf(value);
       if (/^-i?name$/.test(text) && !negated) { if (pattern === null) out.understood = false; else out.names.push({ pattern, nocase: text === '-iname' }); }
+      if (/^-i?name$/.test(text) && negated && pattern !== null) out.notNames.push({ pattern, nocase: text === '-iname' });
       if (/^-i?(path|wholename)$/.test(text) && negated && /(^|\/)\.git\/?\*?$/.test(pattern ?? '')) out.prunesGit = true;
       if (text === '-maxdepth') out.maxDepth = Number(pattern);
       if (text === '-type' && !negated) out.type = pattern;
@@ -616,11 +617,11 @@ export function hiddenCommand(name, args) {
 
 // --- values that are commands ---
 
-export const COMMAND_VARS = words('GIT_SSH_COMMAND GIT_SSH GIT_EDITOR GIT_SEQUENCE_EDITOR GIT_EXTERNAL_DIFF GIT_PAGER GIT_ASKPASS SSH_ASKPASS PAGER MANPAGER EDITOR VISUAL PROMPT_COMMAND LESSOPEN LESSCLOSE RSYNC_RSH');
+export const COMMAND_VARS = words('GIT_SSH_COMMAND GIT_SSH GIT_EDITOR GIT_SEQUENCE_EDITOR GIT_EXTERNAL_DIFF GIT_PAGER GIT_ASKPASS GIT_PROXY_COMMAND SSH_ASKPASS PAGER MANPAGER EDITOR VISUAL PROMPT_COMMAND LESSOPEN LESSCLOSE RSYNC_RSH');
 /** Expanded by the shell like a double-quoted string when it is used. */
 export const EXPANDED_VARS = words('PS4 PS1 PS0 PS2 BASH_ENV ENV');
 /** git config keys whose value is a command. */
-export const COMMAND_CONFIG = /^(core\.(sshcommand|editor|pager|askpass|fsmonitor|gitproxy)|sequence\.editor|pager\..+|diff\.external|diff\..+\.(command|textconv)|difftool\..+\.cmd|mergetool\..+\.cmd|merge\..+\.driver|filter\..+\.(clean|smudge|process)|gpg\.(.+\.)?program|credential\.(.+\.)?helper|interactive\.difffilter|uploadpack\.packobjectshook|trailer\..+\.(command|cmd))$/i;
+export const COMMAND_CONFIG = /^(core\.(sshcommand|editor|pager|askpass|fsmonitor|gitproxy|alternaterefscommand)|sequence\.editor|pager\..+|diff\.external|diff\..+\.(command|textconv)|difftool\..+\.cmd|mergetool\..+\.cmd|merge\..+\.driver|filter\..+\.(clean|smudge|process)|gpg\.(.+\.)?program|credential\.(.+\.)?helper|interactive\.difffilter|uploadpack\.packobjectshook|trailer\..+\.(command|cmd))$/i;
 
 /** Text of commands whose own output is a shell program made for `eval`. */
 export function isInitProducer(args) {

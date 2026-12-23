@@ -127,12 +127,13 @@ export function aboveCredentials(dir, home, options) {
 export const isCodeFile = target => { const name = target.split('/').at(-1); return !name.startsWith('.') && CODE_EXTENSIONS.some(extension => name.endsWith(`.${extension}`)); };
 
 /** Look for a secret-named file on disk: 'yes' | 'no' | 'unknown' (stopped early) | 'missing'. */
-export function census(dir, { exclude = [], accept, limits = CENSUS_LIMITS, now = () => performance.now() } = {}) {
+export function census(dir, { exclude = [], accept, maxDepth = Infinity, limits = CENSUS_LIMITS, now = () => performance.now() } = {}) {
   const deadline = now() + limits.maxMs;
   let stat;
   try { stat = fs.statSync(dir); } catch { return 'missing'; }
   if (!stat.isDirectory()) return 'no';
   const queue = [''];
+  const depth = name => name.split('/').length; // of an entry; the entries of `dir` itself are at 1
   let entries = 0;
   while (queue.length) {
     const relative = queue.pop();
@@ -142,7 +143,7 @@ export function census(dir, { exclude = [], accept, limits = CENSUS_LIMITS, now 
       if ((entries += 1) > limits.maxEntries || (entries % 64 === 0 && now() > deadline)) return 'unknown';
       const name = relative ? `${relative}/${entry.name}` : entry.name;
       if (exclude.some(pattern => globMatches(pattern, entry.name, { dots: true }) || pattern.replace(/^\.\//, '') === name)) continue;
-      if (entry.isDirectory()) { if (entry.name !== '.git' && entry.name !== 'node_modules') queue.push(name); continue; }
+      if (entry.isDirectory()) { if (entry.name !== '.git' && entry.name !== 'node_modules' && depth(name) < maxDepth) queue.push(name); continue; }
       if ((isSecretPath(name) || CRED_PATH.test(name)) && !isCodeFile(name) && (!accept || accept(entry.name))) return 'yes';
     }
   }
@@ -164,7 +165,9 @@ export function targetsSecret(pattern, { nocase = false } = {}) {
 }
 /** A name pattern that could match a secret file; credentialDir: also ordinary names there. */
 export function canMatchSecret(pattern, { nocase = false, credentialDir = false } = {}) {
-  return [...SECRET_NAMES, ...(credentialDir ? CRED_DIR_NAMES : [])].some(name => globMatches(pattern, name, { dots: true, nocase }));
+  // `ke?.pem` matches none of the listed names, but every name it matches is a secret one.
+  return [...SECRET_NAMES, ...(credentialDir ? CRED_DIR_NAMES : [])].some(name => globMatches(pattern, name, { dots: true, nocase }))
+    || (/\.\w+$/.test(pattern) && !isCodeFile(pattern) && isSecretPath(pattern.replace(/\[[^\]]+\]|[*?]/g, 'x')));
 }
 export const canMatchGit = (pattern, { nocase = false } = {}) => GIT_NAMES.some(name => globMatches(pattern, name, { dots: true, nocase }));
 

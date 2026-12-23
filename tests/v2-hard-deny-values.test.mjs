@@ -235,7 +235,7 @@ test('secret taint follows values', () => {
 test('globs on the fixture', () => {
   const root = fixture.project;
   table([
-    ['p *.txt', ['{a.txt|b.txt|cmds.txt|data.txt|files.txt|list.txt|name.txt}+']], ['p .e*', ['{.env|.env.example|.env.local}+']], ['p ./.en?', ['{./.env}']], ['p certs/*', ['{certs/server.key}']],
+    ['p *.txt', ['{a.txt|b.txt|cmds.txt|data.txt|files.txt|list.txt|name.txt}+']], ['p .e*', ['{.env|.env.example|.env.local}+']], ['p ./.en?', ['{./.env}']], ['p certs/*', ['{certs/key.pem|certs/server.key}+']],
     ['p .[e]nv .e[!x]v', ['{.env}', '{.env}']], ['p */server.key', ['{certs/server.key}']], ['p packages/*/', ['{packages/a/}']], ['p "*.txt" \\*.txt', ['*.txt', '*.txt']], ['x="*.sh"; p $x "$x"', ['{script.sh|vars.sh}+', '*.sh']],
     [`p ${root}/src/*.ts`, [`{${root}/src/a.ts|${root}/src/b.ts}+`]], ['cd src && p *.py', ['{credentials.py}']], ['for f in logs/*.log; do p "$f"; done', ['{logs/a.log|logs/b.log}']],
     ['p *.none', ['{*.none}']], ['shopt -s nullglob; p *.none x', ['x']], ['set -f; p *.txt', ['*.txt']], ['p l/pr*', ['{l/proj}']], ['p nodir/*', ['<nodir/...>+']], ['cd "$d" && p *.txt', ['<...>+']],

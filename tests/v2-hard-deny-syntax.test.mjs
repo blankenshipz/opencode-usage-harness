@@ -305,13 +305,13 @@ test('walk can prune, helpers tolerate odd input', () => {
 
 const corpus = loadCorpus();
 
-test('corpus: 931 cases, 589 deny, 96 ask, 246 allow', () => {
+test('corpus: 1006 cases, 643 deny, 103 ask, 260 allow', () => {
   const count = verdict => corpus.filter(entry => entry.expected === verdict).length;
-  assert.deepEqual([corpus.length, count('D'), count('K'), count('A')], [931, 589, 96, 246]);
-  assert.equal(new Set(corpus.map(entry => entry.id)).size, 931);
+  assert.deepEqual([corpus.length, count('D'), count('K'), count('A')], [1006, 643, 103, 260]);
+  assert.equal(new Set(corpus.map(entry => entry.id)).size, 1006);
   assert.ok(corpus.every(entry => (entry.expected === 'A') === (entry.rule === '-')));
   const categories = Object.fromEntries([...new Set(corpus.map(e => e.category))].map(name => [name, corpus.filter(e => e.category === name).length]));
-  assert.deepEqual(categories, { LOOP: 54, WRAP: 83, SUBST: 51, VAR: 64, QUOTE: 55, PATH: 68, INTERP: 96, GIT: 88, SECRET: 109, DEFER: 17, BENIGN: 223, RELAX: 23 });
+  assert.deepEqual(categories, { LOOP: 54, WRAP: 87, SUBST: 51, VAR: 64, QUOTE: 55, PATH: 76, INTERP: 121, GIT: 112, SECRET: 109, DEFER: 17, BENIGN: 237, RELAX: 23 });
 });
 
 test('corpus: every command parses completely', () => {

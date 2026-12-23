@@ -599,19 +599,38 @@ class Evaluator {
     const globs = [...(extra.globs ?? []), info];
     const bases = before.startsWith('/') ? ['/'] : isExact(env.cwd) ? knownValues(env.cwd) : [];
     const lead = before + literal(components[first].slice(0, components[first].findIndex(item => !item.q && GLOB_CHARS.test(item.c))));
-    const unresolved = () => [Prefix(lead, { ...extra, globs, multi: true, hint: { glob: text } })];
-    if (this.opts.disk === false || !bases.length || (env.options.has('globstar') && text.includes('**'))) return unresolved();
-    const matches = [];
+    // With globstar a component that is exactly `**` stands for any number of directories.
+    const isStar = items => items.length === 2 && items.every(item => item.c === '*' && !item.q);
+    const starred = (env.options.has('globstar') || env.options.has('?')) && components.some(isStar);
+    const certain = starred && env.options.has('globstar');
+    if (certain) info.globstar = true;
+    const unresolved = () => [Prefix(lead, { ...extra, globs, multi: true, hint: { glob: text, ...(starred && { globstar: true }) } })];
+    if (this.opts.disk === false || !bases.length) return unresolved();
+    let matches = [];
     let known = 0;
     let misses = 0;
     let cut = false;
     const visit = (prefix, base, index) => {
-      if (matches.length > this.limits.maxValues) { cut = true; return; }
+      if (matches.length > (starred ? this.limits.maxDirEntries : this.limits.maxValues)) { cut = true; return; }
       const last = index === components.length - 1;
       const absolute = path.posix.isAbsolute(prefix) ? prefix : `${base}/${prefix}`;
       if (!patterns[index]) {
         const next = prefix + literal(components[index]);
-        if (last) { if (exists(next.startsWith('/') ? next : `${base}/${next}`)) matches.push(next); } else visit(`${next}/`, base, index + 1);
+        if (last) { if (next && exists(next.startsWith('/') ? next : `${base}/${next}`)) matches.push(next); } else visit(`${next}/`, base, index + 1);
+        return;
+      }
+      if (starred && isStar(components[index])) {
+        // Zero directories, then every directory below. Bash does not follow symlinks here: a
+        // link is only listed by `**/`. A plain `*` (globstar only possibly on) does follow it.
+        if (!last) visit(prefix, base, index + 1); else if (prefix && prefix === before) matches.push(prefix);
+        if (!last && isStar(components[index + 1])) return; // `**/**` is `**`
+        const directories = new Set();
+        for (const name of this.list(absolute, directories) ?? []) {
+          if (name.startsWith('.') && !dots) continue;
+          if (last) matches.push(prefix + name);
+          if (directories.has(name)) visit(`${prefix}${name}/`, base, index);
+          else if (!last && (!certain || (index + 2 === components.length && !components[index + 1].length)) && isDirectory(`${absolute}/${name}`)) visit(`${prefix}${name}/`, base, index + 1);
+        }
         return;
       }
       for (const name of this.list(absolute) ?? []) {
@@ -636,14 +655,22 @@ class Evaluator {
     const complete = !cut && known === bases.length && this.entries <= this.limits.maxDirEntries;
     const nullglob = env.options.has('nullglob');
     if (!matches.length && nullglob && complete) return [];
-    const all = misses && !nullglob ? [...matches.sort(), text] : matches.sort();
+    if (starred) matches = [...new Set(matches)];
+    matches.sort();
+    // Only the first maxValues members are kept: put the ones that matter in front.
+    if (starred && matches.length > this.limits.maxValues) {
+      const rank = new Map(matches.map(name => [name, this.opts.isSecretPath?.(name, null) ? 0 : 1]));
+      matches.sort((a, b) => rank.get(a) - rank.get(b));
+    }
+    const all = misses && !nullglob ? [...matches, text] : matches;
     const multi = matches.length > 1 || !complete || (misses > 0 && (nullglob || unsure('nullglob')));
     return [SetOf(all, { ...extra, globs, ...(multi && { multi }), complete })];
   }
-  list(directory) {
+  // directories: a Set that receives the entries that are directories themselves, not links to one.
+  list(directory, directories) {
     this.tick();
     if (this.entries > this.limits.maxDirEntries) return [];
-    const names = readNames(directory, this.limits.maxDirEntries - this.entries + 1);
+    const names = readNames(directory, this.limits.maxDirEntries - this.entries + 1, directories);
     this.entries += names?.length ?? 0;
     return names;
   }
@@ -1678,12 +1705,12 @@ export function globMatches(pattern, name, options) {
 
 function isDirectory(target) { try { return fs.statSync(target).isDirectory(); } catch { return false; } }
 function exists(target) { try { fs.lstatSync(target); return true; } catch { return false; } }
-function readNames(directory, max) {
+function readNames(directory, max, directories) {
   let handle;
   try {
     handle = fs.opendirSync(directory);
     const names = [];
-    for (let entry = handle.readSync(); entry && names.length < max; entry = handle.readSync()) names.push(entry.name);
+    for (let entry = handle.readSync(); entry && names.length < max; entry = handle.readSync()) { names.push(entry.name); if (entry.isDirectory()) directories?.add(entry.name); }
     return names.sort();
   } catch { return null; } finally { try { handle?.closeSync(); } catch { /* already closed */ } }
 }

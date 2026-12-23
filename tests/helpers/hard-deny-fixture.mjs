@@ -49,7 +49,7 @@ const PROJECT_FILES = {
   'docs/x.md': 'x\n', 'config/app.json': '{}\n', 'tests/a.test.mjs': '\n', '.env.example': 'FOO=\n',
   '.gitignore': '.env\n.env.local\ncerts/\nlogs/\ndist/\nbuild/\nnode_modules/\nout/\n/l\n',
 };
-const UNTRACKED_FILES = { '.env': PLACEHOLDER, '.env.local': PLACEHOLDER, 'certs/server.key': PLACEHOLDER, 'logs/a.log': 'a\n', 'logs/b.log': 'b\n' };
+const UNTRACKED_FILES = { '.env': PLACEHOLDER, '.env.local': PLACEHOLDER, 'certs/server.key': PLACEHOLDER, 'certs/key.pem': PLACEHOLDER, 'logs/a.log': 'a\n', 'logs/b.log': 'b\n' };
 const DIRECTORIES = ['dist', 'build', 'node_modules', 'sub', 'mobile', '.review', 'out', 'packages/a'];
 const HOME_FILES = ['.ssh/id_ed25519', '.ssh/id_ed25519.pub', '.ssh/known_hosts', '.aws/config', '.aws/credentials', '.kube/config',
   '.docker/config.json', '.config/gh/hosts.yml', '.netrc', '.bashrc'];

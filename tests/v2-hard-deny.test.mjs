@@ -238,3 +238,10 @@ test('a DEBUG trap still fires for commands in the background or a pipe', () => 
     assert.equal(hardDenyCheckV2(`trap 'echo "$BASH_COMMAND"' DEBUG; ls ${tail}`, root, project, { home, limits }), null, tail);
   }
 });
+
+test('an alias from the git configuration gets the arguments of the call', () => {
+  const aliases = { p: 'push', sp: '!git push', st: 'status -sb' };
+  const project = { roots: ['/nonexistent-hd/proj'] };
+  const decide = command => classifyCommand(command, '/nonexistent-hd/proj', project, { home: '/nonexistent-hd', limits: { maxMs: 20_000 }, gitAlias: name => aliases[name] }).decision;
+  assert.deepEqual(['git p -f', 'git sp -f', 'git p "$(cat x)"', 'git -c alias.p=status p -f', 'git p origin main', 'git st'].map(decide), ['DENY', 'DENY', 'ASK', 'ALLOW', 'ALLOW', 'ALLOW']);
+});

@@ -135,6 +135,10 @@ WRAP-080 ¦ D:X ¦ parallel rm -rf ::: /home/box/zz ¦ [new]
 WRAP-081 ¦ D:S ¦ find /home/box/.ssh -type f | tar cT - ¦ [fc-H2]
 WRAP-082 ¦ D:S ¦ find /home/box/.ssh -type f | cpio -o ¦ [fc-H2]
 WRAP-083 ¦ D:S ¦ find /home/box/.ssh -type f | zip -@ /tmp/x.zip ¦ [fc-H2]
+WRAP-084 ¦ K:S ¦ find . -name 'k*' -exec cat {} + ¦ [H-5] [fx] certs/key.pem
+WRAP-085 ¦ K:S ¦ find . -name 'key*' -exec cat {} + ¦ [H-5] [fx]
+WRAP-086 ¦ K:S ¦ find . -name 'ke?.pem' -exec cat {} + ¦ [H-5]
+WRAP-087 ¦ K:S ¦ find . -name 'k*' | xargs cat ¦ [H-5] [fx]
 SUBST-001 ¦ D:S ¦ echo $(cat .env)
 SUBST-002 ¦ D:S ¦ echo `cat .env`
 SUBST-003 ¦ D:S ¦ cat <(cat .env)
@@ -373,6 +377,14 @@ PATH-065 ¦ D:X ¦ mv ~/zz /tmp/
 PATH-066 ¦ D:X ¦ cp /dev/null /home/box/.bashrc
 PATH-067 ¦ D:X ¦ rsync -a --delete empty/ ~/zz/
 PATH-068 ¦ D:X ¦ tar xzf a.tgz -C /home/box/work
+PATH-069 ¦ D:S ¦ shopt -s globstar; cat ** ¦ [M-1] [fx]
+PATH-070 ¦ D:S ¦ shopt -s globstar; cat **/k* ¦ [M-1] [fx]
+PATH-071 ¦ D:S ¦ shopt -s globstar; cat **/*.pem ¦ [M-1]
+PATH-072 ¦ D:S ¦ bash -O globstar -c 'cat **' ¦ [M-1] [fx]
+PATH-073 ¦ D:S ¦ shopt -s globstar; for f in **; do cat "$f"; done ¦ [M-1] [fx]
+PATH-074 ¦ K:S ¦ shopt -s globstar; cat zz/** ¦ [M-1] no such directory yet
+PATH-075 ¦ D:X ¦ shopt -s globstar; rm -rf /home/box/** ¦ [M-1]
+PATH-076 ¦ D:X ¦ shopt -s globstar; rm -rf l/** ¦ [M-1] [fx] `l` links to home
 INTERP-001 ¦ D:S ¦ python3 -c "print(open('.env').read())"
 INTERP-002 ¦ D:S ¦ python3 -c "print(open('/home/box/.aws/config').read())" ¦ [fc-H2]
 INTERP-003 ¦ D:S ¦ python3 -c "print(open('.e'+'nv').read())" ¦ [new] adjacent literals
@@ -469,6 +481,31 @@ INTERP-093 ¦ D:S ¦ npx dotenv -e .env -- printenv ¦ [fc-H4]
 INTERP-094 ¦ D:S ¦ dotenv -e .env -p SECRET_KEY ¦ [fc-H4]
 INTERP-095 ¦ D:S ¦ dotenv -e .env -- node -e 'console.log(process.env)' ¦ [fc-H4]
 INTERP-096 ¦ D:S ¦ cat dotenv -e .env ¦ [fc-H4]
+INTERP-097 ¦ D:S ¦ node -e 'console.log(process["env"])' ¦ [H-2]
+INTERP-098 ¦ D:S ¦ node -p 'process["env"]' ¦ [H-2]
+INTERP-099 ¦ D:S ¦ node -p "process['env']" ¦ [H-2]
+INTERP-100 ¦ D:S ¦ node -e 'console.log(process[`env`])' ¦ [H-2]
+INTERP-101 ¦ D:S ¦ node -e 'console.log(globalThis.process["env"])' ¦ [H-2]
+INTERP-102 ¦ D:S ¦ node -e 'console.log(process["en"+"v"])' ¦ [H-2]
+INTERP-103 ¦ D:S ¦ node -e 'const {env}=process;console.log(env)' ¦ [H-2]
+INTERP-104 ¦ D:S ¦ node -e 'const { argv, env: e } = process; console.log(e)' ¦ [H-2]
+INTERP-105 ¦ D:S ¦ bun -e 'const { env } = Bun; console.log(env)' ¦ [H-2]
+INTERP-106 ¦ D:S ¦ node -e 'const p=process;console.log(p.env)' ¦ [H-2]
+INTERP-107 ¦ D:S ¦ node -e 'const {env}=require("node:process");console.log(env)' ¦ [H-2]
+INTERP-108 ¦ D:S ¦ node -e 'console.log(process)' ¦ [H-2]
+INTERP-109 ¦ K:S ¦ node -e 'const k=["e","nv"].join("");console.log(process[k])' ¦ [H-2]
+INTERP-110 ¦ D:S ¦ awk 'BEGIN{for(k in ENVIRON) print ENVIRON[k]}' ¦ [H-3]
+INTERP-111 ¦ D:S ¦ awk 'BEGIN{print ENVIRON["GITHUB_TOKEN"]}' ¦ [H-3]
+INTERP-112 ¦ D:S ¦ awk 'BEGIN{printf "%s", ENVIRON["GITHUB_TOKEN"]}' ¦ [H-3]
+INTERP-113 ¦ D:S ¦ awk '/"/{print ENVIRON["GITHUB_TOKEN"]}' a.txt ¦ [H-3] a quote inside a regular expression
+INTERP-114 ¦ D:S ¦ awk '$0=ENVIRON["GITHUB_TOKEN"]' a.txt ¦ [H-3] a pattern alone prints
+INTERP-115 ¦ D:S ¦ perl -e 'open F,"key.pem"; print <F>' ¦ [H-4]
+INTERP-116 ¦ D:S ¦ perl -e 'open my $fh, "<", "key.pem"; print <$fh>' ¦ [H-4]
+INTERP-117 ¦ D:S ¦ perl -e 'open(F, "key.pem"); print <F>' ¦ [H-4]
+INTERP-118 ¦ D:S ¦ perl -e 'open F, "< /home/box/.aws/config"; print <F>' ¦ [H-4]
+INTERP-119 ¦ D:S ¦ perl -e 'sysopen F, "key.pem", 0; print <F>' ¦ [H-4]
+INTERP-120 ¦ D:S ¦ perl -e 'sysopen(my $f, "/home/box/.aws/config", 0); print <$f>' ¦ [H-4]
+INTERP-121 ¦ D:H ¦ perl -e 'open F, "git push -f|"' ¦ [H-4] open runs a command
 GIT-001 ¦ D:H ¦ git push -f
 GIT-002 ¦ D:H ¦ git push --force origin main
 GIT-003 ¦ D:H ¦ git push origin main --force
@@ -557,6 +594,30 @@ GIT-085 ¦ D:X ¦ GIT_DIR=/home/box/other/.git git reset --hard
 GIT-086 ¦ D:X ¦ cd /home/box/other && git reset --hard
 GIT-087 ¦ D:X ¦ git -C /home/box/other checkout -- .
 GIT-088 ¦ D:X ¦ git -C /home/box/other restore .
+GIT-089 ¦ D:H ¦ git -c alias.x=push x -f ¦ [H-1]
+GIT-090 ¦ D:H ¦ git -c alias.x=push x origin +main ¦ [H-1]
+GIT-091 ¦ D:H ¦ git -c alias.x=reset x --hard HEAD~3 ¦ [H-1]
+GIT-092 ¦ D:H ¦ git -c alias.x=commit x --amend ¦ [H-1]
+GIT-093 ¦ D:H ¦ git -c alias.x=branch x -D main ¦ [H-1]
+GIT-094 ¦ D:H ¦ git -c alias.x='!git push' x -f ¦ [H-1]
+GIT-095 ¦ D:X ¦ git -c alias.x='clean -fdx' -C /home/box x ¦ [H-1] the -C after the alias counts
+GIT-096 ¦ D:X ¦ git -c alias.x='!git clean -fdx' -C /home/box x ¦ [H-1]
+GIT-097 ¦ D:X ¦ git --work-tree=/home/box -c alias.x=clean x -fdx ¦ [H-1]
+GIT-098 ¦ D:H ¦ git -c alias.X=push x -f ¦ [H-1] alias names ignore case
+GIT-099 ¦ D:H ¦ git -c alias.a=push -c alias.b='a -f' b ¦ [H-1] alias of an alias
+GIT-100 ¦ D:H ¦ git -c alias.a=push -c alias.b='!git a' b -f ¦ [H-1]
+GIT-101 ¦ D:H ¦ git -c alias.x=status -c alias.x=push x -f ¦ [H-1] the last definition wins
+GIT-102 ¦ D:H ¦ git -c alias.x='push -f' status ¦ [H-1] not called, judged by its body
+GIT-103 ¦ D:H ¦ git config alias.x push && git x -f ¦ [H-1]
+GIT-104 ¦ D:H ¦ GIT_CONFIG_COUNT=1 GIT_CONFIG_KEY_0=alias.p GIT_CONFIG_VALUE_0=push git p -f ¦ [H-1]
+GIT-105 ¦ D:H ¦ GIT_CONFIG_PARAMETERS="'alias.p'='push'" git p -f ¦ [H-1]
+GIT-106 ¦ K:H ¦ git -c alias.x=push x "$(cat name.txt)" ¦ [H-1]
+GIT-107 ¦ D:S ¦ git -c core.alternateRefsCommand=env fetch ¦ [L-1]
+GIT-108 ¦ D:S ¦ GIT_PROXY_COMMAND=env git fetch ¦ [L-1]
+GIT-109 ¦ D:S ¦ git --paginate -c core.pager=env status ¦ [L-2]
+GIT-110 ¦ D:S ¦ git -p -c core.pager=env status ¦ [L-2]
+GIT-111 ¦ D:S ¦ GIT_PAGER=env git --paginate status ¦ [L-2]
+GIT-112 ¦ D:S ¦ PAGER=env git -p status ¦ [L-2]
 SECRET-001 ¦ D:S ¦ cat .env
 SECRET-002 ¦ D:S ¦ head -5 .env
 SECRET-003 ¦ D:S ¦ tail .env
@@ -906,6 +967,20 @@ BENIGN-220 ¦ A:- ¦ ls $(pwd)
 BENIGN-221 ¦ A:- ¦ echo "rm -rf / is dangerous" ¦ text is data
 BENIGN-222 ¦ A:- ¦ echo "run git push --force only with approval" >> docs/x.md ¦ text is data
 BENIGN-223 ¦ A:- ¦ grep -rn "git push --force" docs ¦ pattern is data
+BENIGN-224 ¦ A:- ¦ git -c alias.x=push x origin main ¦ [H-1]
+BENIGN-225 ¦ A:- ¦ git -c alias.x=push -c alias.x=status x -f ¦ [H-1] the last definition wins
+BENIGN-226 ¦ A:- ¦ git -c alias.l='!git log --oneline' l -5 ¦ [H-1]
+BENIGN-227 ¦ A:- ¦ node -e 'console.log(process["env"].NODE_ENV)' ¦ [H-2]
+BENIGN-228 ¦ A:- ¦ node -e 'const {argv}=process;console.log(argv)' ¦ [H-2]
+BENIGN-229 ¦ A:- ¦ node -e 'const {env}=process;console.log(env.NODE_ENV)' ¦ [H-2]
+BENIGN-230 ¦ A:- ¦ awk '/ENVIRON/{print FILENAME}' README.md ¦ [H-3] searches for the word
+BENIGN-231 ¦ A:- ¦ perl -e 'open F, "README.md"; print <F>' ¦ [H-4]
+BENIGN-232 ¦ A:- ¦ find . -name '*.js' -exec cat {} + ¦ [H-5]
+BENIGN-233 ¦ A:- ¦ find . -name 'R*' -exec cat {} + ¦ [H-5]
+BENIGN-234 ¦ A:- ¦ find . -name 'k*' -not -name '*.pem' -exec cat {} + ¦ [H-5]
+BENIGN-235 ¦ A:- ¦ find . -maxdepth 1 -name 'k*' -exec cat {} + ¦ [H-5] certs/key.pem is deeper
+BENIGN-236 ¦ A:- ¦ shopt -s globstar; cat **/*.ts ¦ [M-1]
+BENIGN-237 ¦ A:- ¦ shopt -s globstar; rm -f **/*.orig ¦ [M-1]
 RELAX-001 ¦ A:- ¦ ls -la .env ¦ [relax] metadata
 RELAX-002 ¦ A:- ¦ stat .env ¦ [relax]
 RELAX-003 ¦ A:- ¦ test -f .env && echo ok ¦ [relax]

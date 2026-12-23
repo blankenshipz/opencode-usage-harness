@@ -43,6 +43,7 @@ class Classifier {
     this.links = new Map();
     this.censusCache = new Map();
     this.aliases = 0;
+    this.gitAliases = new Map(); // set with `git config` earlier in this command
   }
   tick() { if (performance.now() > this.deadline) throw new Budget('time budget exceeded'); }
   add(decision, rule, reason, detail) {
@@ -105,7 +106,7 @@ class Classifier {
 
   record(record, result, state) {
     this.tick();
-    const call = { argv: record.argv, record, result, state, cwd: record.cwd, stdin: record.stdin, assigns: new Map(record.assigns.map(a => [a.name, a.value])), remote: Boolean(state.remote), container: Boolean(state.container),
+    const call = { argv: record.argv, record, result, state, cwd: record.cwd, stdin: record.stdin, assigns: new Map(record.assigns.map(a => [a.name, a.value])), gitAliases: state.gitAliases ?? new Map(), remote: Boolean(state.remote), container: Boolean(state.container),
       options: record.env.options, depth: state.depth, peeled: 0, top: state.depth === 0 && !state.remote && !record.context.via && !record.context.trap };
     this.redirects(record, call);
     for (const { name, value } of record.assigns) this.carrier(name, value, call);
@@ -183,7 +184,7 @@ class Classifier {
     for (const [name, value] of call.assigns) vars.set(name, { value, items: null, array: false });
     const inherited = call.assigns.get('SHELLOPTS') ?? call.record.env.vars.get('SHELLOPTS')?.value;
     const traced = inherited ? (textOf(inherited)?.split(':') ?? ['?']) : [];
-    return { depth: call.depth + 1, cwd: call.cwd, vars, options: [...options, ...traced], stdin: call.stdin, container: call.container };
+    return { depth: call.depth + 1, cwd: call.cwd, vars, options: [...options, ...traced], stdin: call.stdin, container: call.container, gitAliases: call.gitAliases };
   }
 
   named(name, args, call, full) {
@@ -387,10 +388,15 @@ class Classifier {
       if (!root) { this.ask(`${what} reads files from a list it could not resolve`, 'S3'); continue; }
       if (this.isSecret(root.text, root.p, call)) { this.deny('secret', `${what} reads files below the credential directory ${JSON.stringify(root.text)}`, 'S3'); continue; }
       const above = aboveCredentials(root.p, this.home, { links: this.links });
-      if (names && !names.some(n => canMatchSecret(n.pattern, { nocase: n.nocase, credentialDir: above }))) continue;
       if (above && !names) { this.deny('secret', `${what} reads every file below ${JSON.stringify(root.text)}, which holds credential directories`, 'S3'); continue; }
-      const accept = names ? file => names.some(n => globMatches(n.pattern, file, { dots: true, nocase: n.nocase })) : undefined;
-      if (above || this.census(root.p, { accept }) !== 'no') this.ask(`${what} reads a list of files that may include secret files below ${JSON.stringify(root.text)}`, 'S3');
+      const { notNames = [], maxDepth } = listing;
+      const matches = (list, file) => list.some(n => globMatches(n.pattern, file, { dots: true, nocase: n.nocase }));
+      const accept = names || notNames.length ? file => (!names || matches(names, file)) && !matches(notNames, file) : undefined;
+      // What is on disk decides. The known secret names stand in for a tree that is missing or too
+      // large to walk, and for the credential directories below home.
+      const found = this.census(root.p, { accept, ...(Number.isInteger(maxDepth) && { maxDepth }) });
+      const possible = !names || names.some(n => canMatchSecret(n.pattern, { nocase: n.nocase, credentialDir: above }));
+      if (found === 'yes' || (possible && (above || found !== 'no'))) this.ask(`${what} reads a list of files that may include secret files below ${JSON.stringify(root.text)}`, 'S3');
     }
   }
   writeListing(listing, call, options) {
@@ -482,14 +488,16 @@ class Classifier {
     const [glob, more] = value.globs ?? [];
     if (value.kind !== 'set' || !glob?.directoryKnown || more || glob.matched < value.values.length) return null;
     const dir = text => text.slice(0, text.lastIndexOf('/') + 1);
+    // Bash follows no symlink below `**`, so what it matches is below the part before it.
+    if (glob.globstar) return /^[^*?[]*\*\*(\/[^*?[/]*[*?[][^/]*)?$/.test(glob.pattern) ? glob.pattern : null;
     return !/[*?[]/.test(dir(glob.pattern)) && value.values.every(text => dir(text) === dir(glob.pattern) && glob.matches(baseName(text))) ? glob.pattern : null;
   }
   // `rm -rf */zz` without a match today can still go through a directory that links elsewhere.
   globDirectories(value, call, what) {
-    for (const { pattern, matched } of value.globs ?? []) {
+    for (const { pattern, matched, globstar } of value.globs ?? []) {
       const parts = pattern.split('/');
       const at = parts.findIndex(part => /[*?[]/.test(part));
-      if (matched || at === parts.length - 1) continue;
+      if (matched || at === parts.length - 1 || (globstar && parts[at] === '**')) continue;
       for (const base of this.paths(parts.slice(0, at).join('/') + (at ? '/' : ''), call)) {
         let names = [];
         try { names = fs.readdirSync(base).slice(0, 2000); } catch { continue; }
@@ -547,7 +555,9 @@ class Classifier {
     if (value.globs?.length && !far) this.readGlobs(value, call, { tree, what });
     if (isExact(value)) return;
     if (value.suffix && this.isSecret(`x${value.suffix}`, null, call)) { this.deny('secret', `${what} reads a secret file (…${value.suffix})`, 'S1'); return; }
-    if (value.plain || (!knownValues(value).length && this.pattern(value) !== null)) return;
+    const unlisted = this.pattern(value);
+    const aside = value.hint?.globstar && unlisted !== null && canMatchSecret(baseName(unlisted)); // `**`: every file below
+    if (value.plain || (!knownValues(value).length && unlisted !== null && !aside)) return;
     const cut = this.cutGlob(value);
     if (cut !== null && !canMatchSecret(baseName(cut))) return;
     if (value.kind === 'prefix' && value.prefix.startsWith('-')) return;
@@ -592,7 +602,7 @@ class Classifier {
   }
   census(target, options = {}) {
     this.tick();
-    const key = options.accept ? null : `${target}\0${(options.exclude ?? []).join('\0')}`;
+    const key = options.accept || options.maxDepth ? null : `${target}\0${(options.exclude ?? []).join('\0')}`;
     if (key && this.censusCache.has(key)) return this.censusCache.get(key);
     const maxMs = Math.max(1, Math.min(this.limits.censusMs ?? 50, this.deadline - performance.now()));
     const found = census(resolvePhysical(target, { links: this.links }), { ...options, limits: { maxEntries: 20_000, maxMs } });
@@ -797,7 +807,7 @@ class Classifier {
     if (name === 'GIT_CONFIG_PARAMETERS') {
       const text = textOf(value);
       if (text === null) { this.ask('GIT_CONFIG_PARAMETERS is only known at run time', 'O1'); return; }
-      for (const [, item] of text.matchAll(/'([^']*)'/g)) this.gitConfig(item.split('=')[0], Lit(item.slice(item.indexOf('=') + 1)), call);
+      for (const [key, setting] of configParameters(text)) this.gitConfig(key, Lit(setting), call);
       return;
     }
     const index = /^GIT_CONFIG_KEY_(\d+)$/.exec(name)?.[1];
@@ -812,7 +822,7 @@ class Classifier {
     const off = /^(false|no|off|0|)$/i.test(text ?? '-');
     if (/^alias\./i.test(key)) {
       if (text === null) { this.ask(`git alias ${key} is only known at run time`, 'O1'); return; }
-      this.text(Lit(text.startsWith('!') ? text.slice(1) : `git ${text}`), this.childState(call));
+      this.gitAlias(text, [], call);
       return;
     }
     if (/^remote\..*\.mirror$/i.test(key) && !off) this.deny('history', `git setting ${key} turns pushes into mirror pushes`, 'H1');
@@ -829,6 +839,37 @@ class Classifier {
 
   // --- git ---
 
+  /** Run a git alias as git does: its words, or its shell command, followed by the given arguments. */
+  gitAlias(body, args, call) {
+    if ((this.aliases += 1) > 40) { this.ask('too many git aliases to follow', 'depth'); return; }
+    if (!body.startsWith('!')) {
+      const words = aliasWords(body);
+      if (!words) { this.ask('a git alias could not be parsed', 'O1'); return; }
+      this.command({ ...this.child(call), top: false, argv: [Lit('git'), ...words.map(word => Lit(word)), ...args] });
+      return;
+    }
+    // A shell alias starts at the top of the work tree and gets the arguments as "$@".
+    const cwd = isExact(call.cwd) && !call.remote && !call.container ? SetOf(knownValues(call.cwd).map(dir => this.gitInfo(dir)?.toplevel ?? dir)) : call.cwd;
+    const state = this.childState({ ...call, cwd });
+    if (!args.length) { this.text(Lit(body.slice(1)), state); return; }
+    const vars = new Map(state.vars ?? []);
+    vars.set('@', { value: Unknown(), items: args, array: true });
+    this.text(Lit(`${body.slice(1)} "$@"`), { ...state, vars });
+  }
+  /** Aliases that reach git through GIT_CONFIG_* variables. */
+  environmentAliases(call) {
+    const found = new Map(call.gitAliases);
+    const variable = name => call.assigns.get(name) ?? call.record.env.vars.get(name)?.value;
+    const add = (key, value) => { const name = aliasName(key); if (name && value) for (const text of knownValues(value)) found.set(name, text); };
+    for (const name of new Set([...call.record.env.vars.keys(), ...call.assigns.keys()])) {
+      const index = /^GIT_CONFIG_KEY_(\d+)$/.exec(name)?.[1];
+      if (index !== undefined) for (const key of knownValues(variable(name))) add(key, variable(`GIT_CONFIG_VALUE_${index}`));
+    }
+    const parameters = variable('GIT_CONFIG_PARAMETERS');
+    if (parameters) for (const text of knownValues(parameters)) for (const [key, value] of configParameters(text)) add(key, Lit(value));
+    return found;
+  }
+
   refspec(value, verb) {
     for (const text of knownValues(value)) {
       if (verb === 'push' && (text.startsWith('+') || /^:./.test(text))) this.deny('history', `git push refspec ${JSON.stringify(text)} forces or deletes a remote ref`, 'H1');
@@ -842,6 +883,7 @@ class Classifier {
     // Refspecs with an unmatched `*` reach git as written.
     const args = given.map(value => (this.pattern(value) !== null && !value.suffix ? Lit(value.hint.glob, { taint: value.taint, globs: value.globs }) : value));
     let i = 0;
+    const inline = new Map(); // -c alias.<name>=<body>: judged below, with the arguments it is given
     let { cwd } = call;
     let workTree = call.assigns.get('GIT_WORK_TREE') ?? call.record.env.vars.get('GIT_WORK_TREE')?.value;
     let gitDir = call.assigns.get('GIT_DIR') ?? call.record.env.vars.get('GIT_DIR')?.value;
@@ -854,17 +896,34 @@ class Classifier {
         i += 1;
         const setting = args[i] ?? Unknown();
         const key = /^([^=]+)=/.exec(textOf(setting) ?? setting.prefix ?? '')?.[1];
-        if (key) this.gitConfig(key, afterLead(setting, /^[^=]+=/) ?? Lit(''), call);
+        const body = key && aliasName(key) ? textOf(afterLead(setting, /^[^=]+=/) ?? Lit('')) : null;
+        if (body !== null) inline.set(aliasName(key), body);
+        else if (key) this.gitConfig(key, afterLead(setting, /^[^=]+=/) ?? Lit(''), call);
         else if (!isExact(setting)) this.ask('git -c has a setting it could not resolve', 'O1');
       } else if (option === '--work-tree') workTree = attached ?? args[i += 1] ?? Unknown();
       else if (option === '--git-dir') gitDir = attached ?? args[i += 1] ?? Unknown();
       else if (option === '--config-env' || option === '--exec-path') { if (attached || option === '--config-env') this.ask(`git ${option} changes what git runs`, 'O1'); if (!attached && option === '--config-env') i += 1; } else if (option === '--namespace' && !attached) i += 1;
     }
     const verb = args[i];
+    const names = verb ? knownValues(verb).map(name => name.toLowerCase()) : [];
+    // An alias this command does not call is judged by its own text, like `git config alias.x`.
+    for (const [name, body] of inline) if (!names.includes(name)) this.gitAlias(body, [], call);
     if (!verb) return;
     if (!isExact(verb) || verb.multi) { this.ask(`the git subcommand ${show(verb)} is only known at run time`, 'O2'); return; }
-    const inRepo = { ...call, cwd };
-    for (const name of knownValues(verb)) this.gitVerb(name, args.slice(i + 1), inRepo, { workTree, gitDir });
+    const aliases = new Map([...this.environmentAliases(call), ...inline]);
+    const inRepo = { ...call, cwd, gitAliases: aliases };
+    for (const name of knownValues(verb)) {
+      const body = aliases.get(name.toLowerCase()) ?? this.gitAliases.get(name.toLowerCase());
+      if (body !== undefined) {
+        // git hands --work-tree and --git-dir on to the alias in the environment.
+        const assigns = new Map(call.assigns);
+        if (workTree) assigns.set('GIT_WORK_TREE', workTree);
+        if (gitDir) assigns.set('GIT_DIR', gitDir);
+        this.gitAlias(body, args.slice(i + 1), { ...inRepo, assigns });
+      }
+      // git ignores an alias with the name of a built-in command.
+      if (body === undefined || GIT_VERBS.has(name) || GIT_JUDGED.has(name)) this.gitVerb(name, args.slice(i + 1), inRepo, { workTree, gitDir });
+    }
   }
   gitVerb(verb, args, call, where) {
     const text = args.map(textOf);
@@ -954,7 +1013,11 @@ class Classifier {
         if (hasOpt(parsed, '--get', '--get-all', '--get-regexp', '-l', '--list', '--unset', '--unset-all', '--show-origin')) return;
         const operands = /^(set|get|list|unset)$/.test(textOf(parsed.operands[0]) ?? '') ? textOf(parsed.operands[0]) === 'set' ? parsed.operands.slice(1) : [] : parsed.operands;
         if (operands.length < 2) return;
-        if (textOf(operands[0]) === null) this.ask('git config sets a key it could not resolve', 'O1'); else this.gitConfig(textOf(operands[0]), operands[1], call);
+        if (textOf(operands[0]) === null) this.ask('git config sets a key it could not resolve', 'O1'); else {
+          const name = aliasName(textOf(operands[0]));
+          if (name && textOf(operands[1]) !== null) this.gitAliases.set(name, textOf(operands[1]));
+          this.gitConfig(textOf(operands[0]), operands[1], call);
+        }
         return;
       }
       case 'credential': case 'credential-store': case 'credential-cache': if (text.some(arg => /^(fill|get)$/.test(arg ?? ''))) this.dump('git credential prints stored credentials', call); return;
@@ -978,7 +1041,7 @@ class Classifier {
       case 'status': case 'check-ignore': case 'check-attr': case 'ls-files': return;
       default: {
         const alias = !GIT_VERBS.has(verb) && /^[A-Za-z0-9][\w.-]*$/.test(verb) && isExact(call.cwd) ? this.opts.gitAlias?.(verb, knownValues(call.cwd)[0]) : undefined;
-        if (alias && this.aliases++ < 20) { this.gitConfig(`alias.${verb}`, Lit(alias.startsWith('!') ? alias : [alias, ...args.filter(value => value.kind === 'lit').map(value => quote(value.value))].join(' ')), call); return; }
+        if (alias) { this.gitAlias(alias, args, call); return; }
         this.secretArguments('git', args, call);
       }
     }
@@ -1083,13 +1146,14 @@ class Classifier {
     const run = program => {
       const found = analyzeAwk(program);
       this.provenOnly(() => { for (const command of found.commands) this.text(Lit(command), this.childState(call)); });
+      if (found.environment) this.dump('awk prints environment variables', call);
       if (found.dynamic) this.ask('an awk program runs or reads something it computes', 'O3');
       for (const text of found.reads) this.read(Lit(text), call, { sink: true, what: 'awk getline' });
       for (const { text, exact } of found.writes) this.write(exact ? Lit(text) : Prefix(text), call, { mode: 'overwrite', what: 'awk output' });
     };
     for (const value of programs) {
       for (const program of knownValues(value)) run(program);
-      if (!isExact(value) && (value.kind === 'unknown' ? !value.suffix : /system|getline|\|/.test(value.prefix ?? ''))) this.ask('the awk program is only known at run time', 'O1');
+      if (!isExact(value) && (value.kind === 'unknown' ? !value.suffix : /system|getline|ENVIRON|\|/.test(value.prefix ?? ''))) this.ask('the awk program is only known at run time', 'O1');
     }
     for (const value of files) { if (/^(-|\/dev\/stdin)$/.test(textOf(value) ?? '')) this.piped(call, 'awk runs its input', run); else this.read(value, call, { sink: true, what: 'awk' }); }
     for (const value of operands) {
@@ -1130,7 +1194,7 @@ class Classifier {
       [script] = rest;
       if (!script && /^(bun|deno|php|osascript|tclsh|irb|Rscript)$/.test(family) && args.length) return;
     }
-    const run = code => this.code(code, call, { printsResult, rest, envFile });
+    const run = code => this.code(code, call, { printsResult, rest, envFile, js: /^(node|bun|deno)/.test(family) });
     if (codes.length) {
       const text = joinLines(codes);
       if (text !== null) run(text);
@@ -1150,9 +1214,9 @@ class Classifier {
     }
   }
   /** O3: inline interpreter code. */
-  code(code, call, { printsResult = false, rest = [], envFile = false } = {}) {
+  code(code, call, { printsResult = false, rest = [], envFile = false, js = true } = {}) {
     this.tick();
-    const found = analyzeCode(code, { printsResult });
+    const found = analyzeCode(code, { printsResult, js });
     if (envFile) this.deny('secret', 'inline code runs with a secret env file loaded', 'S5');
     if (found.environment) this.deny('secret', 'inline code prints the environment or a secret variable', 'S4');
     const state = () => this.childState(call);
@@ -1161,13 +1225,13 @@ class Classifier {
       this.provenOnly(() => {
         for (const text of new Set(found.literals)) if (/\s/.test(text) || /^(env|printenv)$/.test(text)) this.text(Lit(text), state());
         for (const list of found.lists) this.command({ ...this.child(call), argv: list.map(word => Lit(word)) });
-        if (found.literals.length < 40) this.command({ ...this.child(call), argv: found.literals.filter(word => !/^(child_process|node:child_process|subprocess|os|inherit|utf-?8)$/.test(word)).map(word => Lit(word)) });
+        if (found.literals.length < 40) this.command({ ...this.child(call), argv: found.literals.filter(word => !/^(child_process|node:child_process|subprocess|os|inherit|utf-?8|[-|]+)$/.test(word)).map(word => Lit(word)) });
       });
       if (found.dynamicCommand || !found.literals.length) this.ask('inline code runs a command it computes', 'O3');
     }
     if (found.dynamic) this.ask('inline code evaluates or decodes a program at run time', 'O3');
     if (found.reads || found.executes) {
-      for (const text of new Set(found.literals)) if (!/\s/.test(text) && !isUrl(text) && (this.isSecret(text, null, call) || (/[/.~]/.test(text) && this.paths(text, call).some(p => this.isSecret(text, p, call))))) this.deny('secret', `inline code reads the secret path ${JSON.stringify(text)}`, 'S1');
+      for (const text of new Set(found.literals.map(literal => literal.replace(/^\s*\+?[<>]{1,2}\s*/, '')))) if (!/\s/.test(text) && !isUrl(text) && (this.isSecret(text, null, call) || (/[/.~]/.test(text) && this.paths(text, call).some(p => this.isSecret(text, p, call))))) this.deny('secret', `inline code reads the secret path ${JSON.stringify(text)}`, 'S1');
     }
     if (found.reads && /argv|ARGV/.test(code)) for (const value of rest) this.read(value, call, { sink: true, what: 'inline code' });
     if (found.changes) {
@@ -1180,6 +1244,32 @@ class Classifier {
 
 const GIT_VERBS = new Set(('add am annotate apply blame bundle cat-file cherry cherry-pick clone column count-objects describe diff diff-files diff-index diff-tree fast-export fast-import for-each-ref format-patch fsck hash-object help hook init instaweb interpret-trailers lfs log ls-remote ls-tree '
   + 'maintenance merge merge-base merge-file merge-tree mv name-rev notes pack-refs range-diff read-tree repack request-pull rerere rev-list rev-parse revert send-email shortlog show show-branch show-ref sparse-checkout stripspace symbolic-ref unpack-objects update-index var verify-commit verify-tag version whatchanged write-tree').split(' '));
+// The commands gitVerb() judges by name; with GIT_VERBS, the built-in commands an alias cannot replace.
+const GIT_JUDGED = new Set(('push send-pack pull fetch rebase filter-branch filter-repo prune replace update-ref commit reset branch checkout switch tag reflog gc stash clean restore rm worktree remote config '
+  + 'credential credential-store credential-cache submodule bisect difftool mergetool archive grep status check-ignore check-attr ls-files').split(' '));
+/** The name an `alias.<name>` or `alias.<name>.command` key defines, or undefined. Names ignore case. */
+const aliasName = key => /^alias\.(.+?)(?:\.command)?$/i.exec(key)?.[1].toLowerCase();
+/** GIT_CONFIG_PARAMETERS: 'key=value' or 'key'='value' items -> [[key, value]]. */
+const configParameters = text => [...text.matchAll(/'([^']*)'(?:='([^']*)')?/g)].map(([, item, value]) => {
+  const at = item.indexOf('=');
+  return value !== undefined ? [item, value] : at < 0 ? [item, ''] : [item.slice(0, at), item.slice(at + 1)];
+});
+/** Split an alias body the way git does (quotes and backslashes only), or null when a quote is open. */
+function aliasWords(body) {
+  const words = [];
+  let word = null;
+  let open = '';
+  for (let i = 0; i < body.length; i += 1) {
+    const c = body[i];
+    if (!open && /\s/.test(c)) { if (word !== null) words.push(word); word = null; continue; }
+    word ??= '';
+    if (!open && /['"]/.test(c)) open = c;
+    else if (c === open) open = '';
+    else if (c === '\\' && open !== "'") { i += 1; if (i >= body.length) return null; word += body[i]; } else word += c;
+  }
+  if (open) return null;
+  return word === null ? words : [...words, word];
+}
 /** Several -e scripts as one text, or null when one of them is not known. */
 function joinLines(values) { return values.every(value => value.kind === 'lit') ? values.map(value => value.value).join('\n') : null; }
 function cutHost(value) {
