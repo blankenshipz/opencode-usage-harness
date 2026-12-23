@@ -3,6 +3,7 @@ import test, { beforeEach } from 'node:test';
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import path from 'node:path';
+import { spawn } from 'node:child_process';
 
 const { windowBurn, windowKey, resetBurnSamples } = await import('../plugins/v2/burn-pacing.mjs');
 const { quotaPace } = await import('../plugins/v2/dispatch-routing.mjs');
@@ -129,6 +130,48 @@ test('a window written by another process after load survives the next save', as
   assert.equal(entries.length, 2);
   assert.deepEqual(entries.find(e => e.key === foreign.key), foreign);
   assert.equal(entries.find(e => e.key !== foreign.key).list.length, 2);
+});
+
+test('a save makes the directory private and removes only stale temporary files of this store', async () => {
+  fs.mkdirSync(directory, { recursive: true });
+  fs.chmodSync(directory, 0o755);
+  const temp = (pid, base = 'samples.json') => `.${base}.${pid}.${crypto.randomUUID()}.tmp`;
+  const stale = temp(1), fresh = temp(2), foreign = temp(3, 'samplesXjson'), old = new Date(Date.now() - 11 * MIN);
+  for (const name of [stale, fresh, foreign]) fs.writeFileSync(path.join(directory, name), '');
+  for (const name of [stale, foreign]) fs.utimesSync(path.join(directory, name), old, old);
+  windowBurn('anthropic', weekly(40), t0); await flush();
+  assert.equal(fs.statSync(directory).mode & 0o777, 0o700);
+  assert.deepEqual(fs.readdirSync(directory).sort(), [fresh, foreign, 'samples.json'].sort());
+});
+
+test('equal-label windows told apart by their reset stay separate across a restart', async () => {
+  const later = used => weekly(used, { resets_at: new Date(resets + 2 * H).toISOString() });
+  windowBurn('anthropic', weekly(40), t0); windowBurn('anthropic', later(10), t0);
+  windowBurn('anthropic', weekly(42), t0 + 40 * MIN); windowBurn('anthropic', later(10), t0 + 40 * MIN); await flush();
+  assert.equal(saved().entries.length, 2);
+  restart();
+  assert.equal(windowBurn('anthropic', later(10), t0 + 42 * MIN).ratePerHour, 0);
+  assert.equal(windowBurn('anthropic', weekly(42), t0 + 42 * MIN).ahead, true);
+  await flush();
+  assert.deepEqual(saved().entries.map(e => [e.resets, e.list.map(s => s.used)]).sort((a, b) => a[0] - b[0]),
+    [[resets, [40, 42, 42]], [resets + 2 * H, [10, 10, 10]]]);
+});
+
+test('two processes saving the same file leave one valid file and no temporary file', async () => {
+  const code = `
+    const { writeBurnSamples } = await import(process.argv[1]);
+    const list = [{ at: ${t0}, used: 40 }];
+    for (let i = 0; i < 50; i++) writeBurnSamples(process.argv[2], [{ key: process.argv[3], resets: ${resets}, list }]);`;
+  const store = new URL('../plugins/v2/burn-sample-store.mjs', import.meta.url).href;
+  const statuses = await Promise.all(['a', 'b'].map(key => new Promise((resolve, reject) => {
+    const child = spawn(process.execPath, ['--input-type=module', '-e', code, store, file, key], { stdio: ['ignore', 'ignore', 'inherit'] });
+    child.once('error', reject); child.once('close', resolve);
+  })));
+  assert.deepEqual(statuses, [0, 0]);
+  const entries = readBurnSamples(file, t0);
+  assert.equal(entries.length, 1);
+  assert.ok(['a', 'b'].includes(entries[0].key));
+  assert.deepEqual(fs.readdirSync(directory), ['samples.json']);
 });
 
 // 40 -> 42 over 40 minutes, saved; then a restart unless told otherwise.

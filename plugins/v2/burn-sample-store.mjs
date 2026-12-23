@@ -7,7 +7,7 @@ import path from 'node:path';
 import crypto from 'node:crypto';
 
 export const TRAIL_MS = 3 * 3600_000, MAX_WINDOWS = 64, MAX_SAMPLES = 96;
-const VERSION = 1, MAX_BYTES = 512 * 1024, MAX_KEY_LENGTH = 512, MAX_FUTURE_MS = 5000;
+const VERSION = 1, MAX_BYTES = 512 * 1024, MAX_KEY_LENGTH = 512, MAX_FUTURE_MS = 5000, STALE_TEMP_MS = 10 * 60_000;
 
 const ownedByUs = stat => typeof process.getuid !== 'function' || stat.uid === process.getuid();
 const lastAt = entry => entry.list.at(-1).at;
@@ -52,6 +52,16 @@ export function readBurnSamples(file, now = Date.now()) {
   finally { if (fd !== undefined) try { fs.closeSync(fd); } catch { /* best effort */ } }
 }
 
+// Removes temporary files a crashed writer left behind. The age limit spares another writer's live one.
+function removeStaleTemps(directory, base) {
+  const pattern = new RegExp(`^\\.${base.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}\\.\\d+\\.[0-9a-f-]{36}\\.tmp$`);
+  for (const name of fs.readdirSync(directory)) {
+    if (!pattern.test(name)) continue;
+    const target = path.join(directory, name);
+    try { if (fs.lstatSync(target).mtimeMs < Date.now() - STALE_TEMP_MS) fs.unlinkSync(target); } catch { /* best effort */ }
+  }
+}
+
 export function writeBurnSamples(file, entries) {
   let temporary;
   try {
@@ -59,6 +69,7 @@ export function writeBurnSamples(file, entries) {
     fs.mkdirSync(directory, { recursive: true, mode: 0o700 });
     const stat = fs.lstatSync(directory);
     if (!stat.isDirectory() || !ownedByUs(stat)) return;
+    if (stat.mode & 0o077) fs.chmodSync(directory, 0o700);
     const name = path.join(directory, `.${path.basename(file)}.${process.pid}.${crypto.randomUUID()}.tmp`);
     const fd = fs.openSync(name, 'wx', 0o600);
     temporary = name;
@@ -66,6 +77,7 @@ export function writeBurnSamples(file, entries) {
     finally { fs.closeSync(fd); }
     fs.renameSync(name, file); // replaces a symlink itself, never its target
     temporary = undefined;
+    removeStaleTemps(directory, path.basename(file));
   } catch { /* best effort */ }
   finally { if (temporary) try { fs.unlinkSync(temporary); } catch { /* best effort */ } }
 }
