@@ -2,25 +2,62 @@ import './setup-isolation.mjs';
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { mkdtempSync, rmSync, writeFileSync } from 'node:fs';
-import { spawnSync } from 'node:child_process';
+import { spawn, spawnSync } from 'node:child_process';
 import os from 'node:os';
 import path from 'node:path';
 import { recordCompletion, deduplicateCompletionRecords, readCompletionLedger } from '../plugins/v2/completion-ledger.mjs';
 
+// Generous budget: machine load can slow these cases down but not fail them.
+const timeout = 120_000;
 const row = (session_id, message_id) => ({ session_id, message_id, model: 'gpt-6-sol' });
 
 test('completion ledger deduplicates concurrent writers and retries after a failed attempt', async () => {
   const directory = mkdtempSync(path.join(os.tmpdir(), 'completion-ledger-'));
   try {
     const database = path.join(directory, 'completions.sqlite3');
-    const results = await Promise.all(Array.from({ length: 4 }, () => recordCompletion({ database, value: row('session-a', 'message-a') })));
+    const results = await Promise.all(Array.from({ length: 8 }, () => recordCompletion({ database, value: row('session-a', 'message-a'), timeout })));
     assert.equal(results.filter(Boolean).length, 1, 'concurrent plugin instances make one claim');
-    assert.equal(await recordCompletion({ database, value: row('session-a', 'message-a') }), false, 'reload is ignored');
-    assert.equal(await recordCompletion({ database, value: row('session-b', 'message-a') }), true, 'message ids are scoped to session');
+    assert.equal(await recordCompletion({ database, value: row('session-a', 'message-a'), timeout }), false, 'reload is ignored');
+    assert.equal(await recordCompletion({ database, value: row('session-b', 'message-a'), timeout }), true, 'message ids are scoped to session');
     await assert.rejects(recordCompletion({ database, value: row('session-c', 'message-c'), run: async () => { throw new Error('private'); } }), /ledger write failed/);
-    assert.equal(await recordCompletion({ database, value: row('session-c', 'message-c') }), true, 'failed transaction did not claim identity');
+    assert.equal(await recordCompletion({ database, value: row('session-c', 'message-c'), timeout }), true, 'failed transaction did not claim identity');
     assert.equal(readCompletionLedger({ database }).length, 3, 'the ledger retains every unique completion');
   } finally { rmSync(directory, { recursive: true, force: true }); }
+});
+
+// Holds an exclusive lock on the database in another process until release() is called.
+async function holdLock(database) {
+  const child = spawn('python3', ['-c', `
+import sqlite3, sys
+connection = sqlite3.connect(sys.argv[1], isolation_level=None)
+connection.execute('BEGIN EXCLUSIVE')
+print('locked', flush=True)
+sys.stdin.read()
+connection.execute('ROLLBACK')
+connection.close()
+`, database], { stdio: ['pipe', 'pipe', 'inherit'] });
+  const closed = new Promise(resolve => child.once('close', resolve));
+  const ready = await Promise.race([new Promise(resolve => child.stdout.once('data', chunk => resolve(String(chunk)))), closed]);
+  assert.match(String(ready), /locked/);
+  return { release: () => { child.stdin.end(); return closed; } };
+}
+
+for (const existing of [false, true]) test(`a writer waits for a locked ${existing ? 'WAL' : 'new'} database and fails cleanly when its budget runs out`, async () => {
+  const directory = mkdtempSync(path.join(os.tmpdir(), 'completion-lock-'));
+  let lock;
+  try {
+    const database = path.join(directory, 'completions.sqlite3');
+    if (existing) {
+      assert.equal(await recordCompletion({ database, value: row('first', 'm'), timeout }), true);
+      assert.equal(await recordCompletion({ database, value: row('first', 'm'), timeout }), false, 'duplicate in an existing WAL database');
+    }
+    lock = await holdLock(database);
+    await assert.rejects(recordCompletion({ database, value: row('refused', 'm'), timeout: 1500 }), /ledger write failed/);
+    const pending = recordCompletion({ database, value: row('waited', 'm'), timeout });
+    await lock.release();
+    assert.equal(await pending, true);
+    assert.deepEqual(readCompletionLedger({ database }).map(r => r.session_id), existing ? ['first', 'waited'] : ['waited'], 'the refused write left no row');
+  } finally { await lock?.release(); rmSync(directory, { recursive: true, force: true }); }
 });
 
 test('historical completion reporting counts each session/message tuple once', () => {
@@ -36,8 +73,8 @@ test('report merges raw and paginated ledger rows once, totals valid tokens, and
     const database = path.join(directory, 'completions.sqlite3'), raw = path.join(directory, 'completions.jsonl');
     const duplicate = { ...row('s1', 'm1'), tokens: { input: 1, output: 2, reasoning: 3, cache: 4, cache_write: -1 } };
     writeFileSync(raw, `${JSON.stringify(duplicate)}\ntruncated`);
-    await recordCompletion({ database, value: { ...row('s1', 'm1'), tokens: { input: 5, output: 6, reasoning: 7, cache: { read: 8, write: 9 } } } });
-    await Promise.all(Array.from({ length: 3 }, (_, index) => recordCompletion({ database, value: row('bulk', String(index)) })));
+    await recordCompletion({ database, value: { ...row('s1', 'm1'), tokens: { input: 5, output: 6, reasoning: 7, cache: { read: 8, write: 9 } } }, timeout });
+    await Promise.all(Array.from({ length: 3 }, (_, index) => recordCompletion({ database, value: row('bulk', String(index)), timeout })));
     assert.equal(readCompletionLedger({ database, pageSize: 2 }).length, 4, 'small pages exercise cursor pagination');
     const run = target => JSON.parse(spawnSync(process.execPath, ['bin/completion-telemetry-report.mjs', target, database], { cwd: path.resolve(import.meta.dirname, '..'), encoding: 'utf8' }).stdout);
     const report = run(raw);

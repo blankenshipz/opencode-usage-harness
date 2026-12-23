@@ -5,20 +5,47 @@ import { spawn, spawnSync } from 'node:child_process';
 // SQLite is the completion source of truth.  A unique key is necessary here
 // because the event stream is process-global and more than one loaded plugin
 // can observe the same ended step.
+// Contention: every statement waits for a locked database for what is left of the budget (argv[2],
+// seconds). SQLite can also report "locked" without waiting, for example while two processes switch a
+// new database to WAL, so the whole attempt is retried until the budget is spent.
 const writer = String.raw`
-import json, os, sqlite3, sys
+import json, os, sqlite3, sys, time
 os.umask(0o077)
 database = sys.argv[1]
+budget = float(sys.argv[2])
 record = json.load(sys.stdin)
-connection = sqlite3.connect(database)
-try:
-    connection.execute('PRAGMA busy_timeout=5000')
-    connection.execute('PRAGMA journal_mode=WAL')
+deadline = time.monotonic() + budget
+connection = sqlite3.connect(database, timeout=budget, isolation_level=None)
+
+def wait_for_remaining_budget():
+    connection.execute('PRAGMA busy_timeout=%d' % max(1, int((deadline - time.monotonic()) * 1000)))
+
+def write():
+    wait_for_remaining_budget()
+    if connection.execute('PRAGMA journal_mode').fetchone()[0].lower() != 'wal':
+        connection.execute('PRAGMA journal_mode=WAL').fetchone()
+    wait_for_remaining_budget()
+    connection.execute('BEGIN IMMEDIATE')
     connection.execute('CREATE TABLE IF NOT EXISTS completions (session_id TEXT NOT NULL, message_id TEXT NOT NULL, record_json TEXT NOT NULL, PRIMARY KEY (session_id, message_id))')
     cursor = connection.execute('INSERT OR IGNORE INTO completions (session_id, message_id, record_json) VALUES (?, ?, ?)', (record['session_id'], record['message_id'], json.dumps(record, separators=(',', ':'))))
-    connection.commit()
+    inserted = cursor.rowcount == 1
+    connection.execute('COMMIT')
+    return inserted
+
+try:
+    while True:
+        try:
+            inserted = write()
+            break
+        except sqlite3.OperationalError as error:
+            if connection.in_transaction:
+                connection.execute('ROLLBACK')
+            message = str(error).lower()
+            if not ('locked' in message or 'busy' in message) or time.monotonic() + 0.05 >= deadline:
+                raise
+            time.sleep(0.05)
     os.chmod(database, 0o600)
-    print(json.dumps({'inserted': cursor.rowcount == 1}))
+    print(json.dumps({'inserted': inserted}))
 finally:
     connection.close()
 `;
@@ -28,8 +55,10 @@ const cleanEnvironment = env => Object.fromEntries(['HOME', 'PATH', 'LANG'].flat
 
 function runPython({ python, database, input, timeout = 8000, maxOutput = 4096, env = process.env, launch = spawn }) {
   return new Promise((resolve, reject) => {
+    // One second of the kill timer is left for interpreter start-up.
+    const budget = Math.max(1, (timeout - 1000) / 1000);
     let child;
-    try { child = launch(python, ['-c', writer, database], { env: cleanEnvironment(env), stdio: ['pipe', 'pipe', 'pipe'] }); }
+    try { child = launch(python, ['-c', writer, database, String(budget)], { env: cleanEnvironment(env), stdio: ['pipe', 'pipe', 'pipe'] }); }
     catch { reject(new Error('completion telemetry ledger write failed')); return; }
     let stdout = '', stderr = '', settled = false;
     const finish = error => { if (settled) return; settled = true; clearTimeout(timer); error ? reject(error) : resolve(stdout); };

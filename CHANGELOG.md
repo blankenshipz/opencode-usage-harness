@@ -6,6 +6,10 @@
 
 - **Burn guard after a restart.** Weekly burn samples are saved to `burn-pacing/samples.json` in the state directory (0600, at most 64 windows of 96 samples, written atomically) and loaded on first use. A restarted process no longer waits 30 minutes before the trailing burn guard works. A missing, corrupt, oversized, symlinked or group/other-readable file is ignored. `HARNESS_BURN_PERSIST=off` turns it off.
 
+### Telemetry
+
+- **Completion ledger under contention.** The writer waits for a locked database for its whole time budget, including while the database is first switched to WAL, instead of failing after 5 seconds or immediately. The concurrent-writer test no longer depends on machine load.
+
 ## 0.4.16 - 2026-12-22
 
 ### Quota pacing
