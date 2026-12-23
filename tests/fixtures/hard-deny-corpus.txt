@@ -1302,3 +1302,6 @@ BENIGN-355 ¦ A:- ¦ diff -r -x .env . ../other ¦ [W8] [fx] a name that is left
 SECRET-253 ¦ D:S ¦ for d in . sub; do ls -A $d | parallel docker run --env-file=$d/{} alpine env; done ¦ [W8] placeholder in an option word
 SECRET-254 ¦ K:S ¦ for d in . sub; do ls -A $d | parallel grep --file=$d/{} a.txt; done ¦ [W8] placeholder in an option word
 BENIGN-356 ¦ A:- ¦ for d in docs src; do parallel grep --file=$d/{} a.txt ::: a.txt; done ¦ [W8] items that are known
+SECRET-255 ¦ D:S ¦ for x in .env zzz; do tar cf - --exclude=$x .; done ¦ [W8] one iteration keeps the file
+SECRET-256 ¦ D:S ¦ for x in '!.env' '!zzz'; do rg -uu "" -g$x .; done ¦ [W8] one iteration keeps the file
+SECRET-257 ¦ K:S ¦ for d in docs ~; do ls -A $d | parallel env -C$d/{} grep -r "" .; done ¦ [W8] directory from a placeholder

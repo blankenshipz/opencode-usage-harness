@@ -548,3 +548,28 @@ test('delta3 M1: parallel with {} in an option word that has several values stay
       'for n in 1 2; do sort -k$n a.txt; done', 'for n in 1 2; do sort --key=$n a.txt; done', "for g in '*.md' '*.ts'; do grep -rv zzzz --include=$g .; done"],
   });
 });
+
+test('delta4 M1: an exclude or glob with several values leaves nothing out for sure', () => {
+  const loop = (values, commands) => commands.map(command => `for x in ${values}; do ${command}; done`);
+  const excludes = ['tar cf - --exclude=$x ops', 'tar cf - --exclude $x ops', 'tar cf - ops --exclude="$x"', 'rsync -a --exclude=$x ops/ /tmp/x/', 'rsync -a --exclude $x ops/ /tmp/x/', 'zip -r - ops -x $x', 'grep -r "" --exclude=$x ops', 'diff -rN -x $x ops docs', 'ag -u "" --ignore $x ops',
+    'rg -uu "" -g!$x ops', 'rg -uu "" --glob=!$x ops', 'rg -uu "" -g "!$x" ops', 'rg -uu "" --iglob=!$x ops', 'ug -r "" -g!$x ops'];
+  const globs = ['rg -uu "" -g$x ops', 'rg -uu "" -g $x ops', 'rg -uu "" --glob=$x ops', 'rg -uu "" --iglob $x ops'];
+  deltaCases('w8-delta4-exclude', {
+    // `'!key.pem' '*.md'`: the glob that narrows the search is in force in one iteration only.
+    DENY: [...loop('key.pem zzz', excludes), ...loop("'!key.pem' '!zzz'", globs), ...loop("'!key.pem' '*.md'", globs), ...loop("'*.pem' '!zzz'", globs), 'x=zzz; if t; then x=key.pem; fi; tar cf - --exclude=$x ops'],
+    ALLOW: [...loop('key.pem', excludes.filter(command => !command.startsWith('zip'))), ...loop('a b', excludes.map(command => command.replace(/\bops\b/g, 'docs'))), ...loop("'*.md' '*.ts'", [...globs, 'grep -rv zzzz --include=$x .']), ...loop('key.pem zzz', ["tar cf - --exclude=$x --exclude='*.pem' ops"]),
+      ...loop("'!key.pem' '!zzz'", ['rg -uu "" -g "*.md" -g $x ops', 'rg foo -g $x']), 'tar cf - --exclude={key.pem,zzz} ops', 'tar cf - --exclude=*.pem ops', "rg -uu '' -g '!{key.pem,zzz}' ops"],
+  });
+});
+
+test('delta4 M2: a read in a directory named by an unresolved placeholder asks', () => {
+  const reads = ['grep -r "" .', 'grep -r ""', 'rg -uu ""', 'rg -uu "" .', 'cat a.txt', 'cat ./*', 'diff . ../x', 'tar cf - .', 'nice grep -r "" .', "sh -c 'grep -r \"\" .'", "sh -c 'rg -uu \"\"'", "sh -c 'cd s; grep -r \"\" .'", 'env -C sub grep -r "" .'];
+  const several = ['parallel env -C$d/{}', 'parallel env --chdir=$d/{}', 'parallel sudo --chdir=$d/{}', 'parallel sudo -D$d/{}', 'xargs -I{} env -C$d/{}', 'xargs -I{} env -C $d/{}'];
+  const one = ['ls -A ~ | parallel env -C ~/{}', 'ls -A ~ | xargs -I{} env -C {}', 'ls -A ~ | xargs -I{} sudo --chdir ~/{}', 'fd . ~ -x env -C {}'];
+  deltaCases('w8-delta4-chdir', {
+    ASK: [...['docs ~', 'docs dest'].flatMap(dirs => several.flatMap(run => reads.map(read => `for d in ${dirs}; do ls -A $d | ${run} ${read}; done`))), ...one.flatMap(run => ['grep -r "" .', 'rg -uu ""', "sh -c 'cd s; grep -r \"\" .'"].map(read => `${run} ${read}`))],
+    DENY: ['for d in ~/.ssh docs; do ls -A $d | parallel env -C$d/{} cat x; done', 'for d in docs ~; do ls -A $d | xargs -I{} env -C$d/{} git reset --hard; done'],
+    ALLOW: ['for d in docs dest; do parallel env -C$d/{} grep -r "" . ::: a; done', 'for d in docs dest; do ls $d | parallel env -C$d/{} npm test; done', 'ls docs | xargs -I{} env -C docs/{} cat a.txt', 'ls docs | xargs -I{} env -C docs/{} grep -r foo .',
+      "ls docs | xargs -I{} env -C docs/{} grep -r --include='*.md' x .", "ls docs | xargs -I{} env -C docs/{} sh -c 'git log | rg \"\"'", 'for d in docs dest; do ls $d | xargs -I{} git -C $d/{} pull; done'],
+  });
+});

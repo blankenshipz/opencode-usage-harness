@@ -10,7 +10,7 @@
 
 import fs from 'node:fs';
 import path from 'node:path';
-import { Lit, Prefix, Unknown, Set as SetOf, evaluateShell, globMatches, isExact, isSecretName, joinPath, knownValues, readGitInfo } from './shell-values.mjs';
+import { Lit, Prefix, Unknown, Set as SetOf, evaluateShell, globMatches, isExact, isSecretName, joinPath, knownValues, readGitInfo, unfilled } from './shell-values.mjs';
 import { AWKS, COMMAND_CONFIG, COMMAND_VARS, DATA, DISK_TOOLS, ENV_FILE_USERS, EXPANDED_VARS, INTERPRETER, METADATA, NAMES_ONLY, NETWORK, PRINTERS, USED_LONG, USED_SHORT, absorbsInput, afterLead, baseName, certain, credentialPrinter,
   hasOpt, hiddenCommand, isInitProducer, joinWords, operandRoles, optValues, parseArgs, parseFind, peelWrapper, quote, substituteItems, textOf } from './command-specs.mjs';
 import { analyzeAwk, analyzeCode, analyzeJq, analyzeSed, onlyNamed } from './inline-code.mjs';
@@ -263,7 +263,7 @@ class Classifier {
   }
   child(call, { chdir, assigns = [], options = [], remote, container: inContainer, stdin } = {}) {
     let { cwd } = call;
-    if (chdir) cwd = isExact(chdir) && (isExact(cwd) || knownValues(chdir).every(text => text.startsWith('/'))) ? SetOf(knownValues(chdir).flatMap(text => this.paths(text, call))) : Unknown();
+    if (chdir) cwd = isExact(chdir) && (isExact(cwd) || knownValues(chdir).every(text => text.startsWith('/'))) ? SetOf(knownValues(chdir).flatMap(text => this.paths(text, call))) : Unknown(unfilled(cwd));
     const next = new Map(call.assigns);
     for (const value of assigns) {
       const found = /^([A-Za-z_]\w*)=/.exec(textOf(value) ?? value.prefix ?? '');
@@ -340,6 +340,9 @@ class Classifier {
       if (part.dump) { this.dump(`${name} prints the environment`, call); continue; }
       if (part.mounts) { for (const value of part.mounts) this.mount(value, call); continue; }
       const child = this.child(call, part);
+      // `parallel env -C$dir/{}`: the directory is not one of the known texts, but one that starts like them.
+      if (part.chdir?.placeholder) child.cwd = SetOf(knownValues(part.chdir).flatMap(text => this.paths(text, call)), { complete: false, placeholder: true });
+      else if (part.chdir?.filled && !isExact(part.chdir)) child.cwd = Unknown({ filled: true });
       const options = [...(part.options ?? [])];
       for (const value of part.assigns ?? []) { const found = /^([A-Za-z_]\w*)=/.exec(textOf(value) ?? value.prefix ?? ''); if (found) this.carrier(found[1], child.assigns.get(found[1]), call); }
       if (options.length && options.some(option => ['xtrace', '?'].includes(option))) { const ps4 = call.assigns.get('PS4'); if (ps4) this.carrier('PS4', ps4, call); }
@@ -655,6 +658,7 @@ class Classifier {
     if (value.hint?.processSubstitution) return;
     const home = call.remote ? REMOTE_HOME : this.home;
     const far = call.remote || call.container;
+    if (sink) this.adrift(call, what);
     for (const text of knownValues(value)) {
       this.tick();
       if (isUrl(text)) continue;
@@ -688,13 +692,17 @@ class Classifier {
     }
     if (sink) this.ask(`${what} reads a file it could not resolve (${show(value)})`, 'S3');
   }
+  /** `parallel env -C$dir/{} cat a.txt`: which directory it reads in is not known. */
+  adrift(call, what) {
+    if (call.cwd.placeholder && !call.remote && !call.container) this.ask(`${what} reads in a directory it could not resolve`, 'S3');
+  }
   remoteTree(text, what) {
     const target = path.posix.resolve(REMOTE_HOME, text);
     if ((this.opts.remoteSecrets ?? []).some(file => contains(target, file))) this.deny('secret', `${what} reads everything below ${JSON.stringify(text)} on the remote host, which holds secret files`, 'S2');
   }
   /** twins: directories of which only the files that both trees have are printed (`diff -r`). */
   readTree(target, text, what, excludes, twins = []) {
-    const patterns = excludes.flatMap(knownValues);
+    const patterns = excludes.filter(certain).map(textOf);
     const root = this.roots.some(r => contains(resolvePhysical(target, { links: this.links }), r));
     if (aboveCredentials(target, this.home, { links: this.links })) { this.deny('secret', `${what} reads everything below ${JSON.stringify(text)}, which holds credential directories`, 'S2'); return; }
     // A twin that is not there (yet) says nothing about what will be printed.
@@ -749,6 +757,7 @@ class Classifier {
    */
   readLevel(values, call, { what, excludes, paired }) {
     if (call.remote || call.container) return;
+    if (values.length) this.adrift(call, what);
     const directories = new Map(); // physical path -> { target, at: positions of the operands that name it }
     const absent = new Set(); // positions of operands that are not there (yet), or not known: they may be any directory
     const seen = new Map();
@@ -780,7 +789,7 @@ class Classifier {
         for (const [dir, other] of directories) if ((dir !== real || other.at.size > 1) && this.mayHold(path.posix.join(dir, relative))) return true;
         return false;
       } : undefined;
-      const found = this.census(target, { exclude: excludes.flatMap(knownValues), accept, maxDepth: 1 });
+      const found = this.census(target, { exclude: excludes.filter(certain).map(textOf), accept, maxDepth: 1 });
       if (found === 'yes') this.deny('secret', `${what} compares the files in ${JSON.stringify(target)}, which holds secret files`, 'S2');
       else if (found === 'unknown') this.ask(`${what} compares a directory too large to check for secret files (${JSON.stringify(target)})`, 'S2');
     }
@@ -909,7 +918,9 @@ class Classifier {
     const fed = fromStdin.length ? this.stdinText(call) : null;
     const patterns = fed === null ? stated : [...stated, ...(fed ? fed.replace(/\n$/, '').split('\n').map(line => Lit(line)) : [])]; // an empty line matches every line, an empty input none
     const listed = [...paths];
-    if (recursive && !listed.length && (greps && name !== 'ugrep' || fromStdin.length || !this.hasProgram(call))) listed.push(Lit('.'));
+    // `ls | parallel env -C {} rg x`: the pipe is parallel's, and most of its jobs get no input.
+    const drifts = (call.cwd.placeholder || call.cwd.filled) && (call.peeled > 0 || call.stdin === call.state.stdin);
+    if (recursive && !listed.length && (greps && name !== 'ugrep' || fromStdin.length || drifts || !this.hasProgram(call))) listed.push(Lit('.'));
     for (const value of paths) this.read(value, call, { sink: true, what });
     if (recursive && call.remote) for (const text of listed.flatMap(knownValues)) this.remoteTree(text, what);
     if (!recursive || call.remote || call.container) return;
@@ -920,8 +931,12 @@ class Classifier {
     const givenGlobs = [...optValues(parsed, '-g', '--glob', '--include'), ...optValues(parsed, '--iglob')];
     // `--include=$p{}` in parallel: which files it lets through is not known, so it leaves none out.
     const unknownGlobs = givenGlobs.filter(value => value.placeholder && !isExact(value));
-    const globs = texts(givenGlobs.filter(value => !unknownGlobs.includes(value)));
-    const anyFile = texts(unknownGlobs).some(glob => !glob.startsWith('!'));
+    // `-g "$x"` with several possibilities: no `!` glob is in force for sure, and the others narrow the search only
+    // if there is one whichever possibility holds.
+    const negates = glob => glob.startsWith('!');
+    const globs = givenGlobs.filter(value => !unknownGlobs.includes(value)).flatMap(value => texts([value]).filter(glob => certain(value) || !negates(glob)));
+    const narrowed = givenGlobs.some(value => !unknownGlobs.includes(value) && knownValues(value).length > 0 && !texts([value]).some(negates));
+    const anyFile = texts(unknownGlobs).some(glob => !negates(glob)) || (!narrowed && globs.some(glob => !negates(glob)));
     const added = texts(optValues(parsed, '--type-add').map(value => afterLead(value, /^\w+:/)).filter(Boolean));
     const types = optValues(parsed, '-t', '--type');
     // `ack --js`: only source files.
@@ -933,7 +948,7 @@ class Classifier {
     // In rg a -g glob wins over .gitignore and over the rule that skips hidden files.
     const hidden = greps || name === 'ack' || name === 'ug' || (ag && hasOpt(parsed, '-U', '-a', '-t', '--skip-vcs-ignores', '--all-types', '--all-text')) || (rg && (anyFile || wanted.length > 0)) || hasOpt(parsed, '-u', '-.', '--hidden', '--no-ignore', '--unrestricted');
     const negated = globs.filter(glob => glob.startsWith('!'));
-    const exclude = [...(ag ? optValues(parsed, '--ignore', '--ignore-dir').flatMap(knownValues) : []), ...(rg ? [] : negated.map(glob => glob.slice(1)))];
+    const exclude = [...(ag ? optValues(parsed, '--ignore', '--ignore-dir').filter(certain).map(textOf) : []), ...(rg ? [] : negated.map(glob => glob.slice(1)))];
     // grep: --exclude leaves out files and --exclude-dir directories, both by base name, so a pattern with a slash
     // leaves nothing out. Of --include and --exclude the last one that matches decides.
     const lastInclude = parsed.opts.findLastIndex(option => option.name === '--include');
@@ -983,6 +998,9 @@ class Classifier {
     const follow = ag ? hasOpt(parsed, '-f', '--follow') : rg ? hasOpt(parsed, '-L', '--follow') : hasOpt(parsed, '-R', '--dereference-recursive');
     const prints = !hasOpt(parsed, '-l', ...(rg && !ag ? [] : ['-L']), '--files', '--files-with-matches', '--files-without-match', '--files-without-matches');
     const term = open || unresolved || !patterns.length || patterns.some(value => knownValues(value).some(text => SECRET_TERM.test(text)));
+    if (listed.length > paths.length) this.adrift(call, what);
+    // `xargs -I{} env -C {} grep -r "" .`: there is no directory to look into.
+    if (call.cwd.filled && (hidden || plain) && term && prints && !sourceOnly && !(wanted.length && wanted.every(glob => neverSecret(glob, { nocase }))) && listed.some(value => !(textOf(value) ?? value.prefix ?? '').startsWith('/'))) this.ask(`${what} searches a directory it could not resolve`, 'S2');
     for (const value of listed) {
       for (const text of knownValues(value)) {
         for (const target of this.paths(text, call)) {
@@ -991,7 +1009,7 @@ class Classifier {
           if (!(hidden || plain) || !term || !prints || sourceOnly) continue;
           const root = this.roots.some(r => contains(resolvePhysical(target, { links: this.links }), r));
           // A search for secret names over the whole project is denied whatever is there today.
-          const asked = !plain && root && !exclude.length && !excludeFiles.length && !excludeDirs.length && !negated.length && !wanted.length && patterns.some(value => knownValues(value).some(text => !text || SECRET_TERM.test(text)));
+          const asked = !plain && root && !exclude.length && !excludeFiles.length && !excludeDirs.length && !texts(givenGlobs).some(negates) && !wanted.length && patterns.some(value => knownValues(value).some(text => !text || SECRET_TERM.test(text)));
           const found = asked ? 'yes' : this.census(target, { exclude, excludeFiles, excludeDirs, accept, skip, ignore, modules, ag, anyGit, follow });
           if (plain && found === 'missing') { if (root && open) this.ask(`${what} prints every file of a project it could not check for secret files`, 'S2'); continue; }
           if (plain && !open) { if (found === 'yes') this.ask(`${what} searches ${JSON.stringify(text)}, which holds secret files, for a pattern it could not resolve`, 'S2'); continue; }
@@ -1386,7 +1404,7 @@ class Classifier {
     if (call.container || call.remote) return;
     const dirs = [];
     for (const value of [workTree, gitDir, workTree ? null : call.cwd].filter(Boolean)) {
-      if (!isExact(value)) { this.ask(`${what} runs in a directory it could not resolve`, 'X2'); return; }
+      if (!isExact(value)) { this.ask(`${what} runs in a directory it could not resolve`, 'X2'); if (!value.placeholder) return; }
       dirs.push(...knownValues(value).flatMap(text => this.paths(text, call)));
     }
     for (const dir of dirs) {

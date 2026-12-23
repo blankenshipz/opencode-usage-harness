@@ -66,6 +66,8 @@ export function knownValues(value) {
   return value.kind === 'lit' ? [value.value] : value.kind === 'set' ? value.values : [];
 }
 /** True when knownValues() is the full list. */
+/** What says that a directory came from an item of parallel or xargs that is not known; one reached from it is not known either. */
+export const unfilled = ({ placeholder, filled }) => ({ ...(placeholder && { placeholder }), ...(filled && { filled }) });
 export const isExact = value => value.kind === 'lit' || (value.kind === 'set' && value.complete);
 
 function commonPrefix(texts) {
@@ -312,7 +314,7 @@ class Evaluator {
         if (left !== right) out.setBinding(name, this.joinBindings(left, right));
       }
     }
-    out.cwd = joinValues(a.cwd, b.cwd);
+    if (a.cwd !== b.cwd) out.cwd = { ...joinValues(a.cwd, b.cwd), ...unfilled(a.cwd), ...unfilled(b.cwd) };
     if (a.dirs !== b.dirs) out.dirs = sameItems(a.dirs, b.dirs) ? a.dirs : null;
     if (a.branch !== b.branch) out.branch = a.branch && b.branch ? joinValues(a.branch, b.branch) : Unknown({ hint: { branch: true } });
     if (a.aliases !== b.aliases) out.aliases = new Map([...a.aliases, ...b.aliases]);
@@ -1221,7 +1223,7 @@ class Evaluator {
         env.setBinding(name, { ...binding, value: forget(binding.items ? binding.items.reduce(joinValues, binding.value) : binding.value, { loop: name }), items: null });
       }
     }
-    if (!sameValue(before.cwd, env.cwd)) env.cwd = Unknown({ hint: { loop: 'PWD' } });
+    if (!sameValue(before.cwd, env.cwd)) env.cwd = Unknown({ hint: { loop: 'PWD' }, ...unfilled(before.cwd), ...unfilled(env.cwd) });
   }
 
   simple(node, env) {
@@ -1320,12 +1322,12 @@ class Evaluator {
     const success = env.clone();
     let certain = false;
     if (target.kind === 'unknown' || target.kind === 'prefix') {
-      success.cwd = target.kind === 'prefix' && target.prefix.startsWith('/') ? { ...target, multi: false } : Unknown({ taint: target.taint, hint: { cd: true } });
+      success.cwd = target.kind === 'prefix' && target.prefix.startsWith('/') ? { ...target, multi: false } : Unknown({ taint: target.taint, hint: { cd: true }, ...unfilled(old) });
     } else {
       const known = knownValues(target).flatMap(text => (text.startsWith('/') ? [text] : knownValues(old).map(cwd => joinPath(cwd, text)))).map(normalize);
       const relative = knownValues(target).some(text => !text.startsWith('/'));
       const complete = isExact(target) && (!relative || isExact(old));
-      success.cwd = SetOf(known, { complete });
+      success.cwd = SetOf(known, { complete, ...(relative && unfilled(old)) });
       certain = complete && this.opts.disk !== false && known.length > 0 && known.every(isDirectory);
     }
     success.setBinding('PWD', undefined);

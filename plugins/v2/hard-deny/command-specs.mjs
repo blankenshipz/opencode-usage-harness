@@ -438,11 +438,12 @@ export function substituteItems(rest, token, items, { unresolved = false } = {})
     }
     if (!token || text === null || !text.includes(token)) return [value];
     used = true;
-    if (text === token) return items;
+    // filled: the value holds an item that is not known.
+    if (text === token) return items.map(item => (item.kind === 'lit' ? item : { ...item, filled: true }));
     if (items.every(item => item.kind === 'lit')) return items.map(item => Lit(text.split(token).join(item.value)));
     const [before, ...after] = text.split(token);
     const suffix = after.length === 1 ? after[0] : '';
-    return [before ? Prefix(before, { suffix }) : { ...(items[0] ?? Unknown()), multi: false, suffix }];
+    return [before ? Prefix(before, { suffix, filled: true }) : { ...(items[0] ?? Unknown()), multi: false, suffix, filled: true }];
   });
   return used ? [...out, ...(unclear ? items : [])] : null;
 }
