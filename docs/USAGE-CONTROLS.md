@@ -37,6 +37,8 @@ average is too noisy to project, so usage must instead be more than ten percenta
 points ahead of elapsed time, unless the provider reports a burn rate. Weekly windows
 also count as ahead when the burn over the last 3 hours (at least 30 minutes of
 samples, stored at most every 2 minutes) exceeds the sustainable rate to the reset.
+If the clock is set back, so that a reading is more than 5 seconds older than the last
+stored sample, the samples of that window are dropped and the 30 minutes start again.
 
 The weekly samples are saved to `burn-pacing/samples.json` in the state directory
 (mode 0600; window labels, timestamps and used percentages only), so this check works

@@ -50,17 +50,43 @@ finally:
     connection.close()
 `;
 
+// Prints [[rowid, record], ...]. A row whose record is not valid JSON becomes null, so one corrupt row does
+// not hide the rest; the caller counts it as malformed. Text is read as bytes because sqlite3 would raise
+// for the whole query on invalid UTF-8, and NaN/Infinity are refused because JSON.parse rejects them.
+const reader = String.raw`
+import json, os, sqlite3, sys, urllib.parse
+
+def decode(text):
+    try:
+        return json.dumps(json.loads(text), allow_nan=False)
+    except (ValueError, TypeError, RecursionError):
+        return 'null'
+
+uri = 'file:' + urllib.parse.quote(os.path.abspath(sys.argv[1])) + '?mode=ro'
+connection = sqlite3.connect(uri, uri=True)
+connection.text_factory = bytes
+rows = connection.execute('SELECT rowid, record_json FROM completions WHERE rowid>? ORDER BY rowid LIMIT ?', (int(sys.argv[2]), int(sys.argv[3])))
+print('[' + ','.join('[%d,%s]' % (rowid, decode(text)) for rowid, text in rows) + ']')
+connection.close()
+`;
+
+// Whole milliseconds, at least 1 and at most 2^31-1. Never zero, negative or NaN: sqlite3.connect() must not
+// get such a budget, and spawnSync takes 0 as "no limit". Never a fraction, which spawnSync rejects, nor
+// more than the maximum, because Node turns a longer timer delay into 1 ms.
+function normalizeTimeout(value) {
+  const requested = Number(value);
+  return Number.isFinite(requested) && requested > 0 ? Math.min(Math.ceil(requested), 2 ** 31 - 1) : 1;
+}
+
 const cleanEnvironment = env => Object.fromEntries(['HOME', 'PATH', 'LANG'].flatMap(name =>
   env[name] === undefined ? [] : [[name, env[name]]]));
 
 export function runPython({ python, database, input, timeout = 8000, maxOutput = 4096, env = process.env, launch = spawn }) {
   return new Promise((resolve, reject) => {
     // Two seconds of the kill timer (half of a short one) are left for interpreter start-up and exit.
-    // Both come from one normalized limit: at least 1 ms, so sqlite3.connect() never gets zero, a negative
-    // number or NaN, and at most 2^31-1 ms, because Node turns a longer delay into 1 ms. The budget ends
-    // before the kill timer, except at the 1 ms floor, where they can be equal.
-    const requested = Number(timeout);
-    const limit = Number.isFinite(requested) && requested > 0 ? Math.min(requested, 2 ** 31 - 1) : 1;
+    // Both come from one normalized limit. The budget ends before the kill timer, except at the 1 ms floor,
+    // where they can be equal.
+    const limit = normalizeTimeout(timeout);
     const budget = Math.max(0.001, (limit - Math.min(2000, limit / 2)) / 1000);
     let child;
     try { child = launch(python, ['-c', writer, database, String(budget)], { env: cleanEnvironment(env), stdio: ['pipe', 'pipe', 'pipe'] }); }
@@ -110,12 +136,11 @@ export function deduplicateCompletionRecords(records) {
 }
 
 export function readCompletionLedger({ database, python = 'python3', spawn = spawnSync, pageSize = 1000, timeout = 8000 }) {
-  const reader = "import json,os,sqlite3,sys,urllib.parse; uri='file:'+urllib.parse.quote(os.path.abspath(sys.argv[1]))+'?mode=ro'; c=sqlite3.connect(uri,uri=True); rows=list(c.execute('SELECT rowid,record_json FROM completions WHERE rowid>? ORDER BY rowid LIMIT ?', (int(sys.argv[2]),int(sys.argv[3])))); print(json.dumps([[row[0],json.loads(row[1])] for row in rows])); c.close()";
   const records = [];
   let cursor = 0;
   while (true) {
     const result = spawn(python, ['-c', reader, database, String(cursor), String(pageSize)], { encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'],
-      env: cleanEnvironment(process.env), timeout, maxBuffer: 64 * 1024 * 1024 });
+      env: cleanEnvironment(process.env), timeout: normalizeTimeout(timeout), maxBuffer: 64 * 1024 * 1024 });
     if (result.error || result.status !== 0) throw new Error('completion telemetry ledger read failed');
     let page;
     try { page = JSON.parse(result.stdout); }

@@ -4,7 +4,7 @@
 // to the reset ((100 - used) / hours left). quotaPace folds this into its existing "ahead"
 // pace, which drives the existing pace demotion. Observer only: it never blocks a dispatch.
 import { statePath } from './paths.mjs';
-import { TRAIL_MS, MAX_WINDOWS, MAX_SAMPLES, mergeBurnEntries, readBurnSamples, writeBurnSamples } from './burn-sample-store.mjs';
+import { TRAIL_MS, MAX_WINDOWS, MAX_SAMPLES, MAX_FUTURE_MS, mergeBurnEntries, readBurnSamples, writeBurnSamples } from './burn-sample-store.mjs';
 
 const WEEK_MINUTES = 10080;
 const MIN_SPAN_MS = 30 * 60_000;
@@ -117,6 +117,8 @@ export function windowBurn(provider, window, now = Date.now(), store = samples) 
     const last = list.at(-1), gapHours = Math.max(0, now - last.at) / 3600_000;
     if (used - last.used > RESTORED_JUMP_BASE + RESTORED_JUMP_PER_HOUR * gapHours) list.length = 0;
   }
+  // The clock stepped back: every stored time is from the old clock, so the span and the rate would be wrong.
+  if (list.length && list.at(-1).at > now + MAX_FUTURE_MS) list.length = 0;
   // A sample that goes backwards (used dropped by more than rounding) means a reset happened.
   if (list.length && used < list.at(-1).used - 1) list.length = 0;
   if (!list.length || now - list.at(-1).at >= MIN_GAP_MS) {

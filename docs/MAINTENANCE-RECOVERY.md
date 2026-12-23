@@ -150,7 +150,9 @@ harness-manage deploy 0.4.0 --dry-run --restart     # verify, print the plan, ch
    backups only. Older backups without the marker (hand-made, or made before this
    change) are never pruned. A backup that cannot be read or deleted is named in a
    warning (`could not check old backup ...` or `could not prune old backup ...`)
-   and the deploy continues; fix its permissions or delete it by hand.
+   and the deploy continues; fix its permissions or delete it by hand. The marker is
+   deleted last, so a partly deleted backup is tried and reported again on every
+   deploy until that is fixed.
    Before this step (and in `--dry-run`) deploy refuses with exit 7 when
    `workrelay-bridge.json` is not a JSON object, or when `--workrelay-dir` is not
    a git checkout with a readable HEAD; nothing is changed. It also exits 7 when
@@ -167,7 +169,9 @@ harness-manage deploy 0.4.0 --dry-run --restart     # verify, print the plan, ch
    (mode kept). 0.4.12: from here until the restart is done, any exception,
    Ctrl-C, SIGTERM or SIGHUP restores the links, the config files and the
    workrelay HEAD before the error propagates (`harness-manage` exits 128+signal,
-   130 for Ctrl-C). A restore writes each file through a temp file and
+   130 for Ctrl-C). A SIGTERM or SIGHUP that was already ignored when `deploy` or
+   `rollback` started, such as SIGHUP under `nohup`, stays ignored: a hangup then
+   does not interrupt it. A restore writes each file through a temp file and
    `os.replace` with its recorded mode, and removes a config file that the failed
    deploy created. 0.4.13: a second SIGTERM, SIGHUP or Ctrl-C while the restore
    runs is ignored, so the restore is never left half done; if the restore itself
@@ -189,7 +193,7 @@ harness-manage deploy 0.4.0 --dry-run --restart     # verify, print the plan, ch
 6. With `--restart`: stops the gateway (`gateway/gateway.pid`; since 0.4.12 only
    when `/proc/<pid>/cmdline` shows the gateway, an `mcp.mjs` argument or a path
    inside the gateway directory, so a stale pid naming another process is never
-   signalled; without `/proc` nothing is signalled), runs
+   signalled; without `/proc` nothing is signalled), waits up to 10 s for it to exit, runs
    `opencode service stop` and `start`, and runs `gateway/start-gateway.sh`.
    Since 0.4.5 each runs under a clean environment: `env -i` with only `HOME`,
    `USER`, `LOGNAME`, `LANG`, `TERM` and a fixed `PATH` (plus the directory of
@@ -198,6 +202,12 @@ harness-manage deploy 0.4.0 --dry-run --restart     # verify, print the plan, ch
    working directory (an auto-started service with a polluted environment and
    cwd `$HOME` made headerless native requests time out). `opencode api` calls
    made by deploy use the same clean environment.
+   Two warnings mean that the old gateway may still be running: `gateway pid N is
+   still running 10 s after SIGTERM` (it ignored the signal) and `could not stop the
+   gateway named in ...` (no permission to signal it). Neither stops the deploy or
+   changes its exit code, and the gateway is never killed with SIGKILL. The new one may
+   not start, or the old one may still be answering: check the pid as in step 3 of
+   [After a box restore](#after-a-box-restore), and stop the old process by hand.
    If that fails, `current` and the config are rolled back to the old release.
    0.4.12: deploy then restarts the service and the gateway on the restored
    release (and puts the workrelay checkout back at the recorded HEAD if step 5

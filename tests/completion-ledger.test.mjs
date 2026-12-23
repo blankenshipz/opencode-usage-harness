@@ -120,6 +120,46 @@ test('the ledger reader forwards its timeout, 8 s by default', () => {
   assert.deepEqual(readCompletionLedger({ database: 'unused', spawn: fake }), []);
   assert.deepEqual(readCompletionLedger({ database: 'unused', spawn: fake, timeout }), []);
   assert.deepEqual(seen, [8000, timeout]);
+  // The writer's rule: a whole number of milliseconds from 1 to 2^31-1.
+  for (const [value, expected] of [['8000', 8000], [1500.5, 1501], [0, 1], [-5, 1], [NaN, 1], [Infinity, 1], [2 ** 40, 2 ** 31 - 1]]) {
+    readCompletionLedger({ database: 'unused', spawn: fake, timeout: value });
+    assert.equal(seen.at(-1), expected, `${typeof value} ${value}`);
+  }
+});
+
+test('a corrupt ledger row is counted, not fatal', () => {
+  const directory = mkdtempSync(path.join(os.tmpdir(), 'completion-corrupt-'));
+  try {
+    const sql = (database, script) => {
+      const result = spawnSync('python3', ['-c', `
+import sqlite3, sys
+connection = sqlite3.connect(sys.argv[1])
+${script}
+connection.commit()
+connection.close()
+`, database], { encoding: 'utf8', timeout });
+      assert.equal(result.status, 0, result.stderr);
+    };
+    const create = "connection.execute('CREATE TABLE completions (session_id TEXT NOT NULL, message_id TEXT NOT NULL, record_json TEXT NOT NULL, PRIMARY KEY (session_id, message_id))')";
+    const insert = (id, value) => `connection.execute("INSERT INTO completions VALUES ('s', '${id}', ${value})")`;
+    const valid = id => insert(id, `'${JSON.stringify(row('s', id)).replaceAll('"', '\\"')}'`);
+    const database = path.join(directory, 'completions.sqlite3');
+    sql(database, [create, valid('a'), insert('b', "'{trunc'"), valid('c')].join('\n'));
+    assert.deepEqual(readCompletionLedger({ database, pageSize: 1, timeout }), [row('s', 'a'), null, row('s', 'c')]);
+    const report = spawnSync(process.execPath, ['bin/completion-telemetry-report.mjs', path.join(directory, 'missing.jsonl'), database],
+      { cwd: path.resolve(import.meta.dirname, '..'), encoding: 'utf8' });
+    assert.equal(report.status, 0, report.stderr);
+    const { unique, malformed } = JSON.parse(report.stdout);
+    assert.deepEqual({ unique, malformed }, { unique: 2, malformed: 1 });
+    // Invalid UTF-8, and numbers that Python accepts but JSON.parse does not.
+    const other = path.join(directory, 'other.sqlite3');
+    sql(other, [create, insert('a', "CAST(x'7bff7d' AS TEXT)"), insert('b', "'NaN'"), insert('c', "'1e999'"), valid('d')].join('\n'));
+    assert.deepEqual(readCompletionLedger({ database: other, timeout }), [null, null, null, row('s', 'd')]);
+    // Errors of the database itself still fail.
+    const empty = path.join(directory, 'empty.sqlite3');
+    sql(empty, "connection.execute('CREATE TABLE unrelated (x)')");
+    assert.throws(() => readCompletionLedger({ database: empty, timeout }), /ledger read failed/);
+  } finally { rmSync(directory, { recursive: true, force: true }); }
 });
 
 test('historical completion reporting counts each session/message tuple once', () => {

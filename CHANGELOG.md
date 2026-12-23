@@ -7,6 +7,7 @@
 - **Burn guard after a restart.** Weekly burn samples are saved to `burn-pacing/samples.json` in the state directory (0600, at most 64 windows of 96 samples, written atomically) and loaded on first use. A restarted process no longer waits 30 minutes before the trailing burn guard works. A missing, corrupt, oversized, symlinked or group/other-readable file is ignored. `HARNESS_BURN_PERSIST=off` turns it off.
 - **Restored samples from another account.** Restored burn samples are dropped when the first reading after a restart is more than 2 points plus 5 points per hour above the last saved one (another account, or a very fast burn while the process was down). The trailing guard then restarts its 30-minute warm-up instead of reporting a false "ahead".
 - **Burn sample directory.** Each save resets `burn-pacing/` to 0700 and removes temporary files older than 10 minutes that a crash left there.
+- **Clock set back.** When a reading is more than 5 seconds older than the last burn sample, the samples of that window are dropped and the 30-minute warm-up restarts. Before, a step back could inflate the 3-hour burn into a false "ahead", or switch the guard off until the clock caught up.
 - **Why the gate says so.** `subscription-quota.mjs --gate --why` also prints the used percent, the projection at reset and the rate source on stderr. Stdout and the exit code are unchanged.
 - **The explanation cannot change the answer.** `--gate --why` writes the explanation after the answer is fixed, and a failed stderr write is ignored.
 - **Gate documentation.** `USAGE-CONTROLS.md` now says when the gate uses the 3-hour burn (only in the first 12 hours of a week, and only without a provider burn rate). It also says that a snapshot from before the reset gives `ok (reason no_window)`; `window_expired` and `fresh_window` appear only in the quota telemetry.
@@ -16,7 +17,8 @@
 - **Completion ledger under contention.** The writer waits for a locked database for its whole time budget, including while the database is first switched to WAL, instead of failing after 5 seconds or immediately. The concurrent-writer test no longer depends on machine load.
 - **Completion ledger writer slack.** The writer stops 2 seconds (or half of a short timeout) before the kill timer, so a slow interpreter start no longer gets it killed mid-wait.
 - **Completion ledger budget floor.** The write budget is never below 1 ms, whatever timeout is passed. The budget and the kill timer now come from the same normalized timeout, so a numeric string works and a timeout above 2^31-1 ms no longer kills the writer after 1 ms.
-- **Large completion ledgers.** Reading accepts pages of up to 64 MiB instead of failing with "ledger read failed" above 1 MiB, and `readCompletionLedger` takes a `timeout` (default still 8 seconds).
+- **Large completion ledgers.** Reading accepts pages of up to 64 MiB instead of failing with "ledger read failed" above 1 MiB, and `readCompletionLedger` takes a `timeout` (default still 8 seconds). Reader and writer normalize it the same way, to a whole number of milliseconds from 1 to 2^31-1: a numeric string or a fraction works, and `0` now means 1 ms in the reader instead of no limit.
+- **Corrupt completion ledger rows.** A ledger row whose record cannot be decoded is counted as malformed and skipped, where one such row used to make `completion-telemetry-report.mjs` fail. An unreadable database or a missing table is still an error.
 
 ### Deploy safety
 
@@ -25,10 +27,11 @@
 - **Dry run of an unverified release.** `--dry-run --skip-validate` does not run the release's `configure.py`, and says so. The note adds that the real deploy will check the configuration.
 - **Configuration check detection and message.** `--check` support is detected with either quote style, and the refusal message is printed without control characters.
 - **Installer lock.** A `harness-manage` command that finds the prefix lock held prints the holder's PID and command and gives up after 300 seconds (`HARNESS_INSTALL_LOCK_WAIT`), instead of waiting silently without limit. The holder line is cleared on release, and releasing the lock twice is a no-op. Releasing ignores only operating system errors; any other error is reported, and the lock is still released.
-- **Interrupted pointer-only rollback.** Ctrl-C, SIGTERM or SIGHUP while `rollback` swaps `current` and `previous` puts the original pair back. Before, both could end up on the same release, and the next rollback refused with "nothing to roll back to". A failed link replacement no longer leaves a temporary `.current.*` or `.previous.*` link behind.
-- **Backup pruning cannot stop a deploy.** An old backup that cannot be read or deleted (for example one left by another user) is named in a warning and skipped, where it used to abort every deploy with a traceback.
+- **Interrupted pointer-only rollback.** Ctrl-C, SIGTERM or SIGHUP while `rollback` swaps `current` and `previous` puts the original pair back. Before, both could end up on the same release, and the next rollback refused with "nothing to roll back to". A failed link replacement no longer leaves a temporary `.current.*` or `.previous.*` link behind. A SIGTERM or SIGHUP that was already ignored at the start (SIGHUP under `nohup`) stays ignored, in `deploy` too, so a hangup no longer aborts either command.
+- **Gateway that did not stop.** `--restart` warns when the old gateway is still running 10 seconds after SIGTERM, or cannot be signalled for lack of permission; both used to be silent. The exit code is unchanged, and nothing is killed with SIGKILL.
+- **Backup pruning cannot stop a deploy.** An old backup that cannot be read or deleted (for example one left by another user) is named in a warning and skipped, where it used to abort every deploy with a traceback. The backup marker is deleted last, so a partly deleted backup is tried and reported again by the next deploy.
 - **Rollback with an unreadable backup.** `rollback --workrelay-dir` refuses with exit 7 when a backup it cannot read may be newer than the one that records the workrelay HEAD, instead of failing with a traceback. Pass `--workrelay-ref` to choose the commit.
-- **`CDPATH` is ignored.** `deploy-live.sh`, `rollback-live.sh` and `recover-live.sh` no longer resolve a relative `--prefix` to another directory when `CDPATH` is exported.
+- **`CDPATH` is ignored.** `deploy-live.sh`, `rollback-live.sh` and `recover-live.sh` no longer resolve a relative `--prefix` to another directory when `CDPATH` is exported, and `install-git-hooks.sh` no longer fails when run by a relative path.
 
 ### Tests
 
@@ -38,6 +41,7 @@
 - The gateway PID test waits until its child processes are running, so it no longer fails when `/proc/<pid>/cmdline` is still empty.
 - `--gate --why`: the `trailing_burn` and `fresh_window_floor` rate sources, an expired window, and a stderr whose write throws (this fails without the fix). The `/dev/full` case stays as a regression guard only.
 - Burn persistence: the two processes saving at once now provably overlap, and neither outlives the test when the other cannot be started.
+- Rollback: the refusal is tested for a backup of the same age as the match and for one whose age cannot be read, also as root.
 - Deploy: dry runs assert that the release was verified, and a failed verification never runs `configure.py`.
 
 ## 0.4.16 - 2026-12-22

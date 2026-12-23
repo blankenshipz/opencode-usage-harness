@@ -187,7 +187,27 @@ test('L-a: a clock that goes backwards does not expire an entry', () => {
   windowBurn('anthropic', weekly(40), t0 + 10 * H, store);
   windowBurn('anthropic', weekly(40), t0, store);
   assert.equal(store.size, 1);
-  assert.deepEqual([...store.values()][0].list, [{ at: t0 + 10 * H, used: 40 }]);
+  assert.deepEqual([...store.values()][0].list, [{ at: t0, used: 40 }], 'its samples restart on the new clock');
+});
+
+test('a clock step back restarts the samples instead of inflating the rate', () => {
+  const store = new Map();
+  for (let i = 0; i <= 6; i++) windowBurn('anthropic', weekly(20 + i / 12), t0 + i * 10 * MIN, store); // 0.5 pts/h
+  // 29 minutes back: 0.5 points over the apparent 31 minutes would read as 0.97 pts/h, above the sustainable 0.8.
+  assert.equal(windowBurn('anthropic', weekly(20.5), t0 + 31 * MIN, store), undefined);
+  const burn = windowBurn('anthropic', weekly(20.75), t0 + 61 * MIN, store);
+  assert.ok(burn && Math.abs(burn.ratePerHour - 0.5) < 0.01 && !burn.ahead, `rate ${burn?.ratePerHour}`);
+});
+
+test('a clock step back of 5 s keeps the samples; a longer one restarts them', () => {
+  for (const [back, first] of [[5000, t0], [5001, t0 + 40 * MIN - 5001]]) {
+    const store = new Map();
+    windowBurn('anthropic', weekly(40), t0, store);
+    windowBurn('anthropic', weekly(40.2), t0 + 40 * MIN, store);
+    const burn = windowBurn('anthropic', weekly(40.2), t0 + 40 * MIN - back, store);
+    assert.equal(burn !== undefined, back === 5000, `${back} ms`);
+    assert.equal([...store.values()][0].list[0].at, first, `${back} ms`);
+  }
 });
 
 test('L-a: a full store evicts expired entries first, else the least recently sampled one', () => {

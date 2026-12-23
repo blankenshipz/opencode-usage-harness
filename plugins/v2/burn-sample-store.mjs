@@ -6,8 +6,8 @@ import fs from 'node:fs';
 import path from 'node:path';
 import crypto from 'node:crypto';
 
-export const TRAIL_MS = 3 * 3600_000, MAX_WINDOWS = 64, MAX_SAMPLES = 96;
-const VERSION = 1, MAX_BYTES = 512 * 1024, MAX_KEY_LENGTH = 512, MAX_FUTURE_MS = 5000, STALE_TEMP_MS = 10 * 60_000;
+export const TRAIL_MS = 3 * 3600_000, MAX_WINDOWS = 64, MAX_SAMPLES = 96, MAX_FUTURE_MS = 5000;
+const VERSION = 1, MAX_BYTES = 512 * 1024, MAX_KEY_LENGTH = 512, STALE_TEMP_MS = 10 * 60_000;
 
 const ownedByUs = stat => typeof process.getuid !== 'function' || stat.uid === process.getuid();
 const lastAt = entry => entry.list.at(-1).at;
