@@ -125,6 +125,9 @@ const AG = { short: 'ABCGgmpW', long: ['--after', '--before', '--context', '--de
   flags: ['--hidden', '--unrestricted', '--skip-vcs-ignores', '--all-types', '--all-text', '--follow', '--count', '--invert-match', '--files-with-matches', '--files-without-matches', '--literal', '--silent'] };
 const ACK = { short: 'ABCgmtT', long: ['--after-context', '--before-context', '--context', '--match', '--max-count', '--output', '--pager', '--type', '--type-add', '--type-set', '--type-del', '--ignore-dir', '--ignore-directory', '--ignore-file', '--files-from', '--ackrc'],
   flags: ['--count', '--follow', '--invert-match', '--files-with-matches', '--files-without-matches', '--literal', '--ignore-case'] };
+// yq v4, with -L of the jq wrapper of the same name. -s is not listed: there it is --slurp, in v4 --split-exp.
+const YQ = { short: 'fLopI', long: ['--from-file', '--front-matter', '--output-format', '--input-format', '--indent', '--split-exp', '--split-exp-file', '--expression', '--csv-separator', '--tsv-separator', '--xml-attribute-prefix', '--xml-content-name', '--xml-directive-name', '--xml-proc-inst-prefix', '--lua-prefix', '--lua-suffix', '--properties-separator', '--string-interpolation'],
+  flags: ['--null-input', '--inplace', '--exit-status', '--no-colors', '--colors', '--no-doc', '--prettyPrint', '--unwrapScalar', '--verbose', '--nul-output'] };
 const CP = { short: 'St', long: ['--suffix', '--target-directory', '--mode', '--owner', '--group'], flags: ['--recursive', '--archive', '--symbolic-link', '--link', '--force', '--no-target-directory', '--reflink', '--remove-destination', '--backup', '--preserve', '--parents', '--dereference', '--no-clobber', '--update', '--verbose', '--interactive'] };
 export const CURL = { short: 'AbcCdDeEFHKmoPQrTuUwxXyYz', long: ['--data', '--data-binary', '--data-ascii', '--data-raw', '--data-urlencode', '--json', '--form', '--form-string', '--upload-file', '--output', '--output-dir', '--url', '--url-query', '--header',
   '--proxy-header', '--user', '--proxy-user', '--oauth2-bearer', '--user-agent', '--cookie', '--cookie-jar', '--proxy', '--config', '--cacert', '--capath', '--cert', '--key', '--referer', '--max-time', '--connect-timeout', '--write-out', '--request', '--retry', '--retry-delay',
@@ -169,13 +172,16 @@ function tarRoles(args) {
   const extracts = hasOpt(parsed, '-x', '--extract', '--get');
   const [dir] = optValues(parsed, '-C', '--directory').slice(-1);
   const archive = optValues(parsed, '-f', '--file').filter(value => textOf(value) !== '-' && !isRemote(value));
-  const out = roles({ dir, excludes: [...optValues(parsed, '--exclude')], texts: [...optValues(parsed, '--to-command', '-I', '--use-compress-program', '--rsh-command'),
+  const out = roles({ dir, excludes: [...optValues(parsed, '--exclude')], used: leftOut(args, parsed, '--exclude'), texts: [...optValues(parsed, '--to-command', '-I', '--use-compress-program', '--rsh-command'),
     ...optValues(parsed, '--checkpoint-action').map(value => afterLead(value, /^exec=/)).filter(Boolean)], stdinNames: creates ? optValues(parsed, '-T', '--files-from') : [] });
   if (creates) { out.trees = parsed.operands; out.overwrites = archive.map(value => ({ value, base: true })); if (hasOpt(parsed, '--remove-files')) out.deletes = parsed.operands; }
   if (extracts && !hasOpt(parsed, '-O', '--to-stdout')) out.writeDirs = [dir ?? Lit('.')];
   if (!creates) out.reads = archive.map(value => ({ value, base: true }));
   return out;
 }
+
+/** Names a command leaves out, in both spellings (`--exclude x`, `--exclude=x`): they are not files it reads. */
+const leftOut = (args, parsed, ...names) => [...optValues(parsed, ...names), ...args.filter(value => knownValues(value).length && isExact(value) && knownValues(value).every(text => /^--exclude(-dir)?=/.test(text)))];
 
 const grepRoles = (args, spec, name) => {
   const parsed = parseArgs(args, spec);
@@ -188,7 +194,8 @@ const grepRoles = (args, spec, name) => {
   return roles({ reads: files, search: { name, parsed, patterns, paths: operands,
     recursive: /^(rg|ag|ack|rgrep|ugrep|ug)$/.test(name) || hasOpt(parsed, '-r', '-R', '--recursive', '--dereference-recursive') || optValues(parsed, '-d', '--directories').some(value => textOf(value) === 'recurse'),
     quiet: (name !== 'ag' && hasOpt(parsed, '-q', '--quiet', '--silent')) || hasOpt(parsed, '-c', '--count') || (listOnly && name !== 'rg') },
-    data: [...patterns, ...(name === 'ag' || name === 'ack' ? optValues(parsed, '--ignore', '--ignore-dir', '--ignore-directory') : [])] });
+    data: [...patterns, ...(name === 'ag' || name === 'ack' ? optValues(parsed, '--ignore', '--ignore-dir', '--ignore-directory') : [])],
+    used: leftOut(args, parsed, '--exclude', '--exclude-dir') });
 };
 
 /** Operand roles of a command that touches files, or null when the command is not modelled. */
@@ -198,12 +205,15 @@ export function operandRoles(name, args) {
     const out = roles({ reads: name === 'openssl' || name === 'sqlite3' ? [] : parsed.operands });
     if (READERS[name] === DIFF) {
       out.reads.push(...optValues(parsed, '--from-file', '--to-file'));
-      if (hasOpt(parsed, '-r', '--recursive') && !hasOpt(parsed, '-q', '--brief')) {
+      out.used = leftOut(args, parsed, '-x', '--exclude');
+      if (!hasOpt(parsed, '-q', '--brief')) {
+        out.excludes = optValues(parsed, '-x', '--exclude');
         // Of a file that only one of two trees has, diff prints just the name; -N and -P print it, and names may be paired without their case.
-        out.paired = out.reads.length === 2 && !hasOpt(parsed, '-N', '-P', '--new-file', '--unidirectional-new-file', '--ignore-file-name-case');
-        out.trees = out.reads; out.reads = []; out.excludes = optValues(parsed, '-x', '--exclude');
+        const paired = !hasOpt(parsed, '-N', '-P', '--new-file', '--unidirectional-new-file', '--ignore-file-name-case');
+        if (hasOpt(parsed, '-r', '--recursive')) { out.paired = paired && out.reads.length === 2; out.trees = out.reads; out.reads = []; } else { out.paired = paired; out.shallow = [...out.reads]; }
       }
     }
+    if (name === 'sdiff') { out.paired = true; out.shallow = [...out.reads]; }
     // `openssl x509` parses certificates only: its input is used, not shown as is.
     if (name === 'openssl' && textOf(args[0]) !== 'x509') out.reads = [...args.keys()].filter(i => textOf(args[i]) === '-in' && args[i + 1]).map(i => args[i + 1]);
     if (name === 'openssl') out.overwrites = [...args.keys()].filter(i => textOf(args[i]) === '-out' && args[i + 1]).map(i => ({ value: args[i + 1] }));
@@ -229,14 +239,21 @@ export function operandRoles(name, args) {
         if (/^--(indent|tab)$/.test(text ?? '')) { i += Number(text === '--indent'); continue; }
         kept.push(args[i]);
       }
-      const parsed = parseArgs(kept, { short: 'fL', long: ['--from-file'] });
-      const files = optValues(parsed, '-f', '--from-file');
+      const yq = name === 'yq';
+      const parsed = parseArgs(kept, yq ? YQ : { short: 'fL', long: ['--from-file'] });
+      const files = optValues(parsed, '--from-file', ...(yq ? [] : ['-f']));
+      const stated = yq ? optValues(parsed, '--expression') : [];
+      // yq: -f is --front-matter or a program file, -s is --split-exp (with a value) or --slurp (without).
+      // Which operand is the program depends on it, so the leading ones are judged as a program and as a file.
+      const slurp = yq && hasOpt(parsed, '-s');
+      const either = slurp || (yq && hasOpt(parsed, '-f'));
       // `yq e PROGRAM FILE...`: the subcommand is not the program. A single word after it may be either.
-      const sub = name === 'yq' && /^(e|eval|ea|eval-all)$/.test(textOf(parsed.operands[0]) ?? '');
+      const sub = yq && /^(e|eval|ea|eval-all)$/.test(textOf(parsed.operands[0]) ?? '');
       const operands = sub ? parsed.operands.slice(1) : parsed.operands;
-      const program = operands.slice(0, files.length ? 0 : 1);
-      return roles({ reads: [...reads, ...files, ...operands.slice(program.length), ...(sub && operands.length === 1 ? program : [])], data: program,
-        overwrites: name === 'yq' && hasOpt(parsed, '-i', '--inplace') ? operands.slice(1).map(value => ({ value })) : [] });
+      const first = files.length || stated.length ? 0 : 1; // the first file among the operands
+      const program = operands.slice(0, first && 1 + Number(slurp));
+      return roles({ reads: [...reads, ...files, ...(yq ? optValues(parsed, '-f', '--split-exp-file') : []), ...operands.slice(program.length), ...(either || (sub && operands.length === 1) ? program : [])], data: [...stated, ...optValues(parsed, '--split-exp'), ...program],
+        overwrites: yq && hasOpt(parsed, '-i', '--inplace') ? operands.slice(first).map(value => ({ value })) : [] });
     }
     case 'sort': {
       const parsed = parseArgs(args, { short: 'koStT', long: ['--key', '--output', '--buffer-size', '--field-separator', '--temporary-directory', '--files0-from', '--parallel'] });
@@ -304,7 +321,7 @@ export function operandRoles(name, args) {
       const target = parsed.operands.length > 1 ? parsed.operands.at(-1) : null;
       const sources = target ? parsed.operands.slice(0, -1) : parsed.operands;
       const dry = hasOpt(parsed, '-n', '--dry-run');
-      return roles({ trees: sources.filter(value => !isRemote(value)), excludes: optValues(parsed, '--exclude'), texts: optValues(parsed, '-e', '--rsh', '--rsync-path'), stdinNames: optValues(parsed, '--files-from'),
+      return roles({ trees: sources.filter(value => !isRemote(value)), excludes: optValues(parsed, '--exclude'), used: leftOut(args, parsed, '--exclude'), texts: optValues(parsed, '-e', '--rsh', '--rsync-path'), stdinNames: optValues(parsed, '--files-from'),
         writeDirs: target && !dry && !isRemote(target) ? [target] : [], remoteDeletes: removing && !dry && target && isRemote(target) ? [target] : [], moves: hasOpt(parsed, '--remove-source-files') ? sources.filter(value => !isRemote(value)) : [] });
     }
     case 'scp': case 'sftp': {

@@ -672,6 +672,21 @@ class Classifier {
     if (found === 'yes' || (found === 'missing' && root && !patterns.some(pattern => globMatches(pattern, '.env', { dots: true })))) this.deny('secret', `${what} reads everything below ${JSON.stringify(text)}, which holds secret files`, 'S2');
     else if (found === 'unknown') this.ask(`${what} reads a tree too large to check for secret files (${JSON.stringify(text)})`, 'S2');
   }
+  /** `diff a b` with directories: the files directly in them. paired: only those that another operand has too are printed. */
+  readLevel(value, others, call, { what, excludes, paired }) {
+    if (call.remote || call.container) return;
+    const paths = operand => knownValues(operand).flatMap(text => this.paths(text, call));
+    const beside = others.flatMap(paths);
+    const twins = beside.filter(isDirectory);
+    // A file is compared with the one file of that name; -N takes a path that is not there for an empty directory.
+    if (!twins.length && (paired || !beside.some(target => !fs.existsSync(target)))) return;
+    const accept = paired ? (file, relative) => twins.some(dir => fs.existsSync(path.posix.join(dir, relative))) : undefined;
+    for (const target of paths(value).filter(isDirectory)) {
+      const found = this.census(target, { exclude: excludes.flatMap(knownValues), accept, maxDepth: 1 });
+      if (found === 'yes') this.deny('secret', `${what} compares the files in ${JSON.stringify(target)}, which holds secret files`, 'S2');
+      else if (found === 'unknown') this.ask(`${what} compares a directory too large to check for secret files (${JSON.stringify(target)})`, 'S2');
+    }
+  }
   readGlobs(value, call, { tree, what }) {
     for (const { pattern, matched } of value.globs) {
       if (matched || (!isExact(value) && this.pattern(value) !== pattern && value.kind !== 'prefix')) continue;
@@ -728,6 +743,7 @@ class Classifier {
     const label = name;
     for (const item of roles.reads) { const { value = item, base } = item.kind ? {} : item; this.read(value, call, { sink: roles.sink && !base, what: label }); }
     for (const value of roles.trees) this.read(value, roles.dir ? this.child(call, { chdir: roles.dir }) : call, { tree: true, sink: true, what: label, excludes: roles.excludes, other: roles.paired ? roles.trees.find(tree => tree !== value) : undefined });
+    for (const value of roles.shallow ?? []) this.readLevel(value, roles.shallow.filter(dir => dir !== value), call, { what: label, excludes: roles.excludes, paired: roles.paired });
     if (roles.search) this.search(roles.search, call);
     for (const { value, created, base, link, dirs } of roles.overwrites) {
       // `cp .env.example .env` creates a secret file from a public one.
@@ -908,6 +924,13 @@ class Classifier {
         const found = analyzeJq(program);
         if (found.environment) this.dump(`${name} prints the environment or a secret variable`, call);
         else if (found.computed) this.ask(`${name} prints a variable named at run time`, 'S4');
+        if (name !== 'yq') continue;
+        // yq: envsubst fills in "$NAME" from the environment, load(), load_str(), strload(), ... read a file.
+        if (/\benvsubst\b/.test(program) && [...program.matchAll(/\$\{?([A-Za-z_]\w*)/g)].some(([, variable]) => isSecretName(variable))) this.dump('yq prints a secret variable', call);
+        for (const [, literal] of program.matchAll(/\b(?:(?:str|xml|props?|base64)_?)?load(?:_?(?:str|xml|x|props?|base64))?\s*\(\s*(?:"([^"\\]*)"\s*\))?/g)) {
+          if (literal === undefined) this.ask('yq loads a file named at run time', 'S3');
+          else this.read(Lit(literal), call, { sink: true, what: 'yq load' });
+        }
       }
     }
     const printer = credentialPrinter(name, args);
@@ -1208,6 +1231,14 @@ class Classifier {
         }
         return;
       }
+      case 'diff': {
+        // Outside the index git compares two trees with everything below them, and prints files that only one of them has.
+        const parsed = parseArgs(args, { short: 'SGOl', long: ['--output', '--diff-filter', '--word-diff-regex', '--src-prefix', '--dst-prefix', '--line-prefix', '--inter-hunk-context'],
+          flags: ['--no-index', '--name-only', '--name-status', '--stat', '--shortstat', '--numstat', '--summary', '--compact-summary', '--dirstat', '--raw', '--quiet', '--no-quiet', '--no-patch', '--patch', '--patch-with-stat', '--patch-with-raw', '--unified', '--binary', '--exit-code', '--cached', '--staged', '--no-ext-diff', '--no-color', '--no-renames', '--no-prefix'] });
+        if (hasOpt(parsed, '--no-index') && !this.namesOnly(parsed)) for (const value of parsed.operands) this.read(value, call, { tree: true, sink: true, what: 'git diff --no-index' });
+        this.secretArguments('git', args, call);
+        return;
+      }
       case 'status': case 'check-ignore': case 'check-attr': case 'ls-files': return;
       default: {
         const alias = !GIT_VERBS.has(verb) && /^[A-Za-z0-9][\w.-]*$/.test(verb) && isExact(call.cwd) ? this.opts.gitAlias?.(verb, knownValues(call.cwd)[0]) : undefined;
@@ -1215,6 +1246,13 @@ class Classifier {
         this.secretArguments('git', args, call);
       }
     }
+  }
+  /** `git diff` prints no file contents. `--stat -p` does; of -s and -p the last one counts. */
+  namesOnly(parsed) {
+    if (hasOpt(parsed, '--name-only', '--name-status') || (hasOpt(parsed, '--quiet') && !hasOpt(parsed, '--no-quiet'))) return true;
+    const last = parsed.opts.findLast(({ name }) => /^(-[spuU]|--(no-patch|patch|patch-with-stat|patch-with-raw|unified|binary))$/.test(name))?.name;
+    if (last) return last === '-s' || last === '--no-patch';
+    return !hasOpt(parsed, '--check') && hasOpt(parsed, '--stat', '--shortstat', '--numstat', '--summary', '--compact-summary', '--dirstat', '--raw');
   }
   /** X2: destructive git must run in a repository inside the project. */
   repository(call, { workTree, gitDir }, what) {

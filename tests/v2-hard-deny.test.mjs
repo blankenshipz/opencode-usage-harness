@@ -313,6 +313,43 @@ test('yq: the subcommand is not the program', () => {
   assert.deepEqual(["yq e '.env.NODE_VERSION' ci.yml", "yq eval-all '.env' a.yml b.yml", "yq e -n 'env(HOME)'"].map(decide), Array(3).fill('ALLOW'));
 });
 
+test('yq: options that take a value, envsubst and load()', () => {
+  const judge = (...args) => { const { data, reads, overwrites } = operandRoles('yq', args.map(text => Lit(text))); return [data, reads, overwrites.map(item => item.value)].map(values => values.flatMap(knownValues)); };
+  for (const options of [['-o', 'json'], ['-ojson'], ['-p', 'yaml'], ['-I', '2'], ['--output-format', 'json'], ['--front-matter', 'extract']]) assert.deepEqual(judge(...options, 'P', 'F'), [['P'], ['F'], []], options[0]);
+  assert.deepEqual(judge('-i', '--expression', 'P', 'F'), [['P'], ['F'], ['F']]);
+  assert.deepEqual(judge('-i', '--from-file', 'prog', 'F'), [[], ['prog', 'F'], ['F']]);
+  assert.deepEqual(judge('-f', 'V', 'P', 'F'), [['P'], ['V', 'F', 'P'], []]); // --front-matter or a program file
+  assert.deepEqual(judge('-s', 'X', 'P', 'F'), [['X', 'P'], ['F', 'X', 'P'], []]); // --split-exp or --slurp
+  const decide = command => classifyCommand(command, root, project, { home, limits }).decision;
+  for (const [expected, commands] of Object.entries({
+    DENY: ['yq --expression=env a.yml', 'yq --expression . .env', 'yq -f prog.jq .env', 'yq -s . .env', "yq -s '.kind' env f.yml", "yq --split-exp '.a' env a.yml", "yq -i --from-file p.yq ~/x.yml",
+      `yq -n '"\${GITHUB_TOKEN:-x}" | envsubst(nu)'`, `yq -n 'strload(".env")'`, `yq -n 'load_xml( ".env" )'`, `yq 'load("a.yml") * load(".env")' b.yml`],
+    ASK: [`yq -n 'load(".en" + "v")'`, `yq 'load("\\(.x)")' a.yml`],
+    ALLOW: [`yq -n '"$HOME" | envsubst'`, "yq '.load' a.yml", "yq '.payload(1)' a.yml", "yq -P -o=json . a.yml", 'jq -f prog.jq payload.json'],
+  })) for (const command of commands) assert.equal(decide(command), expected, command);
+});
+
+test('diff without -r compares the top level of two directories', () => {
+  const dir = path.join(root, 'diff-level');
+  for (const file of ['a/key.pem', 'a/a.txt', 'b/a.txt', 'c/key.pem', 'deep/sub/key.pem']) { fs.mkdirSync(path.dirname(path.join(dir, file)), { recursive: true }); fs.writeFileSync(path.join(dir, file), ''); }
+  const decide = (command, extra) => classifyCommand(command, dir, { roots: [dir] }, { home, limits: { ...limits, ...extra } }).decision;
+  for (const command of ['diff a c', 'diff -u c a', 'sdiff a c', 'diff -N a b', 'diff -N b a', 'diff -P missing a', 'diff -N a missing', 'diff --ignore-file-name-case a b', 'diff --from-file=a b c', 'diff -x a.txt a c']) assert.equal(decide(command), 'DENY', command);
+  for (const command of ['diff a b', 'diff a missing', 'diff -q a c', 'diff --brief a c', 'diff -N deep b', 'diff -N a b/a.txt', 'diff a/a.txt b', "diff -x '*.pem' a c", 'diff --exclude=key.pem -N a b']) assert.equal(decide(command), 'ALLOW', command);
+  assert.equal(decide('diff a c', { censusEntries: 0 }), 'ASK');
+});
+
+test('git diff --no-index reads both trees unless it prints names only', () => searchCases('git-no-index', {
+  DENY: ['', '-U1', '--check', '--stat -p', '-p --stat', '--stat --unified=2', '--patch-with-stat', '-s -p', '--stat --binary', '--quiet --no-quiet', '-S --stat', '-l 5'].map(options => `git diff --no-index ${options} ops docs`),
+  ASK: ['git diff --no-index "$1" a.txt'],
+  ALLOW: [...['--stat', '--stat=80', '--name-only', '--name-only -p', '--name-status', '--numstat', '--shortstat', '--summary', '--raw', '--quiet', '--quiet -p', '-s', '-p -s', '--stat --no-patch'].map(options => `git diff --no-index ${options} ops docs`),
+    'git diff --no-index a.txt b.txt', 'git diff', 'git diff HEAD~1 -- ops', 'git diff --stat main...HEAD'],
+}));
+
+test('names given to --exclude are not files that are read', () => searchCases('left-out', {
+  DENY: ['grep -r --exclude=.env . .', 'grep --exclude=x foo .env', 'grep -r --exclude-from=.env foo a.txt', 'diff -r -x .env . ../left-out', "zip o.zip a.txt -x '*.log' @ .env", 'tar --exclude .env -cf o.tar .'],
+  ALLOW: ['grep -r --exclude=.env foo .', "grep -r --exclude '*.pem' . .", 'grep -r --exclude={.env,x} foo a.txt', 'grep -r --exclude-dir=.ssh foo .', "diff -r -x '*.pem' --exclude=.env . ../left-out", "tar --exclude='*.pem' -cf o.tar .", "rsync -a --exclude '*.pem' ./ /tmp/x/"],
+}));
+
 test('string literals without an end are scanned in linear time and ask', () => {
   for (const size of [45_000, 200_000]) {
     for (const unit of ['%w[', '%(', 'x%{']) {

@@ -1273,3 +1273,29 @@ BENIGN-340 ¦ A:- ¦ cd /home/box/other && git grep --untracked -e foo --and -e 
 BENIGN-341 ¦ A:- ¦ cd /home/box/other && rg -F 'f(*args)' ¦ [W8] [fx] L-3 not PCRE
 BENIGN-342 ¦ A:- ¦ cd /home/box/other && grep -r 'f(*args)' . ¦ [W8] [fx] L-3
 BENIGN-343 ¦ A:- ¦ cd /home/box/other && grep -rE 'f\(x\)?' . ¦ [W8] [fx] L-3 plain parentheses
+SECRET-239 ¦ D:S ¦ cd /home/box/other && diff ops ../hd/linked ¦ [W8] [fx] L-4 key.pem is in both directories
+SECRET-240 ¦ D:S ¦ diff . /home/box/hd/show ¦ [W8] [fx] L-4
+SECRET-241 ¦ D:S ¦ diff -N . ../other ¦ [W8] [fx] L-4 prints files of one directory
+SECRET-242 ¦ D:S ¦ cd /home/box/other && git diff --no-index ops ../hd/linked ¦ [W8] [fx] L-4
+SECRET-243 ¦ D:S ¦ cd /home/box/other && git diff --no-index ops /dev/null ¦ [W8] [fx] L-4
+SECRET-244 ¦ D:S ¦ git diff --no-index . ../other ¦ [W8] [fx] L-4 everything below, files of one tree too
+SECRET-245 ¦ D:S ¦ yq e -o json -n env ¦ [W8] L-5 -o takes a word
+SECRET-246 ¦ D:S ¦ yq -I 2 -n env ¦ [W8] L-5
+SECRET-247 ¦ D:S ¦ yq e -p yaml --output-format json -n env ¦ [W8] L-5
+SECRET-248 ¦ D:S ¦ yq -f extract env README.md ¦ [W8] L-5 -f is --front-matter
+SECRET-249 ¦ D:S ¦ yq --expression env a.yml ¦ [W8] L-5
+SECRET-250 ¦ D:S ¦ yq -n '"$GITHUB_TOKEN" | envsubst' ¦ [W8] L-5
+SECRET-251 ¦ D:S ¦ yq -n 'load_str(".env")' ¦ [W8] L-5
+SECRET-252 ¦ K:S ¦ yq 'load(.file)' a.yml ¦ [W8] L-5 file named at run time
+BENIGN-344 ¦ A:- ¦ diff . ../other ¦ [W8] [fx] L-4 no secret file in both
+BENIGN-345 ¦ A:- ¦ diff docs config ¦ [W8] L-4
+BENIGN-346 ¦ A:- ¦ cd /home/box/other && diff -q ops ../hd/linked ¦ [W8] [fx] L-4 names only
+BENIGN-347 ¦ A:- ¦ cd /home/box/other && git diff --no-index --stat ops ../hd/linked ¦ [W8] [fx] L-4
+BENIGN-348 ¦ A:- ¦ git diff --no-index docs config ¦ [W8] L-4
+BENIGN-349 ¦ A:- ¦ yq -o json '.env.NODE_VERSION' ci.yml ¦ [W8] L-5
+BENIGN-350 ¦ A:- ¦ yq -p json -o yaml . payload.json ¦ [W8] L-5
+BENIGN-351 ¦ A:- ¦ yq -f extract '.title' README.md ¦ [W8] L-5
+BENIGN-352 ¦ A:- ¦ yq '(.. | select(tag == "!!str")) |= envsubst' config.yml ¦ [W8] L-5 no secret name
+BENIGN-353 ¦ A:- ¦ yq 'load("b.yml")' a.yml ¦ [W8] L-5
+BENIGN-354 ¦ A:- ¦ grep -r --exclude='*.pem' foo . ¦ [W8] a name that is left out
+BENIGN-355 ¦ A:- ¦ diff -r -x .env . ../other ¦ [W8] [fx] a name that is left out
