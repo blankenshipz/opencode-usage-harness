@@ -6,6 +6,7 @@ import signal
 import tempfile
 import unittest
 from pathlib import Path
+from unittest.mock import patch
 from src.compression_metrics import MAX_RECORDS, STRATEGIES, compression_metrics
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -14,11 +15,11 @@ class CompressionMetricsTest(unittest.TestCase):
     def test_metadata_only_scoped_and_corruption_tolerant(self):
         with tempfile.TemporaryDirectory() as d:
             root = Path(d)
-            for name, session, created in [('one', 's', 50), ('other', 'else', 50), ('old', 's', 1)]:
+            for name, session, created in [('1' * 64, 's', 50), ('2' * 64, 'else', 50), ('3' * 64, 's', 1)]:
                 folder=root/name; folder.mkdir()
                 (folder/'metadata.json').write_text(json.dumps({'session_id':session,'created_ms':created,'strategy':'json-table','original_chars':9000,'projected_chars':2000}))
                 (folder/'original.txt').write_bytes(b'not read\xff')
-            bad=root/'bad';bad.mkdir();(bad/'metadata.json').write_text('bad')
+            bad=root/('b' * 64);bad.mkdir();(bad/'metadata.json').write_text('bad')
             result=compression_metrics(root,session_ids={'s'},cutoff_ms=10,now_ms=100)
             self.assertEqual(result['prepared_results'],1)
             self.assertEqual(result['reduced_chars'],7000)
@@ -32,10 +33,11 @@ class CompressionMetricsTest(unittest.TestCase):
                       'path-prefix', 'grep-lines', 'grep-groups', 'git-summary', 'diff-context-preview']
         with tempfile.TemporaryDirectory() as d:
             root = Path(d) / 'store'
-            for name in strategies:
-                (root/name).mkdir(parents=True)
-                (root/name/'metadata.json').write_text(json.dumps({'session_id': 's', 'created_ms': 50, 'strategy': name,
-                                                                   'original_chars': 9000, 'projected_chars': 2000}))
+            for i, name in enumerate(strategies):
+                folder = root / f'{i:064x}'
+                folder.mkdir(parents=True)
+                (folder/'metadata.json').write_text(json.dumps({'session_id': 's', 'created_ms': 50, 'strategy': name,
+                                                                 'original_chars': 9000, 'projected_chars': 2000}))
             result = compression_metrics(root, session_ids={'s'}, cutoff_ms=10, now_ms=100)
         self.assertEqual(result['prepared_results'], 10)
         self.assertEqual(result['invalid_records'], 0)
@@ -165,6 +167,57 @@ class CompressionMetricsTest(unittest.TestCase):
                 (root / name / 'metadata.json').write_text(self.metadata())
             result = self.measure(root)
         self.assertEqual((result['prepared_results'], result['invalid_records']), (1, 0))
+
+    def test_directories_without_a_record_name_are_ignored(self):
+        with tempfile.TemporaryDirectory() as d:
+            root = Path(d) / 'store'
+            for name in ('bad', 'a' * 63, 'a' * 65, 'A' * 64):
+                (root / name).mkdir(parents=True)
+                (root / name / 'metadata.json').write_text(self.metadata())
+            result = self.measure(root)
+        self.assertEqual((result['prepared_results'], result['invalid_records']), (0, 0))
+
+    def test_stray_directories_use_no_record_slots(self):
+        with tempfile.TemporaryDirectory() as d:
+            root = Path(d) / 'store'
+            for name in [f'stray-{i}' for i in range(MAX_RECORDS + 1)] + ['a' * 64]:
+                (root / name).mkdir(parents=True)
+                (root / name / 'metadata.json').write_text(self.metadata())
+            # Fixed order: every stray comes before the record.
+            files = sorted(root.glob('*/metadata.json'), key=lambda file: file.parent.name == 'a' * 64)
+            with patch.object(Path, 'glob', return_value=iter(files)):
+                result = self.measure(root)
+        self.assertEqual((result['prepared_results'], result['invalid_records']), (1, 0))
+
+    def measure_with_swap(self, swap_before):
+        """Replaces the record with a link to an outside one just before the first matching os.open."""
+        with tempfile.TemporaryDirectory() as d:
+            record, outside = Path(d) / 'store' / ('a' * 64), Path(d) / 'outside'
+            record.mkdir(parents=True); outside.mkdir()
+            (record / 'metadata.json').write_text(self.metadata())
+            (outside / 'metadata.json').write_text(self.metadata().replace('2000', '1000'))
+            real_open, swapped = os.open, []
+
+            def swapping_open(path, *args, **kwargs):
+                if not swapped and swap_before(Path(path)):
+                    swapped.append(path)
+                    record.rename(Path(d) / 'moved')
+                    record.symlink_to(outside)
+                return real_open(path, *args, **kwargs)
+
+            with patch('os.open', swapping_open):
+                result = self.measure(record.parent)
+            self.assertEqual(len(swapped), 1)
+        return result
+
+    def test_record_swapped_for_a_link_before_it_is_opened_is_invalid(self):
+        result = self.measure_with_swap(lambda path: True)
+        self.assertEqual((result['prepared_results'], result['invalid_records']), (0, 1))
+
+    def test_record_swapped_after_its_directory_is_opened_reads_the_real_one(self):
+        result = self.measure_with_swap(lambda path: path.name == 'metadata.json')
+        self.assertEqual((result['prepared_results'], result['invalid_records']), (1, 0))
+        self.assertEqual(result['projected_chars'], 2000)
 
     def test_diagnostics_reads_refuse_fifos_links_and_large_files(self):
         event = json.dumps({'version': 1, 'type': 'original_read_failed', 'session_id': 's', 'created_ms': 50})

@@ -30,7 +30,7 @@ class HarnessMetricsTest(unittest.TestCase):
     def test_compression_uses_configured_runtime_state_root(self):
         db, ownership = self.fixture()
         state = db.parent / "isolated-runtime-state"
-        store = state / "tool-output-store" / "fixture"
+        store = state / "tool-output-store" / ("a" * 64)
         store.mkdir(parents=True)
         (store / "metadata.json").write_text(json.dumps({"session_id": "child", "created_ms": 1001, "original_chars": 200, "projected_chars": 100, "strategy": "json-whitespace"}))
         with patch.dict("os.environ", {"HARNESS_STATE_DIR": str(state)}):

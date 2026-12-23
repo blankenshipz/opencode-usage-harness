@@ -212,6 +212,8 @@ export function createMaskStore(directory = statePath('tool-output-store', 'mask
   return save;
 }
 
+// Read errors that may never go away, unlike EMFILE and similar.
+const LASTING_READ_ERRORS = new Set(['EACCES', 'EPERM', 'EIO']);
 async function treeBytes(io, directory) {
   let total = 0;
   for (const name of await io.readdir(directory).catch(() => [])) {
@@ -226,7 +228,9 @@ async function treeBytes(io, directory) {
 // 4. while the store is above highWaterBytes, the least recently active sessions idle at
 //    least minIdleMs, until it is below lowWaterBytes.
 // Never removes anything belonging to a session active within minIdleMs. An original whose owner
-// cannot be read because of a transient error counts toward the size but is kept in this pass.
+// cannot be read because of a transient error (such as EMFILE) counts toward the size but is kept
+// in this pass. EACCES, EPERM and EIO can last forever, so after maxIdleMs such an original becomes
+// an orphan, unless the state of a session active within maxIdleMs refers to it or cannot be read.
 export async function pruneMaskStore({ maskDir = statePath('tool-output-store', 'masked'), stateDir = statePath('observation-masking'),
   io = fs, now = Date.now(), limits = {} } = {}) {
   const l = { ...PRUNE_DEFAULTS, ...limits };
@@ -235,7 +239,9 @@ export async function pruneMaskStore({ maskDir = statePath('tool-output-store', 
   try { if ((await io.lstat(maskDir)).isSymbolicLink()) return result; } catch { /* absent store: prune state only */ }
   // Session activity from the state files.
   const states = new Map(); // state file name -> mtimeMs
-  for (const name of await io.readdir(stateDir).catch(() => [])) {
+  let statesComplete = true; // false when a state file may exist that `states` does not list
+  const stateMissed = error => { if (error?.code !== 'ENOENT') statesComplete = false; };
+  for (const name of await io.readdir(stateDir).catch(error => { stateMissed(error); return []; })) {
     if (STATE_TEMP_FILE.test(name)) { // a crash between createStateStore's write and rename
       const file = path.join(stateDir, name);
       try {
@@ -245,8 +251,27 @@ export async function pruneMaskStore({ maskDir = statePath('tool-output-store', 
       continue;
     }
     if (!/^[a-f0-9]{32}\.json$/.test(name)) continue;
-    try { states.set(name, (await io.lstat(path.join(stateDir, name))).mtimeMs); } catch {}
+    try { states.set(name, (await io.lstat(path.join(stateDir, name))).mtimeMs); } catch (error) { stateMissed(error); }
   }
+  // Whether a session active within maxIdleMs refers to this original. The state files are read
+  // at most once, and only when needed; if any cannot be read, every original counts as referenced.
+  let references;
+  const activeReferences = async () => {
+    if (!statesComplete) return undefined;
+    const found = new Set();
+    for (const [name, mtime] of states) {
+      if (now - mtime > l.maxIdleMs) continue;
+      try {
+        const text = await readRegularFile(io, path.join(stateDir, name), MAX_STATE_BYTES);
+        for (const match of text.matchAll(/([a-f0-9]{64})\/chunks\.jsonl/g)) found.add(match[1]);
+      } catch (error) { if (error?.code !== 'ENOENT') return undefined; }
+    }
+    return found;
+  };
+  const isReferenced = async reference => {
+    const found = await (references ??= activeReferences());
+    return !found || found.has(reference);
+  };
   // Originals grouped by owning session.
   const groups = new Map(); // state name -> {entries:[{dir,bytes,created}]}
   let total = 0;
@@ -268,8 +293,13 @@ export async function pruneMaskStore({ maskDir = statePath('tool-output-store', 
       if (typeof meta?.session_id === 'string') owner = sessionStateName(meta.session_id);
       if (Number.isFinite(meta?.created_ms)) created = meta.created_ms;
     } catch (error) {
-      // Only metadata that is definitely unusable makes this an orphan.
-      if (error?.code !== 'ENOENT' && !(error instanceof SyntaxError) && !isUnsafeFileError(error)) continue;
+      // Metadata that is definitely unusable makes this an orphan. After another error it is one
+      // only if the error may be permanent, the original is old and no active session uses it.
+      if (error?.code !== 'ENOENT' && !(error instanceof SyntaxError) && !isUnsafeFileError(error)) {
+        if (!LASTING_READ_ERRORS.has(error?.code)) continue;
+        try { created = (await io.lstat(dir)).mtimeMs; } catch { continue; }
+        if (now - created <= l.maxIdleMs || await isReferenced(entry.name)) continue;
+      }
     }
     if (created === undefined) { try { created = (await io.lstat(dir)).mtimeMs; } catch { created = now; } }
     const key = owner ?? `orphan:${entry.name}`;

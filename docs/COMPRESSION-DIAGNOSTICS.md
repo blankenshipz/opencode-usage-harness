@@ -7,11 +7,28 @@ reason, local processing duration, character counts, and strategy when one was
 prepared. It never records tool input, output, prompts, paths, snapshot
 references, commands, secrets, model routing data, or provider usage.
 
-Each record has `version: 1`. `candidate` records use a reason such as
-`prepared`, `unsupported_tool`, `below_minimum`, `input_over_budget`,
-`no_useful_projection`, `no_net_saving`, `store_busy`, `store_record_limit`,
-`store_byte_limit`, `disk_reserve`, `projection_over_budget`, `store_not_published`,
-or `processing_failed`. A `native_original_retrieval` record is emitted when a
+Each record has `version: 1`. `candidate` records use the reason `prepared` or
+one of these skip reasons:
+
+- **Call not eligible:** `missing_root_tracking` (the start of the call was not
+  tracked), `tool_changed` (the finished call names another tool than the tracked
+  one), `not_completed`, `protected_tool` (source, edit and control tools),
+  `unsupported_tool`, `non_text_content`.
+- **Text not eligible:** `already_projected`, `below_minimum`, `input_over_budget`
+  (over 1 MiB), `invalid_unicode`.
+- **Projection not used:** `no_useful_projection`, `projection_over_budget`,
+  `no_net_saving`.
+- **Store did not accept it:**
+  - `store_busy`: another process holds the writer lock, or this process's own
+    writer queue is full or did not reach the result within 2 seconds.
+  - `store_record_limit`, `store_byte_limit`, `disk_reserve`: not enough room.
+  - `metadata_over_budget`: the record's metadata would exceed 4 KiB.
+  - `snapshot_conflict`: an unusable record for the same result is in the way,
+    for example one with corrupt metadata. One without metadata is replaced.
+  - `store_not_published`: not stored, with no more specific reason.
+- **Error:** `processing_failed`.
+
+A `native_original_retrieval` record is emitted when a
 native `read` call successfully reads a `chunks.jsonl` or `original.txt` artifact
 at the configured store path. It is an observed call count, not evidence that
 the whole original was read or used by a model. It covers persisted snapshots
@@ -56,10 +73,11 @@ It also reports `store_evictions` (records by reason), `original_read_failures`,
 so it falls as records are evicted; `observed_prepared` does not, but it is limited
 to the diagnostics retention. Do not add the two.
 The metrics reader reads the current file and `.1`, and does not open originals
-or chunk files.
+or chunk files. It counts only record directories named with 64 lowercase
+hexadecimal characters; any other directory in the store is ignored, not reported
+in `invalid_records`.
 
-Protected source/edit/control tools now report `protected_tool`, separately from
-`unsupported_tool`. `skipped_observed_chars` aggregates available bounded text
+`skipped_observed_chars` aggregates available bounded text
 lengths by reason; absent lengths are unknown, not evidence of zero output.
 `savings_status` explicitly reports no observed savings when no projection was
 prepared. These counters never contain source, prompts, paths or model tokens.

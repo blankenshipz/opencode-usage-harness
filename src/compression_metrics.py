@@ -2,6 +2,7 @@
 import io
 import json
 import os
+import re
 import stat
 from collections import Counter
 from itertools import islice
@@ -16,6 +17,8 @@ STRATEGIES = frozenset({
 
 # The store's record limit (MAX_RECORDS in context-compression.mjs).
 MAX_RECORDS = 1024
+# The store names each record directory after a SHA-256 digest.
+RECORD_NAME = re.compile(r'[a-f0-9]{64}')
 EVICTION_REASONS = frozenset({'unverifiable', 'expired', 'capacity'})
 MAX_EVICTION_COUNT = 4096
 MAX_METADATA_BYTES = 4096
@@ -23,12 +26,12 @@ MAX_METADATA_BYTES = 4096
 MAX_DIAGNOSTICS_BYTES = 2 * 1024 * 1024 + 65536
 
 
-def _read_small(path, max_bytes):
+def _read_small(path, max_bytes, dir_fd=None):
     """UTF-8 text of a regular file of at most max_bytes; never follows a link or blocks on a FIFO."""
     flags = os.O_RDONLY
     for name in ('O_NOFOLLOW', 'O_NONBLOCK', 'O_CLOEXEC'):
         flags |= getattr(os, name, 0)
-    fd = os.open(path, flags)
+    fd = os.open(path, flags, dir_fd=dir_fd)
     try:
         info = os.fstat(fd)
         if not stat.S_ISREG(info.st_mode) or info.st_size > max_bytes:
@@ -44,6 +47,19 @@ def _read_small(path, max_bytes):
         os.close(fd)
 
 
+def _read_metadata(file):
+    """Text of a record's metadata.json, read through a handle on the record directory.
+
+    The directory is never a followed link, and swapping it after it is opened has no effect.
+    A symlinked directory raises an OSError (ENOTDIR or ELOOP, depending on the platform).
+    """
+    fd = os.open(file.parent, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC)
+    try:
+        return _read_small(file.name, MAX_METADATA_BYTES, dir_fd=fd)
+    finally:
+        os.close(fd)
+
+
 def compression_metrics(directory, *, session_ids, cutoff_ms, now_ms):
     count = before = after = invalid = 0
     strategies = Counter()
@@ -55,13 +71,11 @@ def compression_metrics(directory, *, session_ids, cutoff_ms, now_ms):
     observed = Counter(count=0, original_chars=0, projected_chars=0)
     diagnostic_files = diagnostic_events = 0
     # Never open original.txt or chunks.jsonl. No provider-dollar estimates.
-    # pathlib's `*` also matches the store's unpublished `.pending-*` directories.
-    records = (file for file in Path(directory).glob('*/metadata.json') if not file.parent.name.startswith('.'))
+    # Other directories, such as `masked` and the unpublished `.pending-*`, are not records.
+    records = (file for file in Path(directory).glob('*/metadata.json') if RECORD_NAME.fullmatch(file.parent.name))
     for file in list(islice(records, MAX_RECORDS)):
         try:
-            if file.parent.is_symlink():
-                raise ValueError('invalid metadata directory')
-            data = json.loads(_read_small(file, MAX_METADATA_BYTES))
+            data = json.loads(_read_metadata(file))
             if not isinstance(data, dict):
                 raise ValueError('invalid metadata object')
             if data.get('session_id') not in session_ids:

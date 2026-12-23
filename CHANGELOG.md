@@ -31,12 +31,12 @@
 
 - **Bounded store reads.** `metadata.json` and duplicate-snapshot reads refuse symlinks, FIFOs and oversize files. Records with such metadata are evicted first; a FIFO there used to block the writer while it held the lock.
 - **Bounded mask reads.** Mask-store metadata (4 KiB) and mask state (16 MiB) are read the same way, so a FIFO can no longer stall pruning or a session's requests.
-- **Writer lock.** A lock left by a process whose PID was reused is recognized by its start identity and removed; a lock that names a live PID without an identity is removed after 15 minutes. Lock reads are bounded, and a writer removes only its own lock.
-- **Writer queue.** A result waits at most 2 seconds for earlier writes, then passes through uncompressed (`store_busy`). Paths that resolve to the same store share one queue.
-- **Unusable duplicates.** A duplicate record that is corrupt or partly removed is skipped as `snapshot_conflict` instead of failing the write.
+- **Writer lock.** A lock left by a process whose PID was reused is recognized by its start identity and removed; a lock that names a live PID without an identity is removed after 15 minutes. Lock reads are bounded, and a writer removes only its own lock. A lock that this process failed to remove is recovered by its next write, and a PID above 2^31-1 counts as unreadable.
+- **Writer queue.** A result waits at most 2 seconds for earlier writes, then passes through uncompressed (`store_busy`). Paths that resolve to the same store share one queue. A result that timed out releases its memory at once instead of when its turn comes.
+- **Unusable duplicates.** A duplicate record without `metadata.json` is replaced. One that is corrupt or missing another file is skipped as `snapshot_conflict` instead of failing the write.
 - **Metadata cap.** The compression and mask stores refuse to write metadata over 4 KiB, before evicting or creating anything.
-- **Pruning keeps originals after a transient error.** A mask original whose metadata cannot be read for a reason such as `EMFILE` is kept in that pass. It used to count as an orphan and could be deleted while its session was active.
-- **Bounded metrics reads.** `harness-metrics` reads compression metadata and diagnostics without following symlinks, blocking on a FIFO or exceeding the size limit, and ignores `.pending-*` directories.
+- **Pruning keeps originals after a transient error.** A mask original whose metadata cannot be read for a reason such as `EMFILE` is kept in that pass. It used to count as an orphan and could be deleted while its session was active. After a lasting error (`EACCES`, `EPERM` or `EIO`) it is removed once it is 7 days old, unless a session active in that time refers to it or such a session's state cannot be read.
+- **Bounded metrics reads.** `harness-metrics` reads compression metadata and diagnostics without following symlinks, blocking on a FIFO or exceeding the size limit, and counts only directories with a 64-hex record name. Each record is read through a handle on its directory, so replacing it with a symlink mid-read cannot redirect the read.
 
 ### Documentation
 
