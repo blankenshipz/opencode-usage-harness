@@ -483,3 +483,37 @@ test('M8: diff with many operands stays within the time budget', () => {
   for (const command of [`diff ${files(1000)}`, `diff --from-file=README.md ${files(2000)}`, `diff ${Array.from({ length: 400 }, (_, i) => `d${i}`).join(' ')}`]) assert.ok(run(command)[1] < 600, command.slice(0, 40));
   assert.equal(run(`diff --from-file=README.md ${files(2000)}`, { limits })[0], 'ALLOW'); // with time to finish
 });
+
+// --- Wave 8 delta review findings ---
+
+// ops holds a secret file, docs does not (yet), changed has another version of it.
+function deltaCases(name, cases) {
+  const dir = path.join(root, name);
+  for (const file of ['ops/key.pem', 'docs/a.txt', 'changed/key.pem', 'dest/a.txt', 'a.txt', 'b.txt']) { fs.mkdirSync(path.dirname(path.join(dir, file)), { recursive: true }); fs.writeFileSync(path.join(dir, file), ''); }
+  for (const [expected, commands] of Object.entries(cases)) for (const command of commands) assert.equal(classifyCommand(command, dir, { roots: [dir] }, { home, limits }).decision, expected, command);
+}
+
+test('delta M1: diff -L takes a label', () => deltaCases('w8-delta-label', {
+  DENY: ['diff -L --exclude=key.pem ops changed', 'diff -rL --exclude=key.pem ops changed', 'diff -L -q ops changed', 'diff -rL -q ops changed', 'diff -L -x -L key.pem ops changed', 'diff -L x a.txt changed/key.pem'],
+  ALLOW: ['diff -L label a.txt b.txt', 'diff -u -L old -L new a.txt b.txt', 'diff -L .env -L b a.txt b.txt', 'diff --label .env a.txt b.txt', 'diff --label=.env a.txt b.txt', 'diff -L x -q ops changed', 'diff -L x --exclude=key.pem ops changed'],
+}));
+
+test('delta M2: diff counts what is created at a path that is not known', () => deltaCases('w8-delta-created', {
+  DENY: ['touch "$(echo docs)/key.pem"', 'mkdir -p "$(echo docs)/key.pem"', 'for f in ops/*; do touch docs/${f##*/}; done', 'ls ops | xargs -I{} touch docs/{}', "ls ops | sed 's,^,docs/,' | xargs touch", 'for d in dest docs; do ls ops | xargs -I% touch $d/%; done',
+    'for d in dest docs; do echo key.pem | xargs -I% touch $d/%; done', 'parallel touch docs/{/} ::: ops/*', 'find ops -type f -execdir touch ../docs/{} \\;', "find ops -type f -exec sh -c 'touch docs/$(basename \"$1\")' _ {} \\;", "bash -c 'touch \"$1\"' _ \"$(echo docs)/key.pem\"",
+    'cp a.txt "docs/$x"', 'mv a.txt "docs/$x"', 'install a.txt "docs/$x"', 'install -d "$x"', 'ln a.txt "docs/$x"', 'ln -s ../a.txt "docs/$x"', 'ln -s "$x" docs', 'ln -s "$(echo docs)" t2; touch t2/key.pem', 'echo x | tee -a "docs/$x"', 'echo x >> "docs/$x"',
+    '(cd "$x" && touch key.pem)', 'touch "docs/k$$.pem" "docs/k$x"', 'touch docs/{1..1200} docs/key.pem'].flatMap(make => [`${make}; diff ops docs`, `${make}; diff -r ops docs`]),
+  ALLOW: ['touch "$x" && diff a.txt b.txt', 'touch "$x" && diff docs dest', 'touch "$x" && diff -r docs dest', 'touch "$x" && diff -q ops docs', "touch \"$x\" && diff -x '*.pem' ops docs", 'mkdir -p "$x"; cp a.txt "docs/$x"',
+    // A name without a slash stays in its directory.
+    'touch "log-$$"; diff ops docs', 'touch "docs/z$$"; diff ops docs', 'ln -s ../a.txt docs/n; diff ops docs', 'ln a.txt docs; diff ops docs', 'install -d docs/n; diff ops docs'],
+}));
+
+test('delta M2: a partly known name is not trusted where a link has it', () => {
+  const dir = path.join(root, 'w8-delta-links');
+  for (const file of ['ops/key.pem', 'docs/a.txt']) { fs.mkdirSync(path.dirname(path.join(dir, file)), { recursive: true }); fs.writeFileSync(path.join(dir, file), ''); }
+  const decide = command => classifyCommand(command, dir, { roots: [dir] }, { home, limits }).decision;
+  assert.equal(decide('touch "log-$$"; diff ops docs'), 'ALLOW');
+  assert.equal(decide('ln -s docs/key.pem log-1; touch "log-$$"; diff ops docs'), 'DENY');
+  fs.symlinkSync('docs/key.pem', path.join(dir, 'log-1'));
+  assert.equal(decide('touch "log-$$"; diff ops docs'), 'DENY');
+});

@@ -14,7 +14,7 @@ import { Lit, Prefix, Unknown, Set as SetOf, evaluateShell, globMatches, isExact
 import { AWKS, COMMAND_CONFIG, COMMAND_VARS, DATA, DISK_TOOLS, ENV_FILE_USERS, EXPANDED_VARS, INTERPRETER, METADATA, NAMES_ONLY, NETWORK, PRINTERS, USED_LONG, USED_SHORT, absorbsInput, afterLead, baseName, certain, credentialPrinter,
   hasOpt, hiddenCommand, isInitProducer, joinWords, operandRoles, optValues, parseArgs, parseFind, peelWrapper, quote, substituteItems, textOf } from './command-specs.mjs';
 import { analyzeAwk, analyzeCode, analyzeJq, analyzeSed, onlyNamed } from './inline-code.mjs';
-import { CRED_DIRS, aboveCredentials, beginLookup, canMatchGit, canMatchSecret, census, contains, expandBraces, gitMetadata, ignoreRules, inCredentialDir, inside, isCodeFile, mayReinclude, neverSecret, prefixRegion, prefixSecret, protectedPath, resolvePhysical, ruleMatches, scratchRootsFor, secret, targetsSecret } from './regions.mjs';
+import { CRED_DIRS, aboveCredentials, beginLookup, canMatchGit, canMatchSecret, census, contains, expandBraces, gitMetadata, ignoreRules, inCredentialDir, inside, isCodeFile, mayReinclude, neverSecret, prefixRegion, prefixSecret, protectedPath, resolvePhysical, ruleMatches, scratchRootsFor, secret, strictlyInside, targetsSecret } from './regions.mjs';
 
 export const CLASSIFY_LIMITS = Object.freeze({ maxMs: 250, maxDepth: 6, maxPeel: 12, maxFindings: 200 });
 const REMOTE_HOME = '/home/~remote-home';
@@ -139,6 +139,9 @@ class Classifier {
     this.findings = [];
     this.links = new Map();
     this.made = []; // physical paths written earlier in this command
+    this.madeIn = []; // { dir, start, end }: an entry of `dir` with a name known only in part
+    this.madeAnywhere = false; // something was written to a path that is not known
+    this.blindLinks = []; // links whose target is not known
     this.censusCache = new Map();
     this.aliases = 0;
     this.gitAliases = new Map(); // set with `git config` earlier in this command
@@ -162,7 +165,7 @@ class Classifier {
   // state: { depth, cwd: Value, vars, options, stdin, remote, container }
   text(value, state) {
     this.tick();
-    if (!isExact(value) || value.multi) { this.ask(`the program text ${show(value)} is built at run time`, 'dynamic-program'); return; }
+    if (!isExact(value) || value.multi || value.placeholder) { this.ask(`the program text ${show(value)} is built at run time`, 'dynamic-program'); return; }
     if (state.depth > this.limits.maxDepth) { this.ask('commands are nested too deeply', 'depth'); return; }
     for (const text of knownValues(value)) this.analyze(text, state);
   }
@@ -315,7 +318,7 @@ class Classifier {
     if (DATA.has(name) || PRINTERS.has(name)) return;
     if (METADATA.has(name)) {
       // `mkdir` of a directory that is there adds nothing to it.
-      if (name === 'touch' || name === 'mkdir') for (const value of parseArgs(args, { short: name === 'touch' ? 'drt' : 'm' }).operands) if (name === 'touch' || !knownValues(value).every(text => this.paths(text, call).every(isDirectory))) this.creates(value, call);
+      if (name === 'touch' || name === 'mkdir') for (const value of parseArgs(args, name === 'touch' ? { short: 'drt', long: ['--date', '--reference', '--time'] } : { short: 'm', long: ['--mode'] }).operands) if (name === 'touch' || !isExact(value) || !isExact(call.cwd) || !knownValues(value).every(text => this.paths(text, call).every(isDirectory))) this.creates(value, call);
       if (!call.remote && !call.container) for (const value of args) if (!value.globs) for (const text of knownValues(value)) if (this.paths(text, call).some(p => protectedPath(p, text))) this.deny('secret', `${name} names the protected location ${JSON.stringify(text)}`, 'S1');
       return;
     }
@@ -705,11 +708,40 @@ class Classifier {
   mayHold(target) {
     this.tick();
     const real = resolvePhysical(target, { links: this.links });
-    return fs.existsSync(real) || this.made.some(made => contains(made, real));
+    return this.madeAnywhere || fs.existsSync(real) || this.made.some(made => contains(made, real)) || this.madeIn.some(({ dir, start, end }) => {
+      if (!strictlyInside(dir, real)) return false;
+      const [entry] = real.slice(dir === '/' ? 1 : dir.length + 1).split('/');
+      return entry.length >= start.length + end.length && entry.startsWith(start) && entry.endsWith(end);
+    });
   }
+  /** `value` is made or written. A path that is not known may be any file, unless it is certain to be in one directory. */
   creates(value, call) {
-    if (call.remote || call.container || this.made.length >= 1000) return;
-    for (const text of knownValues(value)) for (const target of this.paths(text, call)) this.made.push(resolvePhysical(target, { links: this.links }));
+    if (call.remote || call.container || this.madeAnywhere || value.hint?.processSubstitution) return;
+    const texts = knownValues(value);
+    // `{}`, `{/}`: a placeholder of xargs or parallel that was not filled in.
+    const known = isExact(value) && !value.placeholder && !texts.some(text => /\{([./#%]|\/[/.]|\d+[./]*)?\}/.test(text) || (!text.startsWith('/') && !isExact(call.cwd)));
+    if (!known && !this.createsIn(value, call)) { this.madeAnywhere = true; return; }
+    for (const text of texts) for (const target of this.paths(text, call)) {
+      const real = resolvePhysical(target, { links: this.links });
+      if (this.made.length >= 1000 || this.blindLinks.some(link => contains(link, real))) { this.madeAnywhere = true; return; }
+      this.made.push(real);
+    }
+  }
+  /** `docs/part-$n`, where $n has no slash: an entry of docs, when no link there can lead elsewhere. */
+  createsIn(value, call) {
+    const { prefix = '', suffix = '' } = value;
+    if (value.kind !== 'prefix' || !value.plain || value.multi || suffix.includes('/') || (!prefix.startsWith('/') && !isExact(call.cwd))) return false;
+    const at = prefix.lastIndexOf('/') + 1;
+    const start = prefix.slice(at);
+    if (/^\.?$/.test(start)) return false; // the name may be `..`
+    const found = this.paths(prefix.slice(0, at) || '.', call).map(target => ({ dir: resolvePhysical(target, { links: this.links }), start, end: suffix }));
+    for (const { dir } of found) {
+      this.tick();
+      if (this.madeIn.length >= 100 || this.blindLinks.some(link => contains(link, dir)) || [...this.links.keys(), ...this.blindLinks].some(link => path.posix.dirname(link) === dir)) return false;
+      try { if (fs.readdirSync(dir, { withFileTypes: true }).some(entry => entry.isSymbolicLink() && entry.name.startsWith(start))) return false; } catch (error) { if (error.code !== 'ENOENT') return false; }
+    }
+    this.madeIn.push(...found);
+    return true;
   }
   /**
    * `diff a b` with directories: the files directly in them. paired: only those that another operand has too are printed.
@@ -816,6 +848,7 @@ class Classifier {
       if (!created && !base) this.secretWrite(value, call);
       this.write(value, dirs?.length ? this.child(call, { chdir: dirs[0] }) : call, { mode: link ? 'delete' : 'overwrite', what: `${label} overwrite` });
     }
+    for (const value of roles.creates) this.creates(value, call);
     for (const value of roles.writeDirs) this.write(value, call, { mode: 'directory', what: `${label} into` });
     for (const value of [...roles.deletes, ...(roles.moves ?? [])]) {
       this.write(value, call, { mode: 'delete', what: `${label} target` });
@@ -844,15 +877,21 @@ class Classifier {
     }
     for (const item of this.items(call, true)) this.read(item, call, { tree: true, sink: true, what });
   }
-  link({ sources, target }, call) {
-    for (const source of sources) {
-      const names = target ? knownValues(target) : ['.'];
-      for (const name of names) {
-        for (const at of this.paths(name, call)) {
+  link({ sources, target, hard }, call) {
+    const names = target ?? Lit('.');
+    if (!isExact(names) || !isExact(call.cwd)) this.creates(names, call);
+    for (const name of knownValues(names)) {
+      for (const at of this.paths(name, call)) {
+        const real = resolvePhysical(at, { links: this.links });
+        const into = isDirectory(real) || /\/\.?$/.test(at) || name === '.';
+        const itself = resolvePhysical(at, { links: this.links, followLast: false });
+        for (const source of sources) {
+          // Without its name, the link may be any entry of the directory; without its target, what is written through it may be anywhere.
+          if (!isExact(source)) { const file = into ? real : itself; this.creates(Lit(file), call); if (!hard) this.blindLinks.push(file); }
           for (const text of knownValues(source)) {
-            const real = resolvePhysical(at, { links: this.links });
-            const file = isDirectory(real) || /\/\.?$/.test(at) || name === '.' ? path.posix.join(real, baseName(text.replace(/\/+$/, ''))) : resolvePhysical(at, { links: this.links, followLast: false });
-            this.links.set(file, text.startsWith('/') ? text : path.posix.join(path.posix.dirname(file), text));
+            const file = into ? path.posix.join(real, baseName(text.replace(/\/+$/, ''))) : itself;
+            this.creates(Lit(file), call);
+            if (!hard) this.links.set(file, text.startsWith('/') ? text : path.posix.join(path.posix.dirname(file), text));
           }
         }
       }

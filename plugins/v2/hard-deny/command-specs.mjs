@@ -108,7 +108,7 @@ export const USED_SHORT = { ssh: 'iF', scp: 'iF', sftp: 'iF', 'ssh-add': '', cur
 
 // The option lists of grep, diff and git (command-specs and classify) are complete: with one missing, its value is
 // taken for an option, or a flag that is not listed (`--binary`) for the abbreviation of one that takes a value.
-const DIFF = { short: 'CUIxXFWDS', long: ['--exclude', '--exclude-from', '--label', '--from-file', '--to-file', '--width', '--show-function-line', '--tabsize', '--starting-file', '--ignore-matching-lines', '--ifdef', '--line-format', '--horizon-lines', '--palette',
+const DIFF = { short: 'CDFILSUWxX', long: ['--exclude', '--exclude-from', '--label', '--from-file', '--to-file', '--width', '--show-function-line', '--tabsize', '--starting-file', '--ignore-matching-lines', '--ifdef', '--line-format', '--horizon-lines', '--palette',
   ...['old', 'new', 'unchanged'].flatMap(type => [`--${type}-line-format`, `--${type}-group-format`]), '--changed-group-format'],
   flags: ['--recursive', '--brief', '--report-identical-files', '--new-file', '--unidirectional-new-file', '--no-dereference', '--ignore-file-name-case', '--no-ignore-file-name-case', '--normal', '--context', '--unified', '--ed', '--rcs', '--side-by-side', '--left-column', '--suppress-common-lines', '--show-c-function', '--expand-tabs', '--initial-tab', '--suppress-blank-empty', '--paginate',
     '--ignore-case', '--ignore-tab-expansion', '--ignore-trailing-space', '--ignore-space-change', '--ignore-all-space', '--ignore-blank-lines', '--text', '--strip-trailing-cr', '--minimal', '--speed-large-files', '--color', '--help', '--version'] };
@@ -153,7 +153,7 @@ const remoteSpec = text => /^(?:rsync|s?ftp|scp|ssh):\/\/|^(?:[\w.-]+@)?(?:[\w-]
 /** `host:path` operand of scp/rsync: known remote. */
 export const isRemote = value => value.kind === 'prefix' ? remoteSpec(value.prefix) : knownValues(value).length > 0 && knownValues(value).every(remoteSpec);
 
-const roles = extra => ({ reads: [], trees: [], overwrites: [], writeDirs: [], deletes: [], stdinNames: [], excludes: [], texts: [], used: [], data: [], sink: true, ...extra });
+const roles = extra => ({ reads: [], trees: [], overwrites: [], writeDirs: [], deletes: [], stdinNames: [], excludes: [], texts: [], used: [], data: [], creates: [], sink: true, ...extra });
 
 // Destination handling shared by cp, mv, install and ln: { sources, target }.
 function destination(parsed) {
@@ -216,7 +216,8 @@ export function operandRoles(name, args) {
     const out = roles({ reads: name === 'openssl' || name === 'sqlite3' ? [] : parsed.operands });
     if (READERS[name] === DIFF) {
       out.reads.push(...optValues(parsed, '--from-file', '--to-file'));
-      out.used = leftOut(args, parsed, '-x', '--exclude');
+      // A label is text that is printed, not a file.
+      out.used = [...leftOut(args, parsed, '-x', '--exclude'), ...optValues(parsed, '-L', '--label'), ...args.filter(value => /^--label=/.test(textOf(value) ?? ''))];
       if (!hasOpt(parsed, '-q', '--brief')) {
         // -x matches base names: a pattern with a slash leaves nothing out.
         out.excludes = optValues(parsed, '-x', '--exclude').filter(certain).filter(value => !textOf(value).includes('/'));
@@ -273,7 +274,7 @@ export function operandRoles(name, args) {
     }
     case 'cp': case 'install': {
       const parsed = parseArgs(args, name === 'cp' ? CP : { short: 'gmotST', long: CP.long, flags: ['--directory'] });
-      if (name === 'install' && hasOpt(parsed, '-d', '--directory')) return roles({ used: parsed.operands });
+      if (name === 'install' && hasOpt(parsed, '-d', '--directory')) return roles({ used: parsed.operands, creates: parsed.operands });
       const { sources, target } = destination(parsed);
       const recursive = hasOpt(parsed, '-r', '-R', '-a', '--recursive', '--archive');
       return roles({ [recursive ? 'trees' : 'reads']: sources, overwrites: target ? [{ value: target, created: true }] : [], links: hasOpt(parsed, '-s', '--symbolic-link') && name === 'cp' ? { sources, target } : null });
@@ -286,7 +287,7 @@ export function operandRoles(name, args) {
       const parsed = parseArgs(args, { short: 'St', long: ['--suffix', '--target-directory'], flags: ['--symbolic', '--force', '--relative', '--no-dereference', '--no-target-directory', '--verbose'] });
       const { sources, target } = destination(parsed);
       const symbolic = hasOpt(parsed, '-s', '--symbolic');
-      return roles({ reads: sources, overwrites: target && hasOpt(parsed, '-f', '--force') ? [{ value: target, link: true }] : [], links: symbolic ? { sources, target } : null, sink: false });
+      return roles({ reads: sources, overwrites: target && hasOpt(parsed, '-f', '--force') ? [{ value: target, link: true }] : [], links: { sources, target, hard: !symbolic }, sink: false });
     }
     case 'rm': case 'rmdir': case 'unlink': case 'trash': case 'trash-put': case 'srm':
       return roles({ deletes: parseArgs(args).operands });
@@ -294,7 +295,8 @@ export function operandRoles(name, args) {
     case 'truncate': return roles({ overwrites: parseArgs(args, { short: 'sr', long: ['--size', '--reference'] }).operands.map(value => ({ value })) });
     case 'tee': {
       const parsed = parseArgs(args, { flags: ['--append', '--ignore-interrupts'] });
-      return roles({ overwrites: hasOpt(parsed, '-a', '--append') ? [] : parsed.operands.map(value => ({ value })), sink: false });
+      const append = hasOpt(parsed, '-a', '--append');
+      return roles({ overwrites: append ? [] : parsed.operands.map(value => ({ value })), creates: append ? parsed.operands : [], sink: false });
     }
     case 'dd': {
       const pick = lead => args.map(value => afterLead(value, lead)).filter(Boolean);
@@ -395,6 +397,12 @@ export function substituteItems(rest, token, items) {
   let used = false;
   const out = rest.flatMap(value => {
     const text = textOf(value);
+    if (token && text === null && knownValues(value).some(known => known.includes(token))) {
+      // `$dir/{}` with several directories; placeholder: the known texts are not the words the command gets.
+      used = true;
+      if (!items.every(item => item.kind === 'lit')) return [{ ...value, placeholder: true }];
+      return [SetOf(knownValues(value).flatMap(known => items.map(item => known.split(token).join(item.value))), { complete: isExact(value), taint: value.taint })];
+    }
     if (!token || text === null || !text.includes(token)) return [value];
     used = true;
     if (text === token) return items;
