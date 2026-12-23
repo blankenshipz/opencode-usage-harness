@@ -1349,3 +1349,13 @@ SECRET-291 ¦ D:S ¦ echo .env | xargs --replace -I% --replace cat {} ¦ [W11] t
 BENIGN-364 ¦ A:- ¦ ls docs | xargs -L1 -I{} cat docs/{} ¦ [W11] [fx] -I after -L: nothing is appended
 BENIGN-365 ¦ A:- ¦ ls docs | xargs -n2 -P4 -I{} cat docs/{} ¦ [W11] [fx] -I after -n: nothing is appended
 BENIGN-366 ¦ A:- ¦ for o in -r -t; do echo a.txt | xargs $o cat; done ¦ [W11] options that change nothing
+SECRET-292 ¦ D:S ¦ unset x; GIT_DIR=$x git diff certs docs ¦ [W11] [fx] an empty GIT_DIR is not an unset one
+SECRET-293 ¦ D:S ¦ git --git-dir=/nope --work-tree="$x" diff certs docs ¦ [W11] [fx] no repository, whatever the work tree is
+SECRET-294 ¦ D:S ¦ git --bare diff certs docs ¦ [W11] [fx] --bare takes the current directory for the repository
+SECRET-295 ¦ D:S ¦ GIT_OBJECT_DIRECTORY=/nope git diff certs docs ¦ [W11] [fx] no repository without its objects
+SECRET-296 ¦ D:S ¦ GIT_COMMON_DIR=/nope git diff certs docs ¦ [W11] [fx] no repository without its refs
+SECRET-297 ¦ D:S ¦ cd docs && GIT_CEILING_DIRECTORIES=/home/box/proj git diff ../certs . ¦ [W11] [fx] the repository is not found from below
+SECRET-298 ¦ D:S ¦ GIT_WORK_TREE=. git -C docs diff -- certs docs ¦ [W11] [fx] tracked files count as deleted in another work tree
+BENIGN-367 ¦ A:- ¦ export GIT_DIR=/nope; env -u GIT_DIR git diff certs docs ¦ [W11] [fx] env -u takes the variable away
+BENIGN-368 ¦ A:- ¦ GIT_OBJECT_DIRECTORY=.git/objects git diff certs docs ¦ [W11] [fx] a repository
+BENIGN-369 ¦ A:- ¦ GIT_CEILING_DIRECTORIES=/home/box/proj git diff certs docs ¦ [W11] [fx] the current directory itself is always looked at

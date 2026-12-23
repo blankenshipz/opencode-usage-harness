@@ -789,7 +789,7 @@ export function peelWrapper(name, args, call) {
       chdir.push(...optValues(parsed, '-C', '--chdir'));
       list = parsed.rest;
       while (list.length && ASSIGN.test(textOf(list[0]) ?? list[0].prefix ?? '')) { assigns.push(list[0]); list = list.slice(1); }
-      return list.length ? argv(list, { chdir: chdir.at(-1), assigns }) : [{ dump: true }];
+      return list.length ? argv(list, { chdir: chdir.at(-1), assigns, unset: optValues(parsed, '-u', '--unset').map(textOf).filter(Boolean) }) : [{ dump: true }];
     }
     case 'flock': {
       const parsed = strip(args, { short: 'wEc', long: ['--timeout', '--wait', '--conflict-exit-code', '--command'] });

@@ -833,21 +833,27 @@ test('W11: xargs options in order', () => {
   }
 });
 
-test('W10 review M3: git diff without a usable repository compares as --no-index does', () => {
-  const base = path.join(root, 'w10-review-git');
-  const repo = path.join(base, 'repo');
+// A checkout with a bare repository in it (repo), a linked worktree (wt), no repository (none), and a bare repository outside any checkout (alone).
+function gitCases(name) {
+  const base = path.join(root, name);
   const write = (file, text = '') => { fs.mkdirSync(path.dirname(path.join(base, file)), { recursive: true }); fs.writeFileSync(path.join(base, file), text); };
   const gitDir = (dir, commondir) => {
     write(`${dir}/HEAD`, 'ref: refs/heads/main\n');
     if (commondir) write(`${dir}/commondir`, `${commondir}\n`); else for (const name of ['objects', 'refs']) fs.mkdirSync(path.join(base, dir, name));
   };
-  for (const dir of ['repo', 'wt', 'none']) for (const file of ['ops/key.pem', 'docs/a.txt', 'dest/a.txt']) write(`${dir}/${file}`);
+  for (const dir of ['repo', 'wt', 'none', 'alone']) for (const file of ['ops/key.pem', 'docs/a.txt', 'dest/a.txt']) write(`${dir}/${file}`);
   gitDir('repo/.git');
   gitDir('repo/bare.git');
+  gitDir('alone/bare.git');
   gitDir('repo/.git/worktrees/wt', '../..');
   write('wt/.git', 'gitdir: ../repo/.git/worktrees/wt\n');
   write('repo/partial/HEAD', 'ref: refs/heads/main\n');
   const expect = (expected, cwd, commands) => { for (const command of commands) assert.equal(classifyCommand(command, path.join(base, cwd), { roots: [base] }, { home, limits }).decision, expected, `${cwd}: ${command}`); };
+  return { base, repo: path.join(base, 'repo'), expect };
+}
+
+test('W10 review M3: git diff without a usable repository compares as --no-index does', () => {
+  const { repo, expect } = gitCases('w10-review-git');
   expect('DENY', 'repo', ['GIT_DIR=/nope git diff ops docs', 'GIT_DIR=/dev/null git diff ops docs', 'GIT_DIR= git diff ops docs', 'GIT_DIR=partial git diff ops docs', 'export GIT_DIR=/nope; git diff ops docs', 'env GIT_DIR=/nope git diff ops docs', 'git --git-dir=/nope diff ops docs', 'git --git-dir=/dev/null diff ops docs',
     'git --git-dir /dev/null diff ops docs', 'git --git-dir=/nope --work-tree=. diff ops docs', 'git --git-dir="$x" diff ops docs', 'for d in .git /nope; do GIT_DIR=$d git diff ops docs; done', 'cd .git && git diff ../ops ../docs', 'git -C .git diff ../ops ../docs', 'cd .git/refs && git diff ../../ops ../../docs', 'cd bare.git && git diff ../ops ../docs']);
   expect('ALLOW', 'repo', ['git diff ops docs', 'GIT_DIR=.git git diff ops docs', `git --git-dir=${repo}/.git diff ops docs`, 'git --git-dir=.git --work-tree=. diff ops docs', 'GIT_DIR=/nope; unset GIT_DIR; git diff ops docs', 'cd docs && git diff ../ops ../docs', 'cd .git && git --work-tree=.. diff ../ops ../docs',
@@ -855,6 +861,29 @@ test('W10 review M3: git diff without a usable repository compares as --no-index
   // A linked worktree: `.git` is a file, and objects and refs are in the main repository.
   expect('ALLOW', 'wt', ['git diff ops docs', 'GIT_DIR=.git git diff ops docs', 'git --git-dir=../repo/.git/worktrees/wt diff ops docs']);
   expect('DENY', 'none', ['git diff ops docs', 'git --work-tree=. diff ops docs']);
+});
+
+test('W11: git diff and the repository git finds', () => {
+  const { base, repo, expect } = gitCases('w11-git');
+  expect('DENY', 'repo', [
+    // An empty GIT_DIR is not an unset one.
+    'unset GIT_DIR; GIT_DIR=$GIT_DIR git diff ops docs', 'cd .git; GIT_DIR= git --work-tree=.. diff ../ops ../docs', 'git --git-dir=/nope --work-tree="$x" diff ops docs',
+    // --bare takes the current directory for the repository.
+    'git --bare diff ops docs', 'git --bare -C docs diff ../ops .', 'git --bare --work-tree=. diff ops docs',
+    'GIT_OBJECT_DIRECTORY=/nope git diff ops docs', 'GIT_OBJECT_DIRECTORY= git diff ops docs', 'GIT_DIR=.git GIT_OBJECT_DIRECTORY=/nope git diff ops docs', 'GIT_COMMON_DIR=/nope git diff ops docs',
+    `cd docs; GIT_CEILING_DIRECTORIES=/nope:${repo}/ git diff ../ops .`,
+    'env -u GIT_DIR env GIT_DIR=/nope git diff ops docs', 'env -u GIT_DIR GIT_DIR=/nope git diff ops docs',
+    // Tracked files count as deleted in another work tree.
+    'GIT_WORK_TREE=. git -C docs diff -- ops docs']);
+  // `unset` fails for a readonly variable.
+  expect('ASK', 'repo', ['unset GIT_WORK_TREE; git clean -fdx', 'readonly GIT_WORK_TREE=/home/box; unset GIT_WORK_TREE; git clean -fdx']);
+  expect('ALLOW', 'repo', ['git --bare diff docs dest', 'git --bare diff --stat ops docs', 'git --bare --git-dir=.git --work-tree=. diff ops docs', 'git --work-tree="$x" diff ops docs',
+    'GIT_OBJECT_DIRECTORY=.git/objects git diff ops docs', 'GIT_COMMON_DIR=.git git diff ops docs',
+    `cd docs; GIT_CEILING_DIRECTORIES=${repo}/docs git diff ../ops .`, `cd docs; GIT_CEILING_DIRECTORIES=${base} git diff ../ops .`, `GIT_CEILING_DIRECTORIES=${repo} git diff ops docs`,
+    'GIT_WORK_TREE=.. git -C docs diff -- ../ops .', 'GIT_WORK_TREE=. git -C docs diff --stat -- ops docs',
+    'export GIT_DIR=/nope; env -u GIT_DIR git diff ops docs', 'export GIT_WORK_TREE=/home/box; env -u GIT_WORK_TREE git clean -fdx']);
+  expect('DENY', 'alone/bare.git', ['git --work-tree=../dest diff ../ops ../docs']);
+  expect('ALLOW', 'alone/bare.git', ['git --work-tree=.. diff ../ops ../docs']);
 });
 
 test('W10 review L1: many rsync includes with many sources stay within the time budget', () => {

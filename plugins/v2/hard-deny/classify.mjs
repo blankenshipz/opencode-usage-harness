@@ -261,7 +261,7 @@ class Classifier {
     }
     for (const name of names) if (name) this.named(baseName(name), args, call, name);
   }
-  child(call, { chdir, assigns = [], options = [], remote, container: inContainer, stdin } = {}) {
+  child(call, { chdir, assigns = [], unset = [], options = [], remote, container: inContainer, stdin } = {}) {
     let { cwd } = call;
     if (chdir) {
       const found = knownValues(chdir).flatMap(text => this.paths(text, call));
@@ -270,11 +270,13 @@ class Classifier {
       else cwd = isExact(chdir) && cwd.placeholder && found.length ? SetOf(found, { complete: false, ...unfilled(cwd) }) : Unknown(unfilled(cwd));
     }
     const next = new Map(call.assigns);
+    const gone = new Set([...(call.unset ?? []), ...unset]);
+    for (const name of unset) next.delete(name);
     for (const value of assigns) {
       const found = /^([A-Za-z_]\w*)=/.exec(textOf(value) ?? value.prefix ?? '');
       if (found) next.set(found[1], afterLead(value, /^[A-Za-z_]\w*=/) ?? Lit(''));
     }
-    return { ...call, cwd, assigns: next, options: options.length ? new Set([...call.options, ...options]) : call.options, remote: call.remote || Boolean(remote), container: call.container || Boolean(inContainer),
+    return { ...call, cwd, assigns: next, unset: gone, options: options.length ? new Set([...call.options, ...options]) : call.options, remote: call.remote || Boolean(remote), container: call.container || Boolean(inContainer),
       stdin: stdin === undefined ? call.stdin : { kind: 'stdin', secret: false }, peeled: call.peeled + 1 };
   }
   // The state a child shell starts in. Only exported variables reach it, and exports are not
@@ -1249,14 +1251,24 @@ class Classifier {
     if (value.kind === 'prefix' && !/^[-+:]/.test(value.prefix) && !value.multi) return;
     if (verb === 'push') this.ask(`git push has an argument it could not resolve (${show(value)})`, 'H1');
   }
+  /** What git gets from the environment. A variable that is unset is not there, but one set to the value of an unset variable is empty. */
+  gitVariable(name, call) {
+    if (call.assigns.has(name)) return call.assigns.get(name);
+    const inherited = call.unset?.has(name) ? null : call.record.env.vars.get(name);
+    return inherited && !inherited.unset ? inherited.value : undefined;
+  }
   git(given, call) {
     // Refspecs with an unmatched `*` reach git as written.
     const args = given.map(value => (this.pattern(value) !== null && !value.suffix ? Lit(value.hint.glob, { taint: value.taint, globs: value.globs }) : value));
     let i = 0;
     const inline = new Map(); // -c alias.<name>=<body>: judged below, with the arguments it is given
     let { cwd } = call;
-    let workTree = call.assigns.get('GIT_WORK_TREE') ?? call.record.env.vars.get('GIT_WORK_TREE')?.value;
-    let gitDir = call.assigns.get('GIT_DIR') ?? call.record.env.vars.get('GIT_DIR')?.value;
+    let workTree = this.gitVariable('GIT_WORK_TREE', call);
+    let gitDir = this.gitVariable('GIT_DIR', call);
+    let bare = false;
+    // `unset` fails for a readonly variable, so what discards work still asks.
+    const stale = name => (call.assigns.has(name) || call.unset?.has(name) ? undefined : call.record.env.vars.get(name)?.value);
+    const maybe = { workTree: stale('GIT_WORK_TREE'), gitDir: stale('GIT_DIR') };
     for (; i < args.length; i += 1) {
       const text = textOf(args[i]) ?? (args[i].kind === 'prefix' ? args[i].prefix : null);
       if (!text?.startsWith('-')) break;
@@ -1271,6 +1283,7 @@ class Classifier {
         else if (key) this.gitConfig(key, afterLead(setting, /^[^=]+=/) ?? Lit(''), call);
         else if (!isExact(setting)) this.ask('git -c has a setting it could not resolve', 'O1');
       } else if (option === '--work-tree') workTree = attached ?? args[i += 1] ?? Unknown();
+      else if (option === '--bare') { bare = true; gitDir ??= cwd; } // the current directory, unless GIT_DIR says otherwise
       else if (option === '--git-dir') gitDir = attached ?? args[i += 1] ?? Unknown();
       else if (option === '--config-env' || option === '--exec-path') { if (attached || option === '--config-env') this.ask(`git ${option} changes what git runs`, 'O1'); if (!attached && option === '--config-env') i += 1; } else if (option === '--namespace' && !attached) i += 1;
     }
@@ -1292,7 +1305,7 @@ class Classifier {
         this.gitAlias(body, args.slice(i + 1), { ...inRepo, assigns });
       }
       // git ignores an alias with the name of a built-in command.
-      if (body === undefined || GIT_VERBS.has(name) || GIT_JUDGED.has(name)) this.gitVerb(name, args.slice(i + 1), inRepo, { workTree, gitDir });
+      if (body === undefined || GIT_VERBS.has(name) || GIT_JUDGED.has(name)) this.gitVerb(name, args.slice(i + 1), inRepo, { workTree, gitDir, bare, maybe });
     }
   }
   gitVerb(verb, args, call, where) {
@@ -1432,7 +1445,10 @@ class Classifier {
       case 'diff': {
         // Outside the index git compares two trees with everything below them, and prints files that only one of them has.
         const parsed = parseArgs(args, GIT_DIFF);
-        if ((hasOpt(parsed, '--no-index') || this.outsideRepository(parsed, call, where)) && !this.namesOnly(parsed)) for (const value of parsed.operands) this.read(value, call, { tree: true, sink: true, what: 'git diff --no-index' });
+        if (!this.namesOnly(parsed)) {
+          const outside = hasOpt(parsed, '--no-index') || this.outsideRepository(parsed, call, where);
+          for (const value of outside ? parsed.operands : this.misplaced(parsed, call, where)) this.read(value, call, { tree: true, sink: true, what: outside ? 'git diff --no-index' : 'git diff in another work tree' });
+        }
         this.secretArguments('git', args, call);
         return;
       }
@@ -1445,10 +1461,11 @@ class Classifier {
     }
   }
   /** `git diff a ../b`: of two paths, one outside the repository (or no repository at all) makes git compare them as --no-index does. */
-  outsideRepository(parsed, call, { workTree, gitDir }) {
-    if (parsed.operands.length !== 2 || call.remote || call.container || !isExact(call.cwd) || (workTree && !isExact(workTree))) return false;
+  outsideRepository(parsed, call, where) {
+    if (parsed.operands.length !== 2 || call.remote || call.container || !isExact(call.cwd)) return false;
     return knownValues(call.cwd).some(cwd => {
-      const tops = this.workTrees(cwd, workTree, gitDir?.hint?.unset ? null : gitDir);
+      const tops = this.workTrees(cwd, call, where);
+      if (!tops) return false;
       const real = target => resolvePhysical(target, { links: this.links });
       // A path may be written by way of a symlink to the checkout, and a link in the checkout is a path in it.
       const within = target => tops.some(top => contains(path.posix.normalize(top), path.posix.normalize(target)) || contains(real(top), real(target)));
@@ -1457,19 +1474,48 @@ class Classifier {
       return operands.every(targets => targets.length) && operands.flat().some(target => !within(target));
     });
   }
-  /** The top directories of the checkout that git uses in `cwd`; none when it finds no repository, or only the inside of one. */
-  workTrees(cwd, workTree, gitDir) {
-    if (gitDir) {
-      // git does not look further when GIT_DIR or --git-dir is wrong. One that is not known may be.
-      const known = knownValues(gitDir);
-      if (!known.length || !known.every(text => isGitDirectory(joinPath(cwd, text)))) return [];
-    }
-    const toplevel = gitDir ? cwd : this.gitInfo(cwd)?.toplevel;
-    if (!toplevel) return [];
-    if (workTree) return knownValues(workTree).map(text => joinPath(cwd, text));
+  /** The top directories of the checkout that git uses in `cwd`; none when it finds no repository, or only the inside of one; null when --work-tree is not known. */
+  workTrees(cwd, call, { workTree, gitDir, bare }) {
+    // git does not look further when GIT_DIR or --git-dir is wrong. One that is not known may be. An empty one always is.
+    const all = (value, valid) => knownValues(value).length > 0 && knownValues(value).every(text => text && valid(joinPath(cwd, text)));
+    const objects = this.gitVariable('GIT_OBJECT_DIRECTORY', call);
+    const common = this.gitVariable('GIT_COMMON_DIR', call);
+    // Without these directories nothing is a repository to git.
+    if (objects && !all(objects, isDirectory)) return [];
+    if (common && !all(common, dir => isDirectory(`${dir}/refs`) && (objects || isDirectory(`${dir}/objects`)))) return [];
+    if (gitDir && !all(gitDir, isGitDirectory)) return [];
+    // A bare repository is found from inside; its work tree is what --work-tree says.
+    const toplevel = gitDir ? cwd : this.gitInfo(cwd)?.toplevel ?? (workTree && isGitDirectory(cwd) ? cwd : null);
+    if (!toplevel || (!gitDir && this.belowCeiling(cwd, toplevel, call))) return [];
+    if (workTree) return isExact(workTree) ? knownValues(workTree).map(text => joinPath(cwd, text)) : null;
+    if (bare) return [];
     // In `.git`, or in a bare repository below the checkout, there is no work tree.
     if (!gitDir) for (let dir = resolvePhysical(cwd, { links: this.links }); strictlyInside(toplevel, dir); dir = path.posix.dirname(dir)) if (baseName(dir) === '.git' || isGitDirectory(dir)) return [];
     return [toplevel];
+  }
+  /** GIT_CEILING_DIRECTORIES: from below such a directory git does not look in it or above it. Only absolute ones count. */
+  belowCeiling(cwd, toplevel, call) {
+    const ceilings = this.gitVariable('GIT_CEILING_DIRECTORIES', call);
+    if (!ceilings) return false;
+    const real = target => resolvePhysical(target, { links: this.links });
+    const [from, top] = [real(cwd), real(toplevel)];
+    if (from === top) return false;
+    if (!isExact(ceilings) && !knownValues(ceilings).length) return true;
+    return knownValues(ceilings).flatMap(text => text.split(':')).filter(text => text.startsWith('/')).map(real).some(dir => strictlyInside(dir, from) && contains(top, dir));
+  }
+  /**
+   * `GIT_WORK_TREE=. git -C docs diff -- ops`: with another work tree than its own, git takes the tracked files for deleted
+   * and prints them. The operands name them from the top of that work tree.
+   */
+  misplaced(parsed, call, { workTree, gitDir }) {
+    if (!workTree || gitDir || call.remote || call.container || !isExact(call.cwd) || !isExact(workTree)) return [];
+    return knownValues(call.cwd).flatMap(cwd => {
+      const top = this.gitInfo(cwd)?.toplevel;
+      if (!top) return [];
+      const real = target => resolvePhysical(target, { links: this.links });
+      return knownValues(workTree).map(text => real(joinPath(cwd, text))).filter(tree => tree !== real(top)).flatMap(tree => parsed.operands.flatMap(knownValues)
+        .map(text => real(joinPath(cwd, text))).filter(target => contains(tree, target)).map(target => Lit(path.posix.join(top, path.posix.relative(tree, target)))));
+    });
   }
   /**
    * `git diff` prints no file contents. In git, -s drops every format given before it and -p drops an earlier -s;
@@ -1488,10 +1534,10 @@ class Classifier {
     return !formats.has('check') && (formats.has('names') || (formats.size > 0 && !formats.has('patch')));
   }
   /** X2: destructive git must run in a repository inside the project. */
-  repository(call, { workTree, gitDir }, what) {
+  repository(call, { workTree, gitDir, maybe }, what) {
     if (call.container || call.remote) return;
     const dirs = [];
-    for (const value of [workTree, gitDir, workTree ? null : call.cwd].filter(Boolean)) {
+    for (const value of [workTree ?? maybe.workTree, gitDir ?? maybe.gitDir, workTree ? null : call.cwd].filter(Boolean)) {
       if (!isExact(value)) { this.ask(`${what} runs in a directory it could not resolve`, 'X2'); if (!value.placeholder) return; }
       dirs.push(...knownValues(value).flatMap(text => this.paths(text, call)));
     }
