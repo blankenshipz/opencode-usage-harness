@@ -107,6 +107,15 @@ harness-manage deploy 0.4.0 --dry-run --restart     # verify, print the plan, ch
    never automatic, because the pins exist to detect tampering. A missing release file
    or one not owned by you is refused even with `--repin-guard`.
 
+   After 0.4.16 the preflight also runs the target release's `configure.py --check` with
+   the arguments of step 4. It validates `models.json`, the installed routing policy,
+   `configure-choices.json` and the persisted Claude auth plugin, and writes nothing. If it
+   fails, deploy, `rollback` and `--dry-run` exit 7 with its message and nothing is
+   changed; before, the switch was made and then restored (exit 5). An older
+   release whose `configure.py` has no `--check` is not checked, and the output says so.
+   To run it by hand: `python3 -B <prefix>/releases/<release>/configure.py --models <models>
+   --state-dir <state> --replace --check` (exit 0 valid, 2 not).
+
 1. Idle check: no pending permission asks (`opencode api GET /api/permission/request`
    per project, JSON parsed; since 0.4.5 only after `opencode service status`
    reports the service running, because `opencode api` starts a stopped service.
@@ -160,7 +169,8 @@ harness-manage deploy 0.4.0 --dry-run --restart     # verify, print the plan, ch
 4. Regenerates the native permission config with the new release's
    `configure.py --models <models> --state-dir <state> --replace` (`--models`
    default `<prefix>/../models.json`, `--state-dir` default `<prefix>/../state`).
-   A failure restores the links and config from the backup (exit 5).
+   A failure restores the links and config from the backup (exit 5); the preflight's
+   `--check` finds invalid input before the switch.
 5. With `--workrelay-dir DIR --workrelay-ref REF`: `git -C DIR fetch origin` and
    `git -C DIR merge --ff-only REF`. Unrelated uncommitted files are kept; nothing
    is ever stashed or discarded. 0.4.12: afterwards HEAD must equal REF (a
@@ -232,7 +242,8 @@ harness-manage deploy 0.4.0 --dry-run --restart     # verify, print the plan, ch
    workrelay 0.6.0 allows the scoped resume requests.
 
 `<root>` defaults to the parent of the prefix; commands run with `<root>/env.sh`
-sourced and their output is never printed. Projects come from `--project` or
+sourced and their output is never printed, except the last line of a failed
+`configure.py --check`. Projects come from `--project` or
 `$HARNESS_DEPLOY_PROJECTS` (colon separated), else from `full_auto_projects` in
 `<state>/config/configure-choices.json`; with none found it refuses unless `--force`.
 With `--force` and no projects the warm check verifies nothing and says so on stderr.
@@ -248,7 +259,8 @@ directory permissions (preflight: `<root>`, `<root>/gateway` and its private
 subdirectories, the bridge state directory or an ancestor have the wrong owner or
 mode; nothing changed, apply the printed `chmod`; since 0.4.12 also an unreadable
 bridge config or `--workrelay-dir` HEAD, and a rollback with `--workrelay-dir`
-but no recorded workrelay HEAD); 8 (0.4.12) a restart failed, the switch was
+but no recorded workrelay HEAD; after 0.4.16 also a failed `configure.py --check`);
+8 (0.4.12) a restart failed, the switch was
 restored, and restarting the restored release failed too: the OpenCode service
 and/or gateway are down, restart by hand (`harness-manage deploy <old> --restart`);
 9 (0.4.13) restoring the pre-deploy switch, config or workrelay HEAD itself failed:

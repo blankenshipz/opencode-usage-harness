@@ -326,6 +326,38 @@ class ConfigureTests(unittest.TestCase):
                     self.assertEqual((config/'configure-choices.json').read_text(),text)
             self.assertEqual((config/'opencode.json').read_text(),'{}')
 
+    @staticmethod
+    def tree(root):
+        return {str(p.relative_to(root)):(p.lstat().st_mode,p.lstat().st_mtime_ns,p.read_bytes() if p.is_file() else None) for p in Path(root).rglob('*')}
+
+    def test_check_validates_and_writes_nothing(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            config,run=self.policy_fixture(tmp,'{"version":1,"roles":{}}')
+            before=self.tree(tmp); done=run('--check')
+            self.assertEqual((done.returncode,done.stdout),(0,'Check passed; nothing was written.\n'),done.stderr)
+            self.assertEqual(self.tree(tmp),before)
+            fresh=Path(tmp)/'fresh'
+            done=subprocess.run([sys.executable,'configure.py','--models',str(Path(tmp)/'models.json'),'--state-dir',str(fresh),'--check'],capture_output=True,text=True)
+            self.assertEqual(done.returncode,0,done.stderr); self.assertFalse(fresh.exists())
+            # An existing profile still needs --replace.
+            done=subprocess.run([sys.executable,'configure.py','--models',str(Path(tmp)/'models.json'),'--state-dir',str(config.parent),'--check'],capture_output=True,text=True)
+            self.assertEqual(done.returncode,2); self.assertIn('use --replace',done.stderr)
+            self.assertEqual(self.tree(tmp),before)
+
+    def test_check_fails_like_a_real_run(self):
+        cases={'models':('models.json','{"FAST":"other/model#medium"}'),'models json':('models.json','{'),'policy':('state/config/routing-policy.json','{"version":1,"enabled":true}'),
+               'choices':('state/config/configure-choices.json','{"shell_policy":"bogus"}'),
+               'claude auth':('state/config/configure-choices.json','{"claude_auth_plugin":"/nonexistent/claude-auth"}')}
+        for name,(path,text) in cases.items():
+            with self.subTest(name), tempfile.TemporaryDirectory() as tmp:
+                _,run=self.policy_fixture(tmp,'{"version":1,"roles":{}}')
+                (Path(tmp)/path).write_text(text); before=self.tree(tmp)
+                checked,real=run('--check'),run()
+                self.assertEqual((checked.returncode,real.returncode),(2,2))
+                self.assertNotIn('Traceback',checked.stderr)
+                self.assertEqual(checked.stderr.splitlines()[-1],real.stderr.splitlines()[-1])
+                self.assertEqual(self.tree(tmp),before)
+
     def test_symlinked_policy_is_kept_without_changing_its_target(self):
         policy='{"version":1,"roles":{}}'
         with tempfile.TemporaryDirectory() as tmp:

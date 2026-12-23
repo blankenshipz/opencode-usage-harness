@@ -500,6 +500,7 @@ def main():
     p.add_argument('--models',type=Path,required=True,help='JSON FAST/BALANCED/STRONG/MAXIMUM references from your actual catalog')
     p.add_argument('--state-dir',type=Path,default=Path(os.environ.get('HARNESS_STATE_DIR',str(Path.home()/'.local/state/opencode-usage-harness'))))
     p.add_argument('--replace',action='store_true',help='Back up and replace this generated profile explicitly')
+    p.add_argument('--check',action='store_true',help='Run every validation, write nothing and exit (0 valid, 2 not). Deploy runs it before switching releases')
     policy_group=p.add_mutually_exclusive_group()
     policy_group.add_argument('--routing-policy',type=Path,help='Explicit reviewed candidate policy; requires separately installed/authenticated subscription plugins. Without it, --replace re-validates and keeps an installed policy')
     policy_group.add_argument('--no-routing-policy',action='store_true',help='Back up and remove the installed routing policy')
@@ -550,6 +551,9 @@ def main():
     replacing = target.exists()
     if replacing and not a.replace:
         p.error('profile exists; use --replace only after reviewing changes')
+    if a.check:
+        print('Check passed; nothing was written.')
+        return
     directory.mkdir(parents=True,exist_ok=True,mode=0o700)
     if target.exists():
         backup=target.with_name(f'opencode.backup-{time.time_ns()}.json');backup.write_bytes(target.read_bytes());backup.chmod(0o600)

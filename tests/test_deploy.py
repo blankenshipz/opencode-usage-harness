@@ -145,13 +145,15 @@ class StateRunner(GitRunner):
     """Mutates and observes live state like the real commands would (Fable dec8 a5 M2).
 
     configure.py rewrites opencode.json and routing-policy.json before `configure_code` is returned;
+    `configure.py --check` writes nothing and returns `check_reply`;
     each `service start` / gateway start records which release `current` names at that moment;
     `start_fails` / `gateway_fails` fail that many calls; `on_start` / `on_configure` may raise or signal."""
-    def __init__(self, prefix, state_config, start_fails=0, gateway_fails=0, configure_code=0, on_start=None, on_configure=None, **kw):
+    def __init__(self, prefix, state_config, start_fails=0, gateway_fails=0, configure_code=0, on_start=None, on_configure=None,
+                 check_reply=(0, "Check passed; nothing was written.\n"), **kw):
         super().__init__(**kw)
         self.prefix, self.state_config = prefix, state_config
         self.start_fails, self.gateway_fails, self.configure_code = start_fails, gateway_fails, configure_code
-        self.on_start, self.on_configure = on_start, on_configure
+        self.on_start, self.on_configure, self.check_reply = on_start, on_configure, check_reply
         self.starts, self.gateway_starts = [], []
 
     def live(self):
@@ -161,6 +163,8 @@ class StateRunner(GitRunner):
         joined = " ".join(argv)
         if "configure.py" in joined:
             self.calls.append(list(argv))
+            if argv[-1] == "--check":
+                return self.check_reply
             (self.state_config / "opencode.json").write_text('{"generated":"new"}')
             (self.state_config / "routing-policy.json").write_text('{"policy":"new"}')
             if self.on_configure:
@@ -1061,13 +1065,19 @@ class RollbackTests(unittest.TestCase):
         self.assertEqual(self.links(), ("0.4.0", "0.3.9"))
         self.assertTrue(all("/releases/0.4.0/plugins/v2/" in p for p in self.plugin_paths()))
 
-    def test_invalid_installed_policy_fails_deploy_and_is_restored(self):
+    def test_invalid_installed_policy_is_refused_before_the_switch(self):
         policy = self.root / "state/config/routing-policy.json"
         policy.write_text('{"version": 1, "enabled": true}')
         before = (self.root / "state/config/opencode.json").read_text(), self.bridge.read_text()
-        code, out, err = self.call(INSTALL.deploy, release="0.3.9", runner=ConfigureRunner(release="0.3.9"))
-        self.assertEqual(code, 5)
-        self.assertIn("configure.py exit 2; rolled back to 0.4.0", err)
+        backups = sorted((self.root / "backups").iterdir())
+        for function, dry_run in ((INSTALL.deploy, False), (INSTALL.deploy, True), (INSTALL.rollback, False)):
+            code, out, err = self.call(function, release="0.3.9", dry_run=dry_run, runner=ConfigureRunner(release="0.3.9"))
+            self.assertEqual(code, INSTALL.DEPLOY_PREFLIGHT_EXIT)
+            # The real configure.py message (argparse writes it to stderr) reaches the user.
+            self.assertIn("deploy refused: configure.py would fail (exit 2): configure.py: error: installed %s is invalid" % policy, err)
+            self.assertIn("Nothing was changed.", err)
+        self.assertEqual(sorted((self.root / "backups").iterdir()), backups, "no backup was made")
+        self.assertEqual(list((self.prefix / "releases").rglob("__pycache__")), [], "no bytecode in a release")
         self.assertEqual(self.links()[0], "0.4.0")
         self.assertEqual(((self.root / "state/config/opencode.json").read_text(), self.bridge.read_text()), before)
         self.assertEqual(policy.read_text(), '{"version": 1, "enabled": true}', "never dropped")
@@ -1081,8 +1091,11 @@ class RollbackTests(unittest.TestCase):
         self.assertIn("switch current -> releases/0.3.9", out)
         self.assertIn("releases/0.3.9/configure.py", out)
         self.assertIn("opencode service stop", out)
-        # Only the read-only model preflight talks to the service; nothing is started, stopped or written.
-        for call in runner.calls:
+        self.assertIn("0. preflight: configuration checked (configure.py --check of 0.3.9)", out)
+        checks = [call for call in runner.calls if call[-1] == "--check"]
+        self.assertEqual(len(checks), 1)
+        # Otherwise only the read-only model preflight talks to the service; nothing is started, stopped or written.
+        for call in (call for call in runner.calls if call not in checks):
             self.assertTrue(call[-3:] == ["opencode", "service", "status"] or ["api", "GET", "/api/model"] == call[call.index("opencode") + 1:][:3], call)
         self.assertEqual(self.links(), ("0.4.0", "0.3.9"))
         self.assertEqual(((self.root / "state/config/opencode.json").read_text(), self.bridge.read_text()), before)

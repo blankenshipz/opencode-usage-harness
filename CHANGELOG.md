@@ -10,6 +10,10 @@
 
 - **Completion ledger under contention.** The writer waits for a locked database for its whole time budget, including while the database is first switched to WAL, instead of failing after 5 seconds or immediately. The concurrent-writer test no longer depends on machine load.
 
+### Deploy safety
+
+- **Configuration is checked before the switch.** `configure.py --check` validates models, routing policy, persisted choices and the Claude auth plugin and writes nothing. `deploy` and `rollback` run it for the target release first and refuse with exit 7 ("nothing was changed"), where they used to switch, fail and restore (exit 5). `--dry-run` runs it too. A release whose `configure.py` has no `--check` is not checked.
+
 ### Tests
 
 - `test_codex_quota.py` no longer depends on process start-up time: concurrent readers are released by a gate instead of a 0.2 s sleep, the lock timeout uses a fake clock, and RPC deadlines leave room for a slow interpreter start.

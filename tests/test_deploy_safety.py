@@ -12,7 +12,7 @@ import unittest
 from pathlib import Path
 from unittest import mock
 
-from tests.test_deploy import INSTALL, FakeClock, GitFixture, StateRunner, args, git
+from tests.test_deploy import INSTALL, MODELS, FakeClock, GitFixture, StateRunner, args, git
 
 
 @unittest.skipUnless(subprocess.run(["git", "--version"], capture_output=True).returncode == 0, "git required")
@@ -89,6 +89,54 @@ class DeploySafetyTests(unittest.TestCase):
         self.assertEqual(runner.calls, [])
         code, out, err = self.deploy(self.runner(), dry_run=True)
         self.assertEqual(code, INSTALL.DEPLOY_PREFLIGHT_EXIT)
+
+    # --- configure.py --check before the switch -----------------------------------------------------------
+    def supports_check(self, *releases):
+        for name in releases:
+            (self.prefix / "releases" / name / "configure.py").write_text("p.add_argument('--check')\n")
+
+    def test_failed_configure_check_is_refused_and_nothing_changes(self):
+        self.supports_check("0.4.0", "0.3.8")
+        bridge = self.bridge.read_bytes()
+        reply = (2, "usage: configure.py\nconfigure.py: error: bad tier; nothing was changed\n\n")
+        for function, kw in ((None, {}), (None, {"dry_run": True}), (INSTALL.rollback, {}), (INSTALL.rollback, {"dry_run": True})):
+            with self.subTest(function=function, **kw):
+                runner = self.runner(check_reply=reply)
+                code, out, err = self.deploy(runner, function, restart=True, **kw)
+                self.assertEqual(code, INSTALL.DEPLOY_PREFLIGHT_EXIT)
+                self.assertIn("deploy refused: configure.py would fail (exit 2): configure.py: error: bad tier. "
+                              "Nothing was changed.", err)
+                self.assert_pre_deploy_state()
+                self.assertEqual(self.bridge.read_bytes(), bridge)
+                self.assertFalse((self.root / "backups").exists())
+                [check] = [call for call in runner.calls if "configure.py" in " ".join(call)]
+                self.assertEqual(check[-2:], ["--replace", "--check"])
+                target = "0.3.8" if function else "0.4.0"
+                self.assertIn(str(self.prefix / "releases" / target / "configure.py"), check)
+
+    def test_configure_check_refuses_before_fix_permissions_changes_a_mode(self):
+        self.supports_check("0.4.0")
+        os.chmod(self.gateway / "mcp.json", 0o644)
+        code, out, err = self.deploy(self.runner(check_reply=(124, "")), fix_permissions=True)
+        self.assertEqual(code, INSTALL.DEPLOY_PREFLIGHT_EXIT)
+        self.assertIn("(exit 124): no output. Nothing was changed.", err)
+        self.assertEqual((self.gateway / "mcp.json").stat().st_mode & 0o777, 0o644)
+
+    def test_passing_configure_check_deploys(self):
+        self.supports_check("0.4.0")
+        runner = self.runner()
+        code, out, err = self.deploy(runner)
+        self.assertEqual(code, 0, err)
+        self.assertIn("preflight: configuration checked", out)
+        self.assertEqual([call[-1] for call in runner.calls if "configure.py" in " ".join(call)], ["--check", "--replace"])
+
+    def test_release_without_configure_check_is_skipped_with_a_note(self):
+        (self.prefix / "releases/0.4.0/configure.py").write_text("# older release: check-receipts, no such option\n")
+        runner = self.runner(check_reply=(2, "unrecognized arguments"))
+        code, out, err = self.deploy(runner)
+        self.assertEqual(code, 0, err)
+        self.assertIn("configuration not checked: configure.py of 0.4.0 has no --check", out)
+        self.assertEqual(self.links(), ("0.4.0", "0.3.9"))
 
     def test_failed_second_pointer_switch_keeps_previous(self):
         real = INSTALL.atomic_link
@@ -409,6 +457,7 @@ class LiveScriptTests(unittest.TestCase):
             run = subprocess.run([sys.executable, str(source / "install.py"), "--prefix", str(self.prefix), "install",
                                   "--source", str(source)], capture_output=True, text=True, timeout=120)
             self.assertEqual(run.returncode, 0, run.stderr)
+        (self.root / "models.json").write_text(json.dumps(MODELS))  # the installed configure.py --check reads it
         self.project = str(self.root / "proj")
         os.mkdir(self.project)
 
@@ -429,6 +478,8 @@ class LiveScriptTests(unittest.TestCase):
         self.assertIn("--project %s" % self.project, run.stdout)
         self.assertIn("verified 9.9.8-a", run.stdout)
         self.assertIn("resume hook: (disabled)", run.stdout)
+        self.assertIn("0. preflight: configuration checked (configure.py --check of 9.9.8-a)", run.stdout)
+        self.assertFalse((self.root / "state").exists(), "the check writes nothing")
         self.assertEqual(self.links(), ("9.9.9-b", "9.9.8-a"))
         self.assertFalse((self.root / "backups").exists())
         self.assertEqual(self.script("deploy-live.sh", "--prefix", str(self.prefix), "9.9.8-a").returncode, 2, "projects required")

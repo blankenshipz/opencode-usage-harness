@@ -1347,6 +1347,28 @@ def run_configure(context: DeployContext, release: Path, runner) -> int:
     return code
 
 
+def configure_preflight(context: DeployContext, release: Path, runner) -> tuple[bool, str]:
+    """(ok, message).  Runs the target release's `configure.py --check`, which validates models, routing policy,
+    persisted choices and the Claude auth plugin and writes nothing, so a configuration that run_configure would
+    reject is found before the switch.  A release whose configure.py has no --check is not checked."""
+    script = release / "configure.py"
+    try:
+        supported = "'--check'" in script.read_text(encoding="utf-8")
+    except (OSError, ValueError):
+        supported = False  # run_configure reports it
+    if not supported:
+        return True, "configuration not checked: configure.py of %s has no --check" % release.name
+    # default_runner returns stdout only and argparse reports on stderr.  -B: no bytecode in a release.
+    code, out = runner(context.wrapped(["sh", "-c", 'exec "$@" 2>&1', "configure-check", "python3", "-B", str(script),
+                                        "--models", str(context.models), "--state-dir", str(context.state_dir),
+                                        "--replace", "--check"]), cwd=str(context.root), timeout=180)
+    if code == 0:
+        return True, "configuration checked (configure.py --check of %s)" % release.name
+    lines = [line.strip() for line in out.splitlines() if line.strip()]
+    reason = lines[-1][:1000].removesuffix("; nothing was changed").rstrip(".") if lines else "no output"
+    return False, "deploy refused: configure.py would fail (exit %d): %s. Nothing was changed." % (code, reason)
+
+
 def update_workrelay(context: DeployContext, runner) -> tuple[str, bool]:
     """(message, ok).  deploy: git fetch + merge --ff-only <ref>; rollback (workrelay_checkout): git fetch +
     checkout --detach <sha>, the exact recorded pre-deploy HEAD.  Never stashes, resets or discards local
@@ -1749,11 +1771,16 @@ def deploy(prefix: Path, args, probe=None, runner=default_runner, sleep=time.sle
         return DEPLOY_PREFLIGHT_EXIT
     if not model_preflight(context, runner, sleep=sleep, warn_only=bool(getattr(args, "allow_missing_models", False))):
         return DEPLOY_PREFLIGHT_EXIT
+    configure_ok, configure_message = configure_preflight(context, release, runner)
+    if not configure_ok:
+        print(configure_message, file=sys.stderr)
+        return DEPLOY_PREFLIGHT_EXIT
     # Last, because --fix-permissions changes modes: every refusal above can still say nothing was changed.
     if not gateway_preflight(context, fix=bool(getattr(args, "fix_permissions", False)), dry_run=bool(args.dry_run)):
         return DEPLOY_PREFLIGHT_EXIT
     if args.dry_run:
         print("0. preflight: %s" % ("release, current and previous verified against their manifests" if not args.skip_validate else "release verification skipped (--skip-validate)"))
+        print("0. preflight: %s" % configure_message)
         if gateway_configured(context):
             print("0. preflight: gateway directories private (0700): %s" % ", ".join(str(p) for p, _ in gateway_private_dirs(context) if p.exists()))
         else:
@@ -1761,6 +1788,7 @@ def deploy(prefix: Path, args, probe=None, runner=default_runner, sleep=time.sle
         for number, step in enumerate(deploy_plan(context, args.release, args), 1):
             print("%d. %s" % (number, step))
         return 0
+    print("preflight: %s" % configure_message)
     raw_probe = probe or (lambda: default_probe(context, runner))
 
     def probe_fn() -> dict[str, object]:
