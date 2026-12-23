@@ -35,6 +35,14 @@ const MAX_LOCK_BYTES = 128;
 // "<pid>" or "<pid> <identity>". Harness 0.4.16 cannot parse the second form and removes such
 // a lock once it is 60 seconds old. That is acceptable: a write takes far less.
 const LOCK_CONTENT = /^([1-9]\d{0,9})(?: ([\w:-]{1,80}))?$/;
+// No process can have a larger PID, so a lock naming one is unreadable.
+const MAX_PID = 2 ** 31 - 1;
+// Locks this process created but failed to remove. They name a live process, so without this
+// record they would keep every writer out until it exits. Module-level for the same reason as
+// writerQueues. Entries go when the lock does; the cap covers locks removed by someone else.
+const leakedLocks = new Set();
+const MAX_LEAKED_LOCKS = 64;
+const lockId = stat => `${stat.dev}:${stat.ino}:${stat.mtimeMs}`;
 // Read caps for stored files; src/compression_metrics.py uses the same metadata cap. Inputs
 // are at most 1 MiB, and JSON escaping makes chunks.jsonl at most about six times larger.
 const MAX_METADATA_BYTES = 4096;
@@ -174,43 +182,67 @@ function processAlive(pid) {
   catch (error) { return error.code !== 'ESRCH'; } // EPERM: alive, owned by another user.
 }
 
-// True when the lock's owner is gone. The lock is re-checked just before removal so
-// a lock another process has replaced in the meantime is left alone.
+// True when the lock's owner is gone, or is this process and failed to remove it. The lock is
+// re-checked just before removal so a lock another process has replaced in the meantime is
+// left alone.
 async function removeStaleLock(io, lockPath, identityOf) {
+  let leaked;
   try {
     const before = await io.lstat(lockPath);
     if (!before.isFile()) return false;
-    const age = Date.now() - before.mtimeMs;
-    // An oversized lock is unparseable. Any unsafe-file error from the read itself means the
-    // lock was replaced since lstat, so it counts as busy.
-    const owner = before.size > MAX_LOCK_BYTES ? null
-      : LOCK_CONTENT.exec((await readRegularFile(io, lockPath, MAX_LOCK_BYTES)).trim());
-    if (!owner) {
-      if (age <= UNREADABLE_LOCK_AGE_MS) return false;
-    } else if (processAlive(Number(owner[1]))) {
-      if (owner[2]) {
-        const identity = await identityOf(Number(owner[1]));
-        if (!identity || identity === owner[2]) return false; // Unknown counts as live.
-      } else if (age <= LEGACY_LOCK_AGE_MS) return false;
+    const id = lockId(before);
+    if (leakedLocks.has(id)) leaked = id;
+    else {
+      const age = Date.now() - before.mtimeMs;
+      // An oversized lock is unparseable. Any unsafe-file error from the read itself means the
+      // lock was replaced since lstat, so it counts as busy.
+      let owner = before.size > MAX_LOCK_BYTES ? null
+        : LOCK_CONTENT.exec((await readRegularFile(io, lockPath, MAX_LOCK_BYTES)).trim());
+      if (owner && Number(owner[1]) > MAX_PID) owner = null;
+      if (!owner) {
+        if (age <= UNREADABLE_LOCK_AGE_MS) return false;
+      } else if (processAlive(Number(owner[1]))) {
+        if (owner[2]) {
+          const identity = await identityOf(Number(owner[1]));
+          if (!identity || identity === owner[2]) return false; // Unknown counts as live.
+        } else if (age <= LEGACY_LOCK_AGE_MS) return false;
+      }
     }
     const after = await io.lstat(lockPath);
     if (after.ino !== before.ino || after.mtimeMs !== before.mtimeMs) return false;
     await io.unlink(lockPath);
+    leakedLocks.delete(leaked);
     return true;
-  } catch (error) { return error.code === 'ENOENT'; } // Released meanwhile: retry the open.
+  } catch (error) {
+    if (error.code !== 'ENOENT') return false;
+    leakedLocks.delete(leaked);
+    return true; // Released meanwhile: retry the open.
+  }
 }
 
-// Closes and removes this writer's own lock. If it was taken over as stale, the lock now at
-// that path belongs to another writer and stays.
+// Removes and closes this writer's own lock. If it was taken over as stale, the lock now at
+// that path belongs to another writer and stays. The handle stays open until the end so that
+// the inode number cannot be reused by such a lock.
 async function releaseLock(io, lockPath, lock, mine) {
-  try { await lock.close(); }
-  finally {
-    try {
-      // Without `mine` the write failed right after creating the lock, too early for a takeover.
-      const current = mine && await io.lstat(lockPath);
-      if (!mine || (current.dev === mine.dev && current.ino === mine.ino)) await io.unlink(lockPath);
-    } catch { /* Already gone, or recovered later as stale. */ }
-  }
+  try {
+    // Without `mine` the write failed right after creating the lock, too early for a takeover.
+    const current = mine && await io.lstat(lockPath);
+    if (!mine || (current.dev === mine.dev && current.ino === mine.ino)) await io.unlink(lockPath);
+  } catch (error) {
+    // Already gone, or removed by this process's next write.
+    if (mine && error.code !== 'ENOENT') {
+      leakedLocks.add(lockId(mine));
+      if (leakedLocks.size > MAX_LEAKED_LOCKS) leakedLocks.delete(leakedLocks.values().next().value);
+    }
+  } finally { await lock.close(); }
+}
+
+// True only for a real directory that definitely has no metadata.json. Records are published
+// by atomic rename, so such a record is damaged, never mid-write.
+async function lacksMetadata(io, destination) {
+  try { if (!(await io.lstat(destination)).isDirectory()) return false; } catch { return false; }
+  try { await io.lstat(path.join(destination, 'metadata.json')); return false; }
+  catch (error) { return error.code === 'ENOENT'; }
 }
 
 // Writers in this process take turns, so they do not reject each other on the file lock.
@@ -232,7 +264,9 @@ function enqueueWriter(name, run, { waitMs }) {
   const timedOut = new Promise(resolve => {
     timer = setTimeout(() => {
       if (state !== 'waiting') return;
-      state = 'abandoned'; leave(); resolve(TIMED_OUT);
+      state = 'abandoned';
+      run = undefined; // The queue keeps this job until its turn; do not keep the payload too.
+      leave(); resolve(TIMED_OUT);
     }, waitMs);
     timer.unref?.();
   });
@@ -312,6 +346,7 @@ export function createOutputStore(directory = statePath('tool-output-store'), op
     try {
       mine = await lock.stat();
       await lock.writeFile(identity ? `${process.pid} ${identity}` : String(process.pid));
+      mine = await lock.stat(); // The write changed the mtime, which is part of lockId().
       try {
         for (const file of [destination, path.join(destination, 'metadata.json'), path.join(destination, 'original.txt'), chunksPath]) {
           if ((await io.lstat(file)).isSymbolicLink()) throw new Error('unsafe cached artifact');
@@ -329,6 +364,10 @@ export function createOutputStore(directory = statePath('tool-output-store'), op
       const entries = await io.readdir(directory, { withFileTypes: true });
       await removeAbandonedPending(io, directory, entries, now());
       const records = await scan(entries);
+      // A duplicate without metadata is replaced below, so it neither takes a slot nor counts
+      // toward the budget; otherwise replacing it could evict another record.
+      const broken = await lacksMetadata(io, destination);
+      if (broken) records.delete(reference);
       let used = 0;
       for (const { size } of records.values()) used += size;
       // Native read clamps each line at 2,000 code units. Budget escaped JSON,
@@ -382,8 +421,17 @@ export function createOutputStore(directory = statePath('tool-output-store'), op
       }
       const pendingDirectory = await io.open(temporary, 'r');
       try { await pendingDirectory.sync(); } finally { await pendingDirectory.close(); }
+      // Moved aside only now: until here a skipped write leaves its chunks readable.
+      let aside;
+      if (broken && await lacksMetadata(io, destination)) {
+        known.delete(reference);
+        const target = path.join(directory, `${PENDING_PREFIX}${crypto.randomUUID()}`);
+        await io.rename(destination, target);
+        aside = target;
+      }
       try { await io.rename(temporary, destination); }
       catch (error) {
+        if (aside) await io.rename(aside, destination).catch(() => {});
         // A partly removed record is still in the way, left by an eviction that failed.
         if (error.code === 'ENOTEMPTY' || error.code === 'EEXIST') return skip('snapshot_conflict');
         throw error;
@@ -392,6 +440,8 @@ export function createOutputStore(directory = statePath('tool-output-store'), op
       known.set(reference, { size: bytes, created });
       const parent = await io.open(directory, 'r');
       try { await parent.sync(); } finally { await parent.close(); }
+      // Best effort: removeAbandonedPending() handles a leftover.
+      if (aside) await io.rm(aside, { recursive: true, force: true }).catch(() => {});
       options.onPublished?.({ sessionID: event.sessionID, chunksPath });
       return projected;
     } finally {

@@ -247,7 +247,6 @@ test('a lock handle that fails to close or stat leaves no lock behind', LIMIT, a
 // A6: damaged duplicates.
 test('a damaged record at the destination is a snapshot conflict', LIMIT, async t => {
   const damage = {
-    'missing metadata': file => fs.rm(file),
     'corrupt metadata': file => fs.writeFile(file, '{"digest":'),
     'null metadata': file => fs.writeFile(file, 'null'),
   };
