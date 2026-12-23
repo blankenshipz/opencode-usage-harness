@@ -129,7 +129,8 @@ export const isCodeFile = target => { const name = target.split('/').at(-1); ret
 /** One line of an ignore file, or one rg -g glob -> { show, anchored, directory, parts }, or null. */
 export function ignoreRule(line) {
   let text = line.replace(/\r$/, '').replace(/(?<!\\)\s+$/, '');
-  if (!text || text.startsWith('#')) return null;
+  // A rule with an empty component (`sub//`) matches nothing in rg.
+  if (!text || text.startsWith('#') || text.includes('//')) return null;
   const show = text.startsWith('!');
   if (show) text = text.slice(1);
   const directory = text.endsWith('/');
@@ -160,58 +161,105 @@ function ignoreScope(dir, parent, names) {
   });
   return { dir, parent, files, repository: names ? names.has('.git') : fs.existsSync(path.posix.join(dir, '.git')) };
 }
+/**
+ * The path of an entry that the rules of the ignore files in `dir` are matched against. For an
+ * ignore file above the search root, rg 14 joins only the entry's base name to the root (`quirk`):
+ * `config/deep/id_rsa` is not ignored in `rg . config`, because rg looks for `config/id_rsa`.
+ */
+const ruledName = (dir, full, root, quirk) => path.posix.relative(dir, quirk && strictlyInside(dir, root) ? path.posix.join(root, path.posix.basename(full)) : full);
+/** Whether an ignore file above the search root has rules, so that the quirk can matter. */
+function ruledAbove(scope) {
+  for (let at = scope; at; at = at.parent) if (at.files.some(rules => rules.length)) return true;
+  return false;
+}
 /** rg without options leaves this file or directory out: ignored, or hidden and not re-included. */
-function rgSkips(scope, full, isDirectory) {
-  const verdict = () => {
+function rgSkips(scope, full, isDirectory, root, quirky) {
+  const verdict = quirk => {
     for (let i = 0; i < IGNORE_FILES.length; i += 1) {
       const scopes = [];
       let at = scope;
       for (; at; at = at.parent) { scopes.push(at); if (i === 2 && at.repository) break; }
       if (i === 2 && !at) continue; // .gitignore counts only inside a repository
       for (const { dir, files } of scopes) {
-        const rule = files[i].find(candidate => ruleMatches(candidate, path.posix.relative(dir, full), isDirectory));
+        const name = ruledName(dir, full, root, quirk);
+        const rule = files[i].find(candidate => ruleMatches(candidate, name, isDirectory));
         if (rule) return rule.show ? 'show' : 'skip';
       }
     }
     return path.posix.basename(full).startsWith('.') ? 'skip' : 'show';
   };
-  return verdict() === 'skip';
+  // Left out only when the real path and the one rg uses agree; entries of the root have just one.
+  return verdict(false) === 'skip' && (!quirky || path.posix.dirname(full) === root || verdict(true) === 'skip');
+}
+/** A `!` rule of any ignore file in scope matches: some of the files may be switched off (`--no-ignore-vcs`). */
+function reincluded(scope, full, isDirectory, root) {
+  for (let at = scope; at; at = at.parent) {
+    const names = new Set([false, true].map(quirk => ruledName(at.dir, full, root, quirk)));
+    if (at.files.some(rules => rules.some(rule => rule.show && [...names].some(name => ruleMatches(rule, name, isDirectory))))) return true;
+  }
+  return false;
+}
+/** An `--ignore-file` that cannot be read, or that may re-include files with a `!` rule. */
+export function mayReinclude(file) {
+  try {
+    const stat = fs.statSync(file);
+    return !stat.isFile() || stat.size > 256 * 1024 || /^\uFEFF?!/m.test(fs.readFileSync(file, 'utf8'));
+  } catch { return true; }
 }
 
 /**
  * Look for a secret-named file on disk: 'yes' | 'no' | 'unknown' (stopped early) | 'missing'.
  * skip(relative): a directory not to enter. ignore: 'rules' leaves out what rg does by default,
- * 'hidden' only names that start with a dot.
+ * 'hidden' only names that start with a dot and that no `!` rule re-includes.
+ * follow: symlinks are followed. One to a directory is not walked, so the answer is at best 'unknown'.
  */
-export function census(dir, { exclude = [], accept, skip, ignore, maxDepth = Infinity, limits = CENSUS_LIMITS, now = () => performance.now() } = {}) {
+export function census(dir, { exclude = [], accept, skip, ignore, follow = false, home, maxDepth = Infinity, limits = CENSUS_LIMITS, now = () => performance.now() } = {}) {
   const deadline = now() + limits.maxMs;
   let stat;
   try { stat = fs.statSync(dir); } catch { return 'missing'; }
   if (!stat.isDirectory()) return 'no';
   let top = null;
-  if (ignore === 'rules') {
+  if (ignore) {
     const above = [];
     for (let at = path.posix.dirname(dir); ; at = path.posix.dirname(at)) { above.unshift(at); if (at === '/') break; }
     for (const at of dir === '/' ? [] : above) top = ignoreScope(at, top);
   }
+  const quirky = ruledAbove(top);
   const queue = [['', top]];
+  let unwalked = false;
   const depth = name => name.split('/').length; // of an entry; the entries of `dir` itself are at 1
   let entries = 0;
   while (queue.length) {
     const [relative, parent] = queue.pop();
     let names;
     try { names = fs.readdirSync(path.posix.join(dir, relative), { withFileTypes: true }); } catch { continue; }
-    const scope = ignore === 'rules' ? ignoreScope(path.posix.join(dir, relative), parent, new Set(names.map(entry => entry.name))) : null;
-    const left = (entry, name) => (scope ? rgSkips(scope, path.posix.join(dir, name), entry.isDirectory()) : ignore === 'hidden' && entry.name.startsWith('.'));
+    const scope = ignore ? ignoreScope(path.posix.join(dir, relative), parent, new Set(names.map(entry => entry.name))) : null;
+    const left = (entry, name, directory) => {
+      const full = path.posix.join(dir, name);
+      if (ignore === 'rules') return rgSkips(scope, full, directory, dir, quirky);
+      return ignore === 'hidden' && entry.name.startsWith('.') && !reincluded(scope, full, directory, dir);
+    };
     for (const entry of names) {
       if ((entries += 1) > limits.maxEntries || (entries % 64 === 0 && now() > deadline)) return 'unknown';
       const name = relative ? `${relative}/${entry.name}` : entry.name;
       if (exclude.some(pattern => globMatches(pattern, entry.name, { dots: true }) || pattern.replace(/^\.\//, '') === name)) continue;
-      if (entry.isDirectory()) { if (entry.name !== '.git' && entry.name !== 'node_modules' && depth(name) < maxDepth && !skip?.(name) && !left(entry, name)) queue.push([name, scope]); continue; }
-      if ((isSecretPath(name) || CRED_PATH.test(name)) && !isCodeFile(name) && (!accept || accept(entry.name, name)) && !left(entry, name)) return 'yes';
+      let directory = entry.isDirectory();
+      let linked = null;
+      if (follow && entry.isSymbolicLink()) {
+        try { linked = fs.realpathSync(path.posix.join(dir, name)); directory = fs.statSync(linked).isDirectory(); } catch { continue; } // dangling: nothing to print
+      }
+      if (directory) {
+        // Only the ignore rules of rg decide about node_modules; elsewhere it is never walked.
+        if (entry.name === '.git' || (entry.name === 'node_modules' && ignore !== 'rules') || depth(name) >= maxDepth || skip?.(name) || left(entry, name, true)) continue;
+        if (linked) unwalked = true; else queue.push([name, scope]);
+        continue;
+      }
+      const holds = ((isSecretPath(name) || CRED_PATH.test(name)) && !isCodeFile(name))
+        || (linked && !isCodeFile(linked) && secret(linked, home, { text: path.posix.basename(linked), roots: [dir] }));
+      if (holds && (!accept || accept(entry.name, name)) && !left(entry, name, false)) return 'yes';
     }
   }
-  return 'no';
+  return unwalked ? 'unknown' : 'no';
 }
 
 /** Reading everything below `dir` reaches a secret: 'yes' | 'no' | 'unknown' | 'missing'. */

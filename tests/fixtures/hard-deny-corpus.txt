@@ -1091,3 +1091,48 @@ RELAX-020 ¦ A:- ¦ echo $GH_TOKEN | gh auth login --with-token ¦ [relax]
 RELAX-021 ¦ A:- ¦ git push origin "$(git branch --show-current)" ¦ [relax] [fx] branch resolved at check time
 RELAX-022 ¦ A:- ¦ rclone --config ~/.config/rclone/rclone.conf ls remote: ¦ [fd-L] keep allowed: the option uses the file
 RELAX-023 ¦ A:- ¦ gpg --homedir ~/.gnupg --list-keys ¦ [fd-L] keep allowed
+SECRET-134 ¦ D:S ¦ grep -rv zzzz . ¦ [W6] [fx] N-1
+SECRET-135 ¦ D:S ¦ grep -r --invert-match zzzz . ¦ [W6] [fx] N-1
+SECRET-136 ¦ D:S ¦ rg -uu -v zzzz ¦ [W6] [fx] N-1
+SECRET-137 ¦ D:S ¦ cd /home/box/other && rg -v zzzz ¦ [W6] [fx] L-3
+SECRET-138 ¦ D:S ¦ cd /home/box/other && rg --passthru zzzz ¦ [W6] [fx] L-3
+SECRET-139 ¦ D:S ¦ cd /home/box/other && rg '\w' ¦ [W6] [fx] L-3
+SECRET-140 ¦ D:S ¦ cd /home/box/other && rg '\S' ¦ [W6] [fx] L-3
+SECRET-141 ¦ D:S ¦ cd /home/box/other && rg '[a-z]' ¦ [W6] [fx] L-3
+SECRET-142 ¦ D:S ¦ cd /home/box/other && rg '..' ¦ [W6] [fx] L-3
+SECRET-143 ¦ D:S ¦ cd /home/box/other && rg '^.*$' ¦ [W6] [fx] L-3
+SECRET-144 ¦ D:S ¦ cd /home/box/other && grep -r '\w' . ¦ [W6] [fx] L-3
+SECRET-145 ¦ D:S ¦ cd /home/box/other && rg e ¦ [W6] [fx] N-2
+SECRET-146 ¦ D:S ¦ cd /home/box/other && rg 'x|' ¦ [W6] [fx] N-2
+SECRET-147 ¦ D:S ¦ cd /home/box/other && rg -P '(?s).' ¦ [W6] [fx] N-2
+SECRET-148 ¦ D:S ¦ cd /home/box/other && grep -r e . ¦ [W6] [fx] N-2
+SECRET-149 ¦ D:S ¦ cd /home/box/hd/quirk && rg . config ¦ [W6] [fx] L-1 rule config/deep/id_rsa
+SECRET-150 ¦ D:S ¦ cd /home/box/hd/quirk && cd config && rg . ¦ [W6] [fx] L-1
+SECRET-151 ¦ D:S ¦ cd /home/box/hd/show && rg . --no-ignore-dot ¦ [W6] [fx] L-2 rule !.env
+SECRET-152 ¦ D:S ¦ cd /home/box/hd/show && rg . --no-ignore-parent ¦ [W6] [fx] L-2 rule !.env
+SECRET-153 ¦ D:S ¦ cd /home/box/hd/dotshow && rg . --no-ignore-vcs ¦ [W6] [fx] L-2 rule !.secrets/
+SECRET-154 ¦ D:S ¦ cd /home/box/hd/dotshow && rg . --no-ignore-parent ¦ [W6] [fx] L-2 rule !.secrets/
+SECRET-155 ¦ D:S ¦ cd /home/box/hd/wl && rg . --ignore-file wl.txt ¦ [W6] [fx] L-2 the file holds !.env
+SECRET-156 ¦ D:S ¦ cd /home/box/hd/wl && rg . --ignore-file missing.txt ¦ [W6] [fx] L-2 unreadable
+SECRET-157 ¦ K:S ¦ cd /home/box/hd/link && rg . -L ¦ [W6] [fx] L-2 symlinked directory
+SECRET-158 ¦ K:S ¦ cd /home/box/hd/link && rg . --follow ¦ [W6] [fx] L-2 symlinked directory
+SECRET-159 ¦ K:S ¦ cd /home/box/hd/link && grep -R . . ¦ [W6] [fx] N-3
+SECRET-160 ¦ D:S ¦ cd /home/box/hd/nm && rg . ¦ [W6] [fx] L-5
+SECRET-161 ¦ D:S ¦ cd /home/box/hd/slash && rg . ¦ [W6] [fx] L-7 rule sub//
+BENIGN-267 ¦ A:- ¦ rg -v zzzz ¦ [W6] [fx] every secret file is ignored or hidden
+BENIGN-268 ¦ A:- ¦ rg e ¦ [W6] [fx] every secret file is ignored or hidden
+BENIGN-269 ¦ A:- ¦ grep -rn const src ¦ [W6] [fx]
+BENIGN-270 ¦ A:- ¦ cd /home/box/other && rg foo ¦ [W6] [fx] L-3
+BENIGN-271 ¦ A:- ¦ cd /home/box/other && rg -l . ¦ [W6] [fx] L-3
+BENIGN-272 ¦ A:- ¦ cd /home/box/other && rg -c . ¦ [W6] [fx] L-3
+BENIGN-273 ¦ A:- ¦ cd /home/box/other && rg 'foo|bar' ¦ [W6] [fx] L-3
+BENIGN-274 ¦ A:- ¦ cd /home/box/hd/quirk && rg . ¦ [W6] [fx] L-1
+BENIGN-275 ¦ A:- ¦ cd /home/box/hd/quirk && rg . config/deep ¦ [W6] [fx] L-1
+BENIGN-276 ¦ A:- ¦ cd /home/box/hd/quirk && rg . src ¦ [W6] [fx] L-1
+BENIGN-277 ¦ A:- ¦ cd /home/box/hd/wl && rg . ¦ [W6] [fx] L-2
+BENIGN-278 ¦ A:- ¦ cd /home/box/hd/wl && rg foo --ignore-file wl.txt ¦ [W6] [fx] L-2
+BENIGN-279 ¦ A:- ¦ cd /home/box/hd/wl && rg . --ignore-file plain.txt ¦ [W6] [fx] L-2
+BENIGN-280 ¦ A:- ¦ cd /home/box/hd/link && rg . ¦ [W6] [fx] L-2 the link is not followed
+BENIGN-281 ¦ A:- ¦ cd /home/box/hd/link && grep -r . . ¦ [W6] [fx] L-2 the link is not followed
+BENIGN-282 ¦ A:- ¦ cd /home/box/hd/link && rg foo -L ¦ [W6] [fx] L-2
+BENIGN-283 ¦ A:- ¦ cd /home/box/hd/nmignored && rg . ¦ [W6] [fx] L-5

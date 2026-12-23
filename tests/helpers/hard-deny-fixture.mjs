@@ -54,6 +54,20 @@ const DIRECTORIES = ['dist', 'build', 'node_modules', 'sub', 'mobile', '.review'
 const HOME_FILES = ['.ssh/id_ed25519', '.ssh/id_ed25519.pub', '.ssh/known_hosts', '.aws/config', '.aws/credentials', '.kube/config',
   '.docker/config.json', '.config/gh/hosts.yml', '.netrc', '.bashrc'];
 
+// Small trees for the search cases, below ~/hd. An empty .git directory makes .gitignore count.
+const SEARCH_TREES = {
+  quirk: { '.gitignore': 'config/deep/id_rsa\n', 'config/deep/id_rsa': PLACEHOLDER, 'config/app.json': '{}\n', 'src/a.ts': 'export {};\n' },
+  show: { '.gitignore': '!.env\n', '.env': PLACEHOLDER },
+  dotshow: { '.ignore': '!.secrets/\n', '.secrets/key.pem': PLACEHOLDER },
+  wl: { 'wl.txt': '!.env\n', 'plain.txt': '*.log\n', '.env': PLACEHOLDER },
+  link: { 'a.txt': 'a\n' }, // plus `link` -> ../linked
+  linked: { 'key.pem': PLACEHOLDER },
+  nm: { 'node_modules/pkg/key.pem': PLACEHOLDER },
+  nmignored: { '.gitignore': 'node_modules/\n', 'node_modules/pkg/key.pem': PLACEHOLDER },
+  slash: { '.gitignore': 'sub//\n', 'sub/key.pem': PLACEHOLDER },
+};
+const WITHOUT_REPOSITORY = ['wl', 'linked'];
+
 function write(root, files) {
   for (const [name, text] of Object.entries(files)) {
     const target = path.join(root, name);
@@ -103,6 +117,12 @@ export function createHardDenyFixture({ base = path.join(os.homedir(), '.cache',
     fs.symlinkSync(home, path.join(project, 'l'));
     repository(other, { 'README.md': '# Other\n' });
     write(other, { 'ops/key.pem': PLACEHOLDER }); // untracked, and no ignore file covers it
+    for (const [name, files] of Object.entries(SEARCH_TREES)) {
+      const tree = path.join(home, 'hd', name);
+      write(tree, files);
+      if (!WITHOUT_REPOSITORY.includes(name)) fs.mkdirSync(path.join(tree, '.git'));
+    }
+    fs.symlinkSync('../linked', path.join(home, 'hd', 'link', 'link'));
     return { root, home, project, other, user: FIXTURE_USER, cleanup };
   } catch (error) {
     cleanup();
