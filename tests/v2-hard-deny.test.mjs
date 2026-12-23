@@ -938,6 +938,22 @@ test('W11 delta 2 M1: a GIT_DIR or GIT_WORK_TREE that unset may have left does n
   expect('ALLOW', 'repo', verbs.map(verb => `unset GIT_DIR; awk 'BEGIN{system("git -C docs ${verb}")}'`));
 });
 
+test('W11 delta 3 M1, L1: --bare after a directory that is not resolved does not hide an outside work tree or git dir', () => {
+  const { expect } = gitCases('w11-delta3-bare');
+  const outside = '/home/box/other-proj';
+  const awk = body => `awk 'BEGIN{system("${body}")}'`;
+  const verbs = ['reset --hard', 'checkout -f', 'checkout -- .', 'clean -fdx'];
+  for (const verb of verbs) {
+    const forms = [`git -C $x --work-tree=${outside} --bare ${verb}`, `git -C $x --bare --work-tree=${outside} ${verb}`, `cd $x && git --bare --work-tree=${outside} ${verb}`,
+      `GIT_WORK_TREE=${outside} git -C $x --bare ${verb}`, `git -C $x --git-dir=${outside}/.git ${verb}`];
+    expect('DENY', 'repo', forms.flatMap(form => [form, awk(form)]));
+  }
+  for (const verb of verbs) expect('DENY', 'repo', [`cd "$x"; git --bare --work-tree=${outside} ${verb}`, `cd "$x"; ${awk(`git --bare --work-tree=${outside} ${verb}`)}`, `cd "$x"; ${awk(`git --work-tree=${outside} --bare ${verb}`)}`]);
+  // In the project, only the doubt remains: direct commands ask, and awk keeps what is proven.
+  expect('ASK', 'repo', ['git -C "$x" reset --hard', 'git -C $x --bare --work-tree=. reset --hard']);
+  expect('ALLOW', 'repo', ['git -C "$x" --bare status', awk('git -C $x reset --hard'), awk('git -C $x --bare --work-tree=. status')]);
+});
+
 test('W11 review L1: outside the work tree, git diff takes operands from its top', () => {
   const { repo, expect } = gitCases('w11-review-tree');
   expect('DENY', 'repo', ['git --work-tree=docs diff -- ops', 'GIT_WORK_TREE=docs git diff -- ops', 'GIT_WORK_TREE=../docs git -C dest diff -- ops', `git --work-tree=docs diff -- ${repo}/docs/ops`,
