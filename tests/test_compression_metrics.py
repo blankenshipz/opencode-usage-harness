@@ -1,7 +1,9 @@
 import tests  # noqa: F401  isolation guard: fresh temp HARNESS_STATE_DIR, refuses a live one
+import contextlib
 import json
 import os
 import re
+import shutil
 import signal
 import tempfile
 import unittest
@@ -184,8 +186,8 @@ class CompressionMetricsTest(unittest.TestCase):
                 (root / name).mkdir(parents=True)
                 (root / name / 'metadata.json').write_text(self.metadata())
             # Fixed order: every stray comes before the record.
-            files = sorted(root.glob('*/metadata.json'), key=lambda file: file.parent.name == 'a' * 64)
-            with patch.object(Path, 'glob', return_value=iter(files)):
+            entries = sorted(os.scandir(root), key=lambda entry: entry.name == 'a' * 64)
+            with patch('os.scandir', return_value=contextlib.nullcontext(iter(entries))):
                 result = self.measure(root)
         self.assertEqual((result['prepared_results'], result['invalid_records']), (1, 0))
 
@@ -248,3 +250,64 @@ class CompressionMetricsTest(unittest.TestCase):
             (telemetry / 'compression-diagnostics.jsonl').write_text(line * 2, encoding='utf-8')
             result = compression_metrics(Path(d) / 'store', session_ids={event['session_id']}, cutoff_ms=10, now_ms=100)
         self.assertEqual((result['original_read_failures'], result['invalid_diagnostic_records']), (2, 0))
+
+    def diagnostics(self, *lines):
+        """Metrics for a diagnostics file with these lines; text or bytes are written as they are."""
+        def encode(line):
+            return line if isinstance(line, bytes) else (line if isinstance(line, str) else json.dumps(line)).encode()
+        with tempfile.TemporaryDirectory() as d:
+            telemetry = Path(d) / 'telemetry'
+            telemetry.mkdir()
+            (telemetry / 'compression-diagnostics.jsonl').write_bytes(b'\n'.join(encode(line) for line in lines))
+            return self.measure(Path(d) / 'store')
+
+    FAILED_READ = {'version': 1, 'type': 'original_read_failed', 'session_id': 's', 'created_ms': 50}
+
+    def test_deeply_nested_diagnostics_line_is_invalid(self):
+        result = self.diagnostics('[' * 200_000, self.FAILED_READ)
+        self.assertEqual((result['invalid_diagnostic_records'], result['original_read_failures']), (1, 1))
+
+    def test_invalid_byte_loses_only_its_own_diagnostics_line(self):
+        result = self.diagnostics(self.FAILED_READ, b'{"version": 1, \xff', self.FAILED_READ)
+        self.assertEqual((result['invalid_diagnostic_records'], result['original_read_failures']), (1, 2))
+
+    def test_candidate_with_an_invalid_processing_time_counts_only_as_invalid(self):
+        candidate = {'version': 1, 'type': 'candidate', 'session_id': 's', 'created_ms': 50, 'original_chars': 7000}
+        invalid = [{**candidate, 'reason': reason, 'projected_chars': 2000, 'processing_ms': value}
+                   for reason in ('no_net_saving', 'prepared') for value in (-1, 600001, True, 1.5, '3')]
+        result = self.diagnostics(*invalid, {**candidate, 'reason': 'no_net_saving', 'processing_ms': 0})
+        self.assertEqual(result['invalid_diagnostic_records'], len(invalid))
+        self.assertEqual(result['skipped_reasons'], {'no_net_saving': 1})
+        self.assertEqual(result['skipped_observed_chars'], {'no_net_saving': 7000})
+        self.assertEqual(result['processing_overhead_ms'], {'total': 0, 'events': 1, 'average': 0})
+        self.assertEqual(result['observed_prepared']['count'], 0)
+
+    @unittest.skipIf(os.geteuid() == 0, 'root can read everything')
+    def test_unreadable_record_or_store_is_invalid(self):
+        for name in ('record', 'store'):
+            with self.subTest(name), tempfile.TemporaryDirectory() as d:
+                root = Path(d) / 'store'
+                for record in ('a' * 64, 'b' * 64):
+                    (root / record).mkdir(parents=True)
+                    (root / record / 'metadata.json').write_text(self.metadata())
+                target = root if name == 'store' else root / ('a' * 64)
+                target.chmod(0)
+                try:
+                    result = self.measure(root)
+                finally:
+                    target.chmod(0o700)
+                self.assertEqual((result['prepared_results'], result['invalid_records']), (int(name == 'record'), 1))
+
+    def test_record_that_vanishes_after_the_listing_is_not_counted_and_uses_no_slot(self):
+        with tempfile.TemporaryDirectory() as d:
+            root = Path(d) / 'store'
+            for name in ('a' * 64, 'b' * 64, 'c' * 64):
+                (root / name).mkdir(parents=True)
+                (root / name / 'metadata.json').write_text(self.metadata())
+            (root / ('b' * 64) / 'metadata.json').unlink()  # Never had readable metadata.
+            entries = sorted(os.scandir(root), key=lambda entry: entry.name)
+            shutil.rmtree(root / ('a' * 64))
+            with patch('os.scandir', return_value=contextlib.nullcontext(iter(entries))), \
+                    patch('src.compression_metrics.MAX_RECORDS', 1):
+                result = self.measure(root)
+        self.assertEqual((result['prepared_results'], result['invalid_records']), (1, 0))

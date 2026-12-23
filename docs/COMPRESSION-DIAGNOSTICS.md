@@ -20,7 +20,14 @@ one of these skip reasons:
   `no_net_saving`.
 - **Store did not accept it:**
   - `store_busy`: another process holds the writer lock, or this process's own
-    writer queue is full or did not reach the result within 2 seconds.
+    writer queue is full or did not reach the result within 2 seconds. When the
+    current write has already run for over 2 seconds, a new result is turned away
+    at once. A leftover lock also causes this until it can be removed:
+    - One whose process is gone is removed by the next write. One without a
+      readable owner is removed after 60 seconds, and one that names a live PID
+      but no process identity after 15 minutes.
+    - One that its live owner twice failed to remove stays until that process
+      writes again or exits.
   - `store_record_limit`, `store_byte_limit`, `disk_reserve`: not enough room.
   - `metadata_over_budget`: the record's metadata would exceed 4 KiB.
   - `snapshot_conflict`: an unusable record for the same result is in the way,
@@ -75,7 +82,12 @@ to the diagnostics retention. Do not add the two.
 The metrics reader reads the current file and `.1`, and does not open originals
 or chunk files. It counts only record directories named with 64 lowercase
 hexadecimal characters; any other directory in the store is ignored, not reported
-in `invalid_records`.
+in `invalid_records`. A record that has no `metadata.json`, or that is evicted
+while the metrics are read, is not counted either. A record that cannot be read
+(for example because of its permissions) or whose metadata is invalid adds one to
+`invalid_records`, and so does a store that exists but cannot be listed. An
+unparseable or invalid diagnostics line adds one to `invalid_diagnostic_records`
+and to no other counter; the other lines still count.
 
 `skipped_observed_chars` aggregates available bounded text
 lengths by reason; absent lengths are unknown, not evidence of zero output.

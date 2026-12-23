@@ -35,6 +35,7 @@ export const PRUNE_DEFAULTS = Object.freeze({
 });
 const TOUCH_INTERVAL_MS = 10 * 60_000;
 export const sessionStateName = sessionID => `${sha(String(sessionID)).slice(0, 32)}.json`;
+const STATE_FILE = /^[a-f0-9]{32}\.json$/;
 const STATE_TEMP_FILE = /^[a-f0-9]{32}\.json\.[0-9a-f-]{36}\.tmp$/;
 export class MaskStoreFullError extends Error {
   constructor() { super('observation mask store is full'); this.code = 'MASK_STORE_FULL'; }
@@ -159,16 +160,25 @@ export function placeholderText({ name, input, chars, chunksPath }) {
 }
 
 export function createMaskStore(directory = statePath('tool-output-store', 'masked'), { io = fs, maxBytes = MAX_STORE_BYTES, now = Date.now, recountMs = 10 * 60_000 } = {}) {
-  let used, countedAt = 0;
-  const count = async () => {
-    used = 0; countedAt = now();
+  let used, countedAt = 0, counting, savedBytes = 0;
+  // Concurrent saves share one count. A failed count changes nothing, so the next save counts
+  // again. Entries that are gone or can never be read are left out; any other error fails the
+  // count, because a partial total would let the store grow past maxBytes.
+  const skipUncountable = error => {
+    if (error?.code !== 'ENOENT' && !LASTING_READ_ERRORS.has(error?.code)) throw error;
+  };
+  const count = () => counting ??= (async () => {
+    const startedAt = now(), savedBefore = savedBytes;
+    let total = 0;
     for (const entry of await io.readdir(directory, { withFileTypes: true })) {
       if (!entry.isDirectory()) continue;
-      for (const file of await io.readdir(path.join(directory, entry.name)).catch(() => [])) {
-        try { used += (await io.lstat(path.join(directory, entry.name, file))).size; } catch {}
+      for (const file of await io.readdir(path.join(directory, entry.name)).catch(error => { skipUncountable(error); return []; })) {
+        try { total += (await io.lstat(path.join(directory, entry.name, file))).size; } catch (error) { skipUncountable(error); }
       }
     }
-  };
+    // The scan may have missed originals saved while it ran; counting one twice is harmless.
+    used = total + savedBytes - savedBefore; countedAt = startedAt;
+  })().finally(() => { counting = undefined; });
   const save = async ({ sessionID, id, text }) => {
     const reference = sha(JSON.stringify([sessionID, id, sha(text)]));
     const destination = path.join(directory, reference);
@@ -204,7 +214,8 @@ export function createMaskStore(directory = statePath('tool-output-store', 'mask
       try { if ((await io.lstat(chunksPath)).isFile()) return chunksPath; } catch {}
       throw error;
     }
-    used += bytes;
+    savedBytes += bytes;
+    if (used !== undefined) used += bytes; // a prune may have reset it during this save
     return chunksPath;
   };
   save.directory = directory;
@@ -231,6 +242,7 @@ async function treeBytes(io, directory) {
 // cannot be read because of a transient error (such as EMFILE) counts toward the size but is kept
 // in this pass. EACCES, EPERM and EIO can last forever, so after maxIdleMs such an original becomes
 // an orphan, unless the state of a session active within maxIdleMs refers to it or cannot be read.
+// That is checked again just before eviction, because a session may resume during the pass.
 export async function pruneMaskStore({ maskDir = statePath('tool-output-store', 'masked'), stateDir = statePath('observation-masking'),
   io = fs, now = Date.now(), limits = {} } = {}) {
   const l = { ...PRUNE_DEFAULTS, ...limits };
@@ -239,9 +251,7 @@ export async function pruneMaskStore({ maskDir = statePath('tool-output-store', 
   try { if ((await io.lstat(maskDir)).isSymbolicLink()) return result; } catch { /* absent store: prune state only */ }
   // Session activity from the state files.
   const states = new Map(); // state file name -> mtimeMs
-  let statesComplete = true; // false when a state file may exist that `states` does not list
-  const stateMissed = error => { if (error?.code !== 'ENOENT') statesComplete = false; };
-  for (const name of await io.readdir(stateDir).catch(error => { stateMissed(error); return []; })) {
+  for (const name of await io.readdir(stateDir).catch(() => [])) {
     if (STATE_TEMP_FILE.test(name)) { // a crash between createStateStore's write and rename
       const file = path.join(stateDir, name);
       try {
@@ -250,19 +260,23 @@ export async function pruneMaskStore({ maskDir = statePath('tool-output-store', 
       } catch {}
       continue;
     }
-    if (!/^[a-f0-9]{32}\.json$/.test(name)) continue;
-    try { states.set(name, (await io.lstat(path.join(stateDir, name))).mtimeMs); } catch (error) { stateMissed(error); }
+    if (!STATE_FILE.test(name)) continue;
+    try { states.set(name, (await io.lstat(path.join(stateDir, name))).mtimeMs); } catch {}
   }
-  // Whether a session active within maxIdleMs refers to this original. The state files are read
-  // at most once, and only when needed; if any cannot be read, every original counts as referenced.
+  // Whether a session active within maxIdleMs refers to this original. The state files are listed
+  // and read only when needed, and the result is reused until `references` is cleared; if any
+  // cannot be listed, checked or read, every original counts as referenced.
   let references;
   const activeReferences = async () => {
-    if (!statesComplete) return undefined;
     const found = new Set();
-    for (const [name, mtime] of states) {
-      if (now - mtime > l.maxIdleMs) continue;
+    let names;
+    try { names = await io.readdir(stateDir); } catch (error) { return error?.code === 'ENOENT' ? found : undefined; }
+    for (const name of names) {
+      if (!STATE_FILE.test(name)) continue;
+      const file = path.join(stateDir, name);
       try {
-        const text = await readRegularFile(io, path.join(stateDir, name), MAX_STATE_BYTES);
+        if (now - (await io.lstat(file)).mtimeMs > l.maxIdleMs) continue;
+        const text = await readRegularFile(io, file, MAX_STATE_BYTES);
         for (const match of text.matchAll(/([a-f0-9]{64})\/chunks\.jsonl/g)) found.add(match[1]);
       } catch (error) { if (error?.code !== 'ENOENT') return undefined; }
     }
@@ -273,7 +287,7 @@ export async function pruneMaskStore({ maskDir = statePath('tool-output-store', 
     return !found || found.has(reference);
   };
   // Originals grouped by owning session.
-  const groups = new Map(); // state name -> {entries:[{dir,bytes,created}]}
+  const groups = new Map(); // state name -> {owner, unverified, entries:[{dir,bytes,created}]}; unverified: owner unreadable
   let total = 0;
   for (const entry of await io.readdir(maskDir, { withFileTypes: true }).catch(() => [])) {
     const dir = path.join(maskDir, entry.name);
@@ -287,7 +301,7 @@ export async function pruneMaskStore({ maskDir = statePath('tool-output-store', 
     if (!/^[a-f0-9]{64}$/.test(entry.name)) continue;
     const bytes = await treeBytes(io, dir);
     total += bytes;
-    let owner, created;
+    let owner, created, unverified = false;
     try {
       const meta = JSON.parse(await readRegularFile(io, path.join(dir, 'metadata.json'), MAX_METADATA_BYTES));
       if (typeof meta?.session_id === 'string') owner = sessionStateName(meta.session_id);
@@ -299,11 +313,12 @@ export async function pruneMaskStore({ maskDir = statePath('tool-output-store', 
         if (!LASTING_READ_ERRORS.has(error?.code)) continue;
         try { created = (await io.lstat(dir)).mtimeMs; } catch { continue; }
         if (now - created <= l.maxIdleMs || await isReferenced(entry.name)) continue;
+        unverified = true;
       }
     }
     if (created === undefined) { try { created = (await io.lstat(dir)).mtimeMs; } catch { created = now; } }
     const key = owner ?? `orphan:${entry.name}`;
-    if (!groups.has(key)) groups.set(key, { owner, entries: [] });
+    if (!groups.has(key)) groups.set(key, { owner, unverified, entries: [] });
     groups.get(key).entries.push({ dir, bytes, created });
   }
   // Fable r32 #3: re-check activity right before evicting (a session may have resumed since the scan);
@@ -315,27 +330,41 @@ export async function pruneMaskStore({ maskDir = statePath('tool-output-store', 
   };
   const evict = async (key, group, reason) => {
     if (group.owner) { try { await io.rm(path.join(stateDir, group.owner), { force: true }); } catch { return; } }
+    const hadState = states.has(group.owner);
+    let removed = 0;
     for (const item of group.entries) {
-      try { await io.rm(item.dir, { recursive: true, force: true }); result.originals++; result.freedBytes += item.bytes; total -= item.bytes; } catch {}
+      try { await io.rm(item.dir, { recursive: true, force: true }); removed++; result.originals++; result.freedBytes += item.bytes; total -= item.bytes; } catch {}
     }
-    if (group.owner) states.delete(group.owner);
-    if (group.owner || !group.entries.length) result.sessions++;
-    groups.delete(key); count(reason);
+    groups.delete(key);
+    if (!hadState && !removed) return; // nothing was evicted; the next pass tries again
+    states.delete(group.owner);
+    if (group.owner) result.sessions++;
+    count(reason);
   };
   // Last activity of a group: its state mtime, else its newest original.
   const activity = group => group.owner && states.has(group.owner) ? states.get(group.owner) : Math.max(...group.entries.map(e => e.created));
   for (const [key, group] of [...groups]) {
+    if (group.unverified) continue;
     const last = activity(group);
     if (now - last > l.maxIdleMs && await stillIdle(group, l.maxIdleMs)) await evict(key, group, group.owner && states.has(group.owner) ? 'idle' : 'orphan');
   }
-  // Idle state files whose originals are already gone.
+  // Idle state files whose originals are already gone, unless their session resumed since the scan.
   for (const [name, mtime] of states) {
     if (now - mtime > l.maxIdleMs && ![...groups.values()].some(g => g.owner === name)) {
-      try { await io.rm(path.join(stateDir, name), { force: true }); result.sessions++; count('idle_state'); } catch {}
+      const file = path.join(stateDir, name);
+      try {
+        if ((await io.lstat(file)).mtimeMs !== mtime) continue;
+        await io.rm(file, { force: true }); result.sessions++; count('idle_state');
+      } catch {}
     }
   }
+  // Originals whose owner cannot be read: check again that no session that resumed since uses them.
+  references = undefined;
+  for (const [key, group] of [...groups]) {
+    if (group.unverified && !await isReferenced(path.basename(group.entries[0].dir))) await evict(key, group, 'orphan');
+  }
   if (total > l.highWaterBytes) {
-    const candidates = [...groups].map(([key, group]) => ({ key, group, last: activity(group) }))
+    const candidates = [...groups].filter(([, group]) => !group.unverified).map(([key, group]) => ({ key, group, last: activity(group) }))
       .filter(c => now - c.last >= l.minIdleMs).sort((a, b) => a.last - b.last);
     for (const c of candidates) { if (total <= l.lowWaterBytes) break; if (await stillIdle(c.group, l.minIdleMs)) await evict(c.key, c.group, 'size'); }
   }
@@ -354,7 +383,13 @@ export function createStateStore(directory = statePath('observation-masking'), i
       try {
         const value = JSON.parse(await readRegularFile(io, file(sessionID), MAX_STATE_BYTES));
         masked = value?.version === 1 && value.masked && typeof value.masked === 'object' ? new Map(Object.entries(value.masked).filter(([, v]) => typeof v === 'string')) : new Map();
-      } catch { return new Map(); }
+      } catch (error) {
+        // After a transient error (such as EMFILE) an empty set would be cached, and the next
+        // batch would overwrite the saved masks. The caller skips this request and loads again.
+        if (error?.code !== 'ENOENT' && !(error instanceof SyntaxError) && !isUnsafeFileError(error)
+          && !LASTING_READ_ERRORS.has(error?.code)) throw error;
+        return new Map();
+      }
       // Fable r32 #3: a mask whose original was pruned is dropped (the result shows verbatim again).
       for (const [id, placeholder] of masked) {
         const original = placeholder.match(/Original: native read (\S+) offset=1 limit=3;/)?.[1];

@@ -5,7 +5,6 @@ import os
 import re
 import stat
 from collections import Counter
-from itertools import islice
 from pathlib import Path
 
 
@@ -26,7 +25,7 @@ MAX_METADATA_BYTES = 4096
 MAX_DIAGNOSTICS_BYTES = 2 * 1024 * 1024 + 65536
 
 
-def _read_small(path, max_bytes, dir_fd=None):
+def _read_small(path, max_bytes, dir_fd=None, errors='strict'):
     """UTF-8 text of a regular file of at most max_bytes; never follows a link or blocks on a FIFO."""
     flags = os.O_RDONLY
     for name in ('O_NOFOLLOW', 'O_NONBLOCK', 'O_CLOEXEC'):
@@ -40,7 +39,7 @@ def _read_small(path, max_bytes, dir_fd=None):
         while len(data) <= max_bytes:
             chunk = os.read(fd, max_bytes + 1 - len(data))
             if not chunk:
-                return data.decode('utf-8')
+                return data.decode('utf-8', errors)
             data += chunk
         raise ValueError('file grew while it was read')
     finally:
@@ -60,6 +59,14 @@ def _read_metadata(file):
         os.close(fd)
 
 
+def _record_directories(directory):
+    """Paths in the store with a record name, except regular files. Raises OSError if it cannot be listed."""
+    # Other directories, such as `masked` and the unpublished `.pending-*`, are not records.
+    with os.scandir(directory) as entries:
+        return [Path(entry.path) for entry in entries
+                if RECORD_NAME.fullmatch(entry.name) and not entry.is_file(follow_symlinks=False)]
+
+
 def compression_metrics(directory, *, session_ids, cutoff_ms, now_ms):
     count = before = after = invalid = 0
     strategies = Counter()
@@ -71,11 +78,28 @@ def compression_metrics(directory, *, session_ids, cutoff_ms, now_ms):
     observed = Counter(count=0, original_chars=0, projected_chars=0)
     diagnostic_files = diagnostic_events = 0
     # Never open original.txt or chunks.jsonl. No provider-dollar estimates.
-    # Other directories, such as `masked` and the unpublished `.pending-*`, are not records.
-    records = (file for file in Path(directory).glob('*/metadata.json') if RECORD_NAME.fullmatch(file.parent.name))
-    for file in list(islice(records, MAX_RECORDS)):
+    try:
+        records = _record_directories(directory)
+    except FileNotFoundError:
+        records = []
+    except OSError:
+        records = []
+        invalid += 1
+    slots = MAX_RECORDS
+    for record in records:
+        if not slots:
+            break
         try:
-            data = json.loads(_read_metadata(file))
+            text = _read_metadata(record / 'metadata.json')
+        except FileNotFoundError:
+            continue  # Evicted since the listing, or without metadata: not a record.
+        except (OSError, ValueError):
+            slots -= 1
+            invalid += 1
+            continue
+        slots -= 1
+        try:
+            data = json.loads(text)
             if not isinstance(data, dict):
                 raise ValueError('invalid metadata object')
             if data.get('session_id') not in session_ids:
@@ -88,7 +112,7 @@ def compression_metrics(directory, *, session_ids, cutoff_ms, now_ms):
             if data['strategy'] not in STRATEGIES:
                 raise ValueError('invalid strategy')
             count += 1; before += a; after += b; strategies[data['strategy']] += 1
-        except (OSError, ValueError, KeyError, TypeError, AttributeError):
+        except (ValueError, KeyError, TypeError, AttributeError, RecursionError):
             invalid += 1
     # Diagnostics are a separate best-effort stream. They never contain tool
     # content, prompts, paths, or provider/model routing data. Prepared-result
@@ -102,9 +126,10 @@ def compression_metrics(directory, *, session_ids, cutoff_ms, now_ms):
     for diagnostic_file in (telemetry.with_name(telemetry.name + '.1'), telemetry):
         try:
             # StringIO splits on newlines only; str.splitlines() would also split inside JSON strings.
-            with io.StringIO(_read_small(diagnostic_file, MAX_DIAGNOSTICS_BYTES)) as records:
+            # An invalid byte is replaced, so it cannot discard the rest of the file.
+            with io.StringIO(_read_small(diagnostic_file, MAX_DIAGNOSTICS_BYTES, errors='replace')) as lines:
                 diagnostic_files += 1
-                for line in records:
+                for line in lines:
                     try:
                         data = json.loads(line)
                         if not isinstance(data, dict) or data.get('version') != 1:
@@ -133,15 +158,16 @@ def compression_metrics(directory, *, session_ids, cutoff_ms, now_ms):
                             reason = data.get('reason')
                             if not isinstance(reason, str) or len(reason) > 80:
                                 raise ValueError('invalid diagnostics reason')
+                            # Checked before any counter changes, so an invalid record counts only as invalid.
+                            processing = data.get('processing_ms')
+                            if processing is not None and (type(processing) is not int or not 0 <= processing <= 600000):
+                                raise ValueError('invalid processing time')
                             if reason != 'prepared':
                                 skipped[reason] += 1
                                 observed_chars = data.get('original_chars')
                                 if type(observed_chars) is int and 0 <= observed_chars <= 1024 * 1024:
                                     skipped_chars[reason] += observed_chars
-                            processing = data.get('processing_ms')
                             if processing is not None:
-                                if not isinstance(processing, int) or not 0 <= processing <= 600000:
-                                    raise ValueError('invalid processing time')
                                 overhead_ms += processing
                                 overhead_events += 1
                             if reason == 'prepared':
@@ -152,7 +178,7 @@ def compression_metrics(directory, *, session_ids, cutoff_ms, now_ms):
                         else:
                             raise ValueError('invalid diagnostics event')
                         diagnostic_events += 1
-                    except (ValueError, TypeError, KeyError, json.JSONDecodeError):
+                    except (ValueError, TypeError, KeyError, RecursionError):
                         invalid_diagnostics += 1
         except FileNotFoundError:
             pass

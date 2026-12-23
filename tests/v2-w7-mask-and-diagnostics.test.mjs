@@ -134,10 +134,10 @@ test('pruning keeps an original whose metadata read fails transiently, and evict
 const diagnostics = async (t, options = {}) => {
   const file = path.join(await temp(t), 'records.jsonl');
   const state = { fail: 0, attempts: 0, now: 0 };
-  const io = { ...fs, appendFile: async (...args) => {
+  const io = { ...fs, open: async (...args) => {
     state.attempts++;
     if (state.fail > 0) { state.fail--; throw Object.assign(new Error('full'), { code: 'ENOSPC' }); }
-    return fs.appendFile(...args);
+    return fs.open(...args);
   } };
   const sink = createCompressionDiagnostics(file, { io, now: () => state.now, retryMs: 1000, ...options });
   const send = async (...reasons) => {

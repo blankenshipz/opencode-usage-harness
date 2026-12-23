@@ -2,10 +2,13 @@
 // This file intentionally never persists tool input, output, paths, prompts, or
 // content digests. Diagnostics must not affect the compression result.
 import fs from 'node:fs/promises';
+import { constants } from 'node:fs';
 import path from 'node:path';
 import { statePath } from './paths.mjs';
 
 const MAX_BYTES = 2 * 1024 * 1024;
+// A file swapped in after the lstat below is not followed if it is a link, and does not block if it is a FIFO.
+const APPEND_FLAGS = constants.O_WRONLY | constants.O_APPEND | constants.O_CREAT | (constants.O_NOFOLLOW ?? 0) | (constants.O_NONBLOCK ?? 0);
 const MAX_PENDING = 256;
 const MAX_COUNT = 4096;
 // After this many consecutive failed writes, events are dropped for a while before trying again.
@@ -41,12 +44,21 @@ export function createCompressionDiagnostics(file = statePath('telemetry/compres
       await io.mkdir(path.dirname(file), { recursive: true, mode: 0o700 });
       const stat = await io.lstat(file).catch(error => error.code === 'ENOENT' ? undefined : Promise.reject(error));
       if (stat?.isSymbolicLink() || stat?.isFile() === false) { disabled = true; return; }
-      if (stat) await io.chmod(file, 0o600);
       const line = `${JSON.stringify(record)}\n`;
       if (stat && (stat.size + Buffer.byteLength(line)) > (options.maxBytes ?? MAX_BYTES)) {
         await io.rename(file, `${file}.1`);
       }
-      await io.appendFile(file, line, { encoding: 'utf8', mode: 0o600, flag: 'a' });
+      let handle;
+      try { handle = await io.open(file, APPEND_FLAGS, 0o600); }
+      catch (error) {
+        if (error.code !== 'ELOOP' && error.code !== 'ENXIO') throw error;
+        disabled = true; return; // a symlink, or a FIFO without a reader or a socket
+      }
+      try {
+        if (!(await handle.stat()).isFile()) { disabled = true; return; }
+        await handle.chmod(0o600);
+        await handle.appendFile(line, 'utf8');
+      } finally { await handle.close(); }
       failures = 0;
     } catch {
       // The count is kept across a pause, so one more failure right after it pauses again.
