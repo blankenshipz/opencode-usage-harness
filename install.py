@@ -314,8 +314,13 @@ def vendor_hint(rel: str) -> str:
 
 def atomic_link(link: Path, target: Path) -> None:
     temporary = link.with_name(".%s.%s" % (link.name, uuid.uuid4().hex))
-    os.symlink(str(target), temporary)
-    os.replace(temporary, link)
+    try:
+        os.symlink(str(target), temporary)
+        os.replace(temporary, link)
+    except BaseException:
+        with contextlib.suppress(OSError):  # already gone when the replace itself succeeded
+            temporary.unlink()
+        raise
 
 
 def link_target(prefix: Path, name: str, required: bool = False, validate: bool = True) -> Path | None:
@@ -415,7 +420,9 @@ def unlock_prefix(handle) -> None:
     """Release the prefix lock.  The holder line is cleared while the lock is still held, so it can never erase
     the next holder's; only a crash leaves one behind.  Closing releases the lock whatever failed before.
     A handle that is already closed is a no-op."""
-    with contextlib.suppress(OSError, ValueError), handle:
+    if handle.closed:
+        return
+    with contextlib.suppress(OSError), handle:
         with contextlib.suppress(OSError):
             os.ftruncate(handle.fileno(), 0)
         fcntl.flock(handle.fileno(), fcntl.LOCK_UN)
@@ -590,19 +597,26 @@ def status(prefix: Path, state: Path) -> dict[str, object]:
 
 
 def swap_pointers(prefix: Path, validate: bool = True) -> str:
-    """Swap the current and previous symlinks only (no config, guard entry or restart)."""
+    """Swap the current and previous symlinks only (no config, guard entry or restart).
+
+    Any failure, Ctrl-C, SIGTERM or SIGHUP during the swap puts the original pair back before it propagates."""
     lock = lock_prefix(prefix)
     try:
         current = link_target(prefix, "current", required=True, validate=validate)
         previous = link_target(prefix, "previous", required=True, validate=validate)
         assert current is not None and previous is not None
         # Both targets are validated before either pointer changes.
-        atomic_link(prefix / "current", previous)
-        try:
-            atomic_link(prefix / "previous", current)
-        except Exception:
-            atomic_link(prefix / "current", current)
-            raise
+        with signals_raise():
+            try:
+                atomic_link(prefix / "current", previous)
+                atomic_link(prefix / "previous", current)
+            except BaseException:
+                with signals_ignored():
+                    atomic_link(prefix / "current", current)
+                    # An interruption can also arrive just after the second link was replaced.
+                    if (prefix / "previous").resolve() != previous:
+                        atomic_link(prefix / "previous", previous)
+                raise
         return previous.name
     finally:
         unlock_prefix(lock)
@@ -1058,14 +1072,19 @@ def marked_backups(context: DeployContext) -> list[tuple[dict, Path]]:
 
 
 def prune_backups(context: DeployContext, keep: int, protect: Path) -> list[Path]:
-    """Keep the newest `keep` marked backups; never touch unmarked (older, hand-made) ones.  keep <= 0: keep all."""
+    """Keep the newest `keep` marked backups; never touch unmarked (older, hand-made) ones.  keep <= 0: keep all.
+    One that cannot be deleted is reported and skipped: housekeeping never stops a deploy."""
     if keep <= 0:
         return []
     removed = []
     for _, directory in marked_backups(context)[keep:]:
         if directory == protect or directory.parent != context.backups:
             continue
-        shutil.rmtree(directory)
+        try:
+            shutil.rmtree(directory)
+        except OSError as error:
+            print("deploy: could not prune old backup %s: %s" % (directory.name, error), file=sys.stderr)
+            continue
         removed.append(directory)
     return removed
 

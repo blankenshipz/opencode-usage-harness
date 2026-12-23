@@ -6,6 +6,7 @@ import io
 import json
 import os
 import shutil
+import signal
 import subprocess
 import sys
 import tempfile
@@ -108,6 +109,51 @@ class InstallerTests(unittest.TestCase):
         self.assertEqual(rollback.returncode, 0, rollback.stderr)
         self.assertEqual((self.prefix / "current").resolve().name, "1.0.0")
         self.assertEqual((self.prefix / "previous").resolve().name, "1.1.0")
+
+    def test_interrupted_pointer_swap_keeps_the_original_pair(self):
+        for version in ("1.0.0", "1.1.0"):
+            self.assertEqual(self.invoke("install", "--source", str(self.source(version))).returncode, 0)
+        real_link = INSTALL.atomic_link
+
+        def names():
+            return tuple((self.prefix / name).resolve().name for name in ("current", "previous"))
+
+        def ctrl_c():
+            raise KeyboardInterrupt
+
+        def unhandled(signum, _frame):
+            raise AssertionError("signal %d was not converted by swap_pointers" % signum)
+        # Without the conversion a real SIGTERM would end the test run; fail this test instead.
+        self.addCleanup(signal.signal, signal.SIGTERM, signal.signal(signal.SIGTERM, unhandled))
+        for interrupt, expected in ((ctrl_c, KeyboardInterrupt),
+                                    (lambda: os.kill(os.getpid(), signal.SIGTERM), INSTALL.DeploySignal)):
+            for after_link in (False, True):  # before and just after the second link is replaced
+                with self.subTest(expected=expected.__name__, after_link=after_link):
+                    calls = []
+
+                    def link(path, target):
+                        calls.append(path.name)
+                        if len(calls) != 2:
+                            return real_link(path, target)
+                        if after_link:
+                            real_link(path, target)
+                        interrupt()
+                    with mock.patch.object(INSTALL, "atomic_link", side_effect=link), self.assertRaises(expected):
+                        INSTALL.swap_pointers(self.prefix)
+                    self.assertEqual(calls[:2], ["current", "previous"])
+                    self.assertEqual(names(), ("1.1.0", "1.0.0"))
+                    self.assertIs(signal.getsignal(signal.SIGTERM), unhandled, "handlers are put back")
+                    INSTALL.unlock_prefix(INSTALL.lock_prefix(self.prefix, wait=0))
+        self.assertEqual(INSTALL.swap_pointers(self.prefix), "1.0.0")
+        self.assertEqual(names(), ("1.0.0", "1.1.0"))
+
+    def test_failed_link_replace_leaves_no_temporary_link(self):
+        self.prefix.mkdir()
+        INSTALL.atomic_link(self.prefix / "current", self.root / "old")
+        with mock.patch.object(INSTALL.os, "replace", side_effect=OSError("disk")), self.assertRaisesRegex(OSError, "disk"):
+            INSTALL.atomic_link(self.prefix / "current", self.root / "new")
+        self.assertEqual([p.name for p in self.prefix.iterdir()], ["current"])
+        self.assertEqual(os.readlink(self.prefix / "current"), str(self.root / "old"))
 
     def test_corrupt_manifest_and_unknown_source_are_rejected(self):
         source = self.source()
@@ -213,6 +259,12 @@ class InstallerTests(unittest.TestCase):
         lock = INSTALL.lock_prefix(self.prefix, wait=0)
         with mock.patch.object(INSTALL.os, "ftruncate", side_effect=OSError("disk")):
             INSTALL.unlock_prefix(lock)  # the line stays, the lock does not
+        INSTALL.unlock_prefix(INSTALL.lock_prefix(self.prefix, wait=0))
+        lock = INSTALL.lock_prefix(self.prefix, wait=0)
+        with mock.patch.object(INSTALL.fcntl, "flock", side_effect=ValueError("bug")):
+            with self.assertRaisesRegex(ValueError, "bug"):  # only OSError is ignored
+                INSTALL.unlock_prefix(lock)
+        self.assertTrue(lock.closed)
         INSTALL.unlock_prefix(INSTALL.lock_prefix(self.prefix, wait=0))
 
     def test_lock_held_by_a_second_process_is_named_and_taken_when_it_exits(self):

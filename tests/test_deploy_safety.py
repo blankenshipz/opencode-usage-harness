@@ -439,6 +439,27 @@ class DeploySafetyTests(unittest.TestCase):
             self.assertEqual(code, 0, err)
         self.assertEqual(len([p for p in backups.iterdir() if (p / INSTALL.BACKUP_MARKER).exists()]), 3)
 
+    def test_backup_that_cannot_be_pruned_is_reported_and_does_not_stop_the_deploy(self):
+        stamps = iter("20261210-0000%02d" % i for i in range(4))
+        real_rmtree = INSTALL.shutil.rmtree
+
+        def rmtree(path, *rest, **kw):
+            if Path(path).name == "deploy-20261210-000001":
+                raise PermissionError(13, "Permission denied")
+            return real_rmtree(path, *rest, **kw)
+        with mock.patch.object(INSTALL.time, "strftime", side_effect=lambda fmt: next(stamps)):
+            for release in ("0.4.0", "0.3.9", "0.4.0"):
+                self.assertEqual(self.deploy(self.runner(), release=release, keep_backups=0)[0], 0)
+            with mock.patch.object(INSTALL.shutil, "rmtree", side_effect=rmtree):
+                code, out, err = self.deploy(self.runner(), release="0.3.9", keep_backups=1)
+        self.assertEqual(code, 0, err)
+        self.assertEqual(self.links(), ("0.3.9", "0.4.0"))
+        self.assertIn("deploy: could not prune old backup deploy-20261210-000001: [Errno 13] Permission denied", err)
+        # Pruning goes newest first, so 000000 comes after the failure.
+        self.assertEqual([p.name for p in self.backups()], ["deploy-20261210-000001", "deploy-20261210-000003"])
+        self.assertIn("pruned old deploy backup deploy-20261210-000000", out)
+        self.assertNotIn("pruned old deploy backup deploy-20261210-000001", out)
+
     def test_same_second_backups_do_not_share_a_directory(self):
         with mock.patch.object(INSTALL.time, "strftime", return_value="20261210-000000"):
             for release in ("0.4.0", "0.3.9"):
@@ -552,8 +573,8 @@ class LiveScriptTests(unittest.TestCase):
     def tearDown(self):
         self.temp.cleanup()
 
-    def script(self, name, *argv, env=None):
-        return subprocess.run(["bash", str(self.SCRIPTS / name), *argv], capture_output=True, text=True, timeout=120,
+    def script(self, name, *argv, env=None, cwd=None):
+        return subprocess.run(["bash", str(self.SCRIPTS / name), *argv], capture_output=True, text=True, timeout=120, cwd=cwd,
                               env={**os.environ, "LEAKED_SECRET_SENTINEL": "x", **(env or {})})
 
     def links(self):
@@ -572,6 +593,15 @@ class LiveScriptTests(unittest.TestCase):
         self.assertFalse((self.root / "backups").exists())
         self.assertEqual(self.script("deploy-live.sh", "--prefix", str(self.prefix), "9.9.8-a").returncode, 2, "projects required")
         self.assertEqual(self.script("deploy-live.sh", "--prefix", str(self.prefix), "9.9.8-a", "rel/proj").returncode, 2)
+
+    def test_deploy_live_relative_prefix_ignores_cdpath(self):
+        decoy = self.root / "decoy"
+        (decoy / self.prefix.name).mkdir(parents=True)
+        run = self.script("deploy-live.sh", "--dry-run", "--prefix", self.prefix.name, "9.9.8-a", self.project,
+                          env={"CDPATH": str(decoy)}, cwd=self.root)
+        self.assertEqual(run.returncode, 0, run.stderr)
+        self.assertIn("releases/9.9.8-a/install.py --prefix %s deploy 9.9.8-a" % self.prefix, run.stdout)
+        self.assertNotIn(str(decoy), run.stdout)
 
     def stage(self, version):
         from tests.test_release_preflight import allowlisted_source

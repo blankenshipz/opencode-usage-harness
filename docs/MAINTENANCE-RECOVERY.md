@@ -148,7 +148,8 @@ harness-manage deploy 0.4.0 --dry-run --restart     # verify, print the plan, ch
    `.harness-deploy-backup` (written last) marks the backup as made by this tool;
    `--keep-backups N` (default 20, `0` keeps all) prunes the oldest *marked*
    backups only. Older backups without the marker (hand-made, or made before this
-   change) are never pruned.
+   change) are never pruned. A backup that cannot be deleted is named in a warning
+   (`could not prune old backup ...`) and the deploy continues; delete it by hand.
    Before this step (and in `--dry-run`) deploy refuses with exit 7 when
    `workrelay-bridge.json` is not a JSON object, or when `--workrelay-dir` is not
    a git checkout with a readable HEAD; nothing is changed. It also exits 7 when

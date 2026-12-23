@@ -9,12 +9,14 @@
 - **Burn sample directory.** Each save resets `burn-pacing/` to 0700 and removes temporary files older than 10 minutes that a crash left there.
 - **Why the gate says so.** `subscription-quota.mjs --gate --why` also prints the used percent, the projection at reset and the rate source on stderr. Stdout and the exit code are unchanged.
 - **The explanation cannot change the answer.** `--gate --why` writes the explanation after the answer is fixed, and a failed stderr write is ignored.
+- **Gate documentation.** `USAGE-CONTROLS.md` now says when the gate uses the 3-hour burn (only in the first 12 hours of a week, and only without a provider burn rate). It also says that a snapshot from before the reset gives `ok (reason no_window)`; `window_expired` and `fresh_window` appear only in the quota telemetry.
 
 ### Telemetry
 
 - **Completion ledger under contention.** The writer waits for a locked database for its whole time budget, including while the database is first switched to WAL, instead of failing after 5 seconds or immediately. The concurrent-writer test no longer depends on machine load.
 - **Completion ledger writer slack.** The writer stops 2 seconds (or half of a short timeout) before the kill timer, so a slow interpreter start no longer gets it killed mid-wait.
-- **Completion ledger budget floor.** The write budget is never below 1 ms, whatever timeout is passed.
+- **Completion ledger budget floor.** The write budget is never below 1 ms, whatever timeout is passed. The budget and the kill timer now come from the same normalized timeout, so a numeric string works and a timeout above 2^31-1 ms no longer kills the writer after 1 ms.
+- **Large completion ledgers.** Reading accepts pages of up to 64 MiB instead of failing with "ledger read failed" above 1 MiB, and `readCompletionLedger` takes a `timeout` (default still 8 seconds).
 
 ### Deploy safety
 
@@ -22,7 +24,10 @@
 - **Configuration check override.** `--skip-configure-check` skips the configuration check for `deploy` and `rollback`. A configuration that `configure.py` rejects then fails after the switch and is restored (exit 5).
 - **Dry run of an unverified release.** `--dry-run --skip-validate` does not run the release's `configure.py`, and says so. The note adds that the real deploy will check the configuration.
 - **Configuration check detection and message.** `--check` support is detected with either quote style, and the refusal message is printed without control characters.
-- **Installer lock.** A `harness-manage` command that finds the prefix lock held prints the holder's PID and command and gives up after 300 seconds (`HARNESS_INSTALL_LOCK_WAIT`), instead of waiting silently without limit. The holder line is cleared on release, and releasing the lock twice is a no-op.
+- **Installer lock.** A `harness-manage` command that finds the prefix lock held prints the holder's PID and command and gives up after 300 seconds (`HARNESS_INSTALL_LOCK_WAIT`), instead of waiting silently without limit. The holder line is cleared on release, and releasing the lock twice is a no-op. Releasing ignores only operating system errors; any other error is reported, and the lock is still released.
+- **Interrupted pointer-only rollback.** Ctrl-C, SIGTERM or SIGHUP while `rollback` swaps `current` and `previous` puts the original pair back. Before, both could end up on the same release, and the next rollback refused with "nothing to roll back to". A failed link replacement no longer leaves a temporary `.current.*` or `.previous.*` link behind.
+- **Backup pruning cannot stop a deploy.** An old backup that cannot be deleted is named in a warning and skipped, where it used to abort every deploy with a traceback.
+- **`CDPATH` is ignored.** `deploy-live.sh`, `rollback-live.sh` and `recover-live.sh` no longer resolve a relative `--prefix` to another directory when `CDPATH` is exported.
 
 ### Tests
 
@@ -30,8 +35,8 @@
 - Installer lock: a second process really holds the lock, is named in the message, and the lock is taken once it exits.
 - `test_codex_quota.py` no longer depends on process start-up time: concurrent readers are released by a gate instead of a 0.2 s sleep, the lock timeout uses a fake clock, and RPC deadlines leave room for a slow interpreter start.
 - The gateway PID test waits until its child processes are running, so it no longer fails when `/proc/<pid>/cmdline` is still empty.
-- `--gate --why`: the `trailing_burn` and `fresh_window_floor` rate sources, an expired window, and an unwritable stderr.
-- Burn persistence: the two processes saving at once now provably overlap.
+- `--gate --why`: the `trailing_burn` and `fresh_window_floor` rate sources, an expired window, and a stderr whose write throws (this fails without the fix). The `/dev/full` case stays as a regression guard only.
+- Burn persistence: the two processes saving at once now provably overlap, and neither outlives the test when the other cannot be started.
 - Deploy: dry runs assert that the release was verified, and a failed verification never runs `configure.py`.
 
 ## 0.4.16 - 2026-12-22

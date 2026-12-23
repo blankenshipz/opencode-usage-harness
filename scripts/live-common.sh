@@ -4,6 +4,9 @@
 # commands that need it, so nothing from the calling shell (HARNESS_STATE_DIR, tokens, a sourced
 # env.sh) reaches deploy, configure.py or the restarted service.
 
+# With CDPATH set, `cd` on a relative --prefix can pick another directory and print its path.
+unset CDPATH
+
 live_path() {
   local path="$HOME/.local/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin" opencode
   if opencode=$(command -v opencode 2>/dev/null); then path="$(dirname -- "$opencode"):$path"; fi
