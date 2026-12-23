@@ -199,14 +199,17 @@ function ruledAbove(scope) {
   for (let at = scope; at; at = at.parent) if (at.files.some(rules => rules.length)) return true;
   return false;
 }
-/** rg without options leaves this file or directory out: ignored, or hidden and not re-included. */
-function rgSkips(scope, full, isDirectory, root, quirky) {
+/**
+ * rg without options leaves this file or directory out: ignored, or hidden and not re-included.
+ * anyGit: the files of git count outside a repository as well (`--no-require-git`).
+ */
+function rgSkips(scope, full, isDirectory, root, quirky, anyGit) {
   const verdict = quirk => {
     for (let i = 0; i < IGNORE_FILES.length; i += 1) {
       const scopes = [];
       let at = scope;
       for (; at; at = at.parent) { scopes.push(at); if (i >= 2 && at.repository) break; }
-      if (i >= 2 && !at) continue; // the files of git count only inside a repository
+      if (i >= 2 && !at && !anyGit) continue; // the files of git count only inside a repository
       for (const { dir, files } of scopes) {
         const name = ruledName(dir, full, root, quirk);
         const rule = files[i].find(candidate => ruleMatches(candidate, name, isDirectory));
@@ -239,9 +242,10 @@ export function mayReinclude(file) {
  * skip(relative): a directory not to enter. ignore: 'rules' leaves out what rg does by default,
  * 'hidden' only names that start with a dot and that no `!` rule re-includes.
  * modules: node_modules is walked, as far as the ignore rules allow. ag: the ignore files are those of ag.
+ * anyGit: `.gitignore` counts outside a repository too.
  * follow: symlinks are followed. One to a directory is not walked, so the answer is at best 'unknown'.
  */
-export function census(dir, { exclude = [], accept, skip, ignore, modules = ignore === 'rules', ag = false, follow = false, home, maxDepth = Infinity, limits = CENSUS_LIMITS, now = () => performance.now() } = {}) {
+export function census(dir, { exclude = [], accept, skip, ignore, modules = ignore === 'rules', ag = false, anyGit = false, follow = false, home, maxDepth = Infinity, limits = CENSUS_LIMITS, now = () => performance.now() } = {}) {
   const deadline = now() + limits.maxMs;
   let stat;
   try { stat = fs.statSync(dir); } catch { return 'missing'; }
@@ -264,7 +268,7 @@ export function census(dir, { exclude = [], accept, skip, ignore, modules = igno
     const scope = ignore ? ignoreScope(path.posix.join(dir, relative), parent, new Set(names.map(entry => entry.name)), ag) : null;
     const left = (entry, name, directory) => {
       const full = path.posix.join(dir, name);
-      if (ignore === 'rules') return rgSkips(scope, full, directory, dir, quirky);
+      if (ignore === 'rules') return rgSkips(scope, full, directory, dir, quirky, anyGit);
       return ignore === 'hidden' && entry.name.startsWith('.') && !reincluded(scope, full, directory, dir);
     };
     for (const entry of names) {

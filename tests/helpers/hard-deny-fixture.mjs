@@ -64,6 +64,8 @@ const SEARCH_TREES = {
   linked: { 'key.pem': PLACEHOLDER },
   nm: { 'node_modules/pkg/key.pem': PLACEHOLDER },
   nmignored: { '.gitignore': 'node_modules/\n', 'node_modules/pkg/key.pem': PLACEHOLDER },
+  norepo: { '.gitignore': '!.env\n', '.env': PLACEHOLDER }, // no .git: .gitignore counts only with --no-require-git
+  norepoign: { '.gitignore': '*.pem\n', 'key.pem': PLACEHOLDER, 'a.txt': 'a\n' },
   slash: { '.gitignore': 'sub//\n', 'sub/key.pem': PLACEHOLDER },
   excl: { '.git/info/exclude': '*.pem\n', 'key.pem': PLACEHOLDER, 'a.txt': 'a\n' },
   brace: { '.gitignore': '*.{pem,key}\n', 'key.pem': PLACEHOLDER, 'a.key': PLACEHOLDER, 'a.txt': 'a\n' },
@@ -71,7 +73,7 @@ const SEARCH_TREES = {
   esc: { '.gitignore': 'key\\.pem\nid\\_rsa\n', 'key.pem': PLACEHOLDER, id_rsa: PLACEHOLDER, 'a.txt': 'a\n' },
   star: { '.gitignore': '\\*.pem\n', 'key.pem': PLACEHOLDER }, // only a file named `*.pem`
 };
-const WITHOUT_REPOSITORY = ['wl', 'linked'];
+const WITHOUT_REPOSITORY = ['wl', 'linked', 'norepo', 'norepoign'];
 
 function write(root, files) {
   for (const [name, text] of Object.entries(files)) {

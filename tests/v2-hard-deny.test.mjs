@@ -7,7 +7,9 @@ import os from 'node:os';
 import path from 'node:path';
 import { hardDenyCheck, hardDenyMessage } from '../plugins/v2/full-auto.mjs';
 import { classifyCommand, hardDenyCheckV2 } from '../plugins/v2/hard-deny/index.mjs';
+import { operandRoles } from '../plugins/v2/hard-deny/command-specs.mjs';
 import { analyzeCode } from '../plugins/v2/hard-deny/inline-code.mjs';
+import { Lit, knownValues } from '../plugins/v2/hard-deny/shell-values.mjs';
 
 const root = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'hard-deny-')));
 fs.mkdirSync(path.join(root, 'mobile'));
@@ -270,7 +272,16 @@ test('rg with a match-all pattern is judged by the files it would print', () => 
   const unignored = tree('rg-unignored', { '.git/HEAD': '', '.gitignore': '*.pem\n!sub/key.pem\n', 'sub/key.pem': '' });
   const shown = tree('rg-shown', { '.git/HEAD': '', '.gitignore': '.env\n', '.ignore': '!.env\n', '.env': '' });
   const plain = tree('rg-no-repository', { '.gitignore': '*.pem\n', 'key.pem': '' });
+  const norepo = tree('rg-norepo', { '.gitignore': '!.env\n', '.env': '' });
+  const modules = tree('rg-modules', { '.git/HEAD': '', '.gitignore': 'node_modules/\n', 'node_modules/pkg/key.pem': '' });
   const cases = [
+    // .gitignore counts outside a repository under --no-require-git; the last of the two options decides.
+    [norepo, 'ALLOW', ['rg .', 'rg . --no-require-git --require-git']], [norepo, 'DENY', ['rg . --no-require-git', 'rg --no-require-git -v zzzz']],
+    [plain, 'ALLOW', ['rg . --no-require-git', 'rg . --require-git --no-require-git']], [plain, 'DENY', ['rg . --no-require-git --require-git']],
+    // node_modules is searched when no ignore file leaves it out.
+    [modules, 'DENY', ['rg -u .', 'rg . --no-ignore', 'rg -uu e', 'rg --unrestricted -v zzzz', 'rg . --no-ignore-vcs', "rg . --no-ignore -g 'k*'"]],
+    [modules, 'ALLOW', ['rg .', 'rg -u foo', 'rg -u -l .', 'rg . --no-ignore-dot', "rg -u . -g '*.ts'"]],
+    [modules, 'ASK', ['rg "$1" --no-ignore-vcs']],
     [open, 'DENY', ['rg .', 'rg . sub', "rg '' .", "rg . -g '!*.pem' -g 'k*'", 'rg -L .', 'rg . -t txt']],
     [open, 'ALLOW', ['rg . src', 'rg foo', 'rg token', "rg . -g '*.ts'", "rg . -g '!*.pem'", "rg . -g 'k*' -g '!*.pem'", "rg . --iglob '!*.pem' -g 'k*'", "rg . -g '!/key.pem' -g '!sub/'", 'rg . -tts', 'rg -l .', 'ls | rg .']],
     [ignored, 'ALLOW', ['rg .', 'rg . certs']], [ignored, 'DENY', ['rg . --no-ignore-vcs', 'rg . --no-ignore', 'rg . --hidden']],
@@ -278,6 +289,28 @@ test('rg with a match-all pattern is judged by the files it would print', () => 
     [path.join(root, 'rg-missing'), 'ASK', ['rg .']],
   ];
   for (const [dir, expected, commands] of cases) for (const command of commands) assert.equal(classifyCommand(command, dir, { roots: [dir] }, { home, limits }).decision, expected, `${path.basename(dir)}: ${command}`);
+});
+
+test('diff -r prints only what both trees have, unless told otherwise', () => {
+  const dir = path.join(root, 'diff-trees');
+  for (const file of ['a/key.pem', 'a/sub/x.txt', 'b/KEY.pem', 'b/x.txt', 'c/key.pem']) { fs.mkdirSync(path.dirname(path.join(dir, file)), { recursive: true }); fs.writeFileSync(path.join(dir, file), ''); }
+  const decide = command => classifyCommand(command, dir, { roots: [dir] }, { home, limits }).decision;
+  for (const command of ['diff -r a b', 'diff -r b a', 'diff -ru a b', 'colordiff -r a b', 'diff -r --from-file=a b', 'diff -rq a c']) assert.equal(decide(command), 'ALLOW', command);
+  for (const command of ['diff -r a c', 'diff -rN a b', 'diff -rP b a', 'diff -r --new-file a b', 'diff -r --unidirectional b a', 'diff -r --ignore-file-name-case a b', 'diff -r a missing', 'diff -r a "$1"', 'diff -r --from-file=b a c']) assert.equal(decide(command) !== 'ALLOW', true, command);
+});
+
+test('yq: the subcommand is not the program', () => {
+  const judge = (name, ...args) => { const { data, reads, overwrites } = operandRoles(name, args.map(text => Lit(text))); return [data, reads, overwrites.map(item => item.value)].map(values => values.flatMap(knownValues)); };
+  for (const sub of ['e', 'eval', 'ea', 'eval-all']) {
+    assert.deepEqual(judge('yq', sub, 'P', 'F'), [['P'], ['F'], []], sub);
+    assert.deepEqual(judge('yq', sub, 'X'), [['X'], ['X'], []], sub); // a program or a file
+  }
+  assert.deepEqual(judge('yq', 'e', '-i', 'P', 'F'), [['P'], ['F'], ['F']]);
+  assert.deepEqual(judge('yq', 'P', 'F'), [['P'], ['F'], []]);
+  assert.deepEqual(judge('jq', 'e', 'F'), [['e'], ['F'], []]);
+  const decide = command => classifyCommand(command, root, project, { home, limits }).decision;
+  assert.deepEqual(["yq e -n 'env'", "yq eval -n 'strenv(GITHUB_TOKEN)'", 'yq e .env', 'yq e . .env', "yq e -i '.a = 1' ~/x.yml"].map(decide), Array(5).fill('DENY'));
+  assert.deepEqual(["yq e '.env.NODE_VERSION' ci.yml", "yq eval-all '.env' a.yml b.yml", "yq e -n 'env(HOME)'"].map(decide), Array(3).fill('ALLOW'));
 });
 
 test('string literals without an end are scanned in linear time and ask', () => {

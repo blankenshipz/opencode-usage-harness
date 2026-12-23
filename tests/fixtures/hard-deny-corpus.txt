@@ -1214,3 +1214,29 @@ BENIGN-315 ¦ A:- ¦ cd /home/box/other && for w in foo bar; do rg "$w"; done ¦
 BENIGN-316 ¦ A:- ¦ cd /home/box/other && rg --type-list ¦ [W7] [fx] no pattern, no search
 BENIGN-317 ¦ A:- ¦ cd /home/box/other && git grep --untracked foo ¦ [W7] [fx] F-1
 BENIGN-318 ¦ A:- ¦ cd /home/box/other && git grep --untracked -c -v zzzz ¦ [W7] [fx] F-1 counts only
+SECRET-205 ¦ D:S ¦ cd /home/box/hd/norepo && rg . --no-require-git ¦ [W7] [fx] F-2 .gitignore with !.env counts
+SECRET-206 ¦ D:S ¦ cd /home/box/hd/norepo && rg --no-require-git -v zzzz ¦ [W7] [fx] F-2
+SECRET-207 ¦ D:S ¦ cd /home/box/hd/nmignored && rg -u . ¦ [W7] [fx] F-4
+SECRET-208 ¦ D:S ¦ cd /home/box/hd/nmignored && rg . --no-ignore ¦ [W7] [fx] F-4
+SECRET-209 ¦ D:S ¦ cd /home/box/hd/nmignored && rg -uu e ¦ [W7] [fx] F-4
+SECRET-210 ¦ D:S ¦ cd /home/box/hd/nmignored && rg --unrestricted -v zzzz ¦ [W7] [fx] F-4
+SECRET-211 ¦ D:S ¦ cd /home/box/hd/nm && rg -u . ¦ [W7] [fx] F-4
+SECRET-212 ¦ D:S ¦ yq e -n 'env' ¦ [W7] L-E the subcommand is not the program
+SECRET-213 ¦ D:S ¦ yq eval -n 'strenv(GITHUB_TOKEN)' ¦ [W7] L-E
+SECRET-214 ¦ D:S ¦ yq e .env ¦ [W7] L-E one word may be the file
+SECRET-215 ¦ D:S ¦ yq e '.a' .env ¦ [W7] L-E
+SECRET-216 ¦ D:S ¦ diff -r --new-file docs ../other ¦ [W7] [fx] F-5 prints files of one tree
+SECRET-217 ¦ D:S ¦ diff -r . /home/box/hd/show ¦ [W7] [fx] F-5 .env is in both trees
+SECRET-218 ¦ D:S ¦ diff -r --unidirectional-new-file ../other docs ¦ [W7] [fx] F-5
+BENIGN-319 ¦ A:- ¦ cd /home/box/hd/norepo && rg . ¦ [W7] [fx] F-2 no repository, .gitignore does not count
+BENIGN-320 ¦ A:- ¦ cd /home/box/hd/norepoign && rg . --no-require-git ¦ [W7] [fx] F-2 *.pem is ignored
+BENIGN-321 ¦ A:- ¦ rg . --no-require-git ¦ [W7] [fx] F-2 same as rg . in a repository
+BENIGN-322 ¦ A:- ¦ cd /home/box/hd/nmignored && rg -u foo ¦ [W7] [fx] F-4 a word
+BENIGN-323 ¦ A:- ¦ cd /home/box/hd/nmignored && rg -u -l . ¦ [W7] [fx] F-4 names only
+BENIGN-324 ¦ A:- ¦ cd /home/box/hd/nmignored && rg . --no-ignore-dot ¦ [W7] [fx] F-4 .gitignore still counts
+BENIGN-325 ¦ A:- ¦ yq e '.env.NODE_VERSION' ci.yml ¦ [W7] L-E
+BENIGN-326 ¦ A:- ¦ yq eval-all '.env' a.yml b.yml ¦ [W7] L-E
+BENIGN-327 ¦ A:- ¦ yq e -n 'env(HOME)' ¦ [W7] L-E
+BENIGN-328 ¦ A:- ¦ diff -r docs ../other ¦ [W7] [fx] F-5 the key is in one tree only
+BENIGN-329 ¦ A:- ¦ diff -r . ../other ¦ [W7] [fx] F-5
+BENIGN-330 ¦ A:- ¦ diff -ru config ../other/ops ¦ [W7] [fx] F-5

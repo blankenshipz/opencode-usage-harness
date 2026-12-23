@@ -104,7 +104,7 @@ export const USED_LONG = ['--config', '--kubeconfig', '--identity', '--identity-
 export const ENV_FILE_USERS = words('docker podman nerdctl docker-compose podman-compose node nodejs bun deno op dotenv');
 export const USED_SHORT = { ssh: 'iF', scp: 'iF', sftp: 'iF', 'ssh-add': '', curl: 'EK', docker: '', rclone: '', ansible: '', 'ansible-playbook': '', dotenv: 'ef', mosh: '' };
 
-const DIFF = { short: 'CUIxXFW', long: ['--exclude', '--exclude-from', '--label', '--from-file', '--to-file'], flags: ['--recursive', '--brief', '--report-identical-files', '--new-file', '--unidirectional-new-file', '--no-dereference'] };
+const DIFF = { short: 'CUIxXFW', long: ['--exclude', '--exclude-from', '--label', '--from-file', '--to-file'], flags: ['--recursive', '--brief', '--report-identical-files', '--new-file', '--unidirectional-new-file', '--no-dereference', '--ignore-file-name-case'] };
 // Simple readers: letters and long options that take a value.
 const READERS = {
   cat: {}, tac: {}, nl: { short: 'bdfhilnsvw' }, less: { short: 'bhjkoOpPtTxyz' }, more: { short: 'n' }, head: { short: 'cn', long: ['--lines', '--bytes'] },
@@ -198,7 +198,11 @@ export function operandRoles(name, args) {
     const out = roles({ reads: name === 'openssl' || name === 'sqlite3' ? [] : parsed.operands });
     if (READERS[name] === DIFF) {
       out.reads.push(...optValues(parsed, '--from-file', '--to-file'));
-      if (hasOpt(parsed, '-r', '--recursive') && !hasOpt(parsed, '-q', '--brief')) { out.trees = out.reads; out.reads = []; out.excludes = optValues(parsed, '-x', '--exclude'); }
+      if (hasOpt(parsed, '-r', '--recursive') && !hasOpt(parsed, '-q', '--brief')) {
+        // Of a file that only one of two trees has, diff prints just the name; -N and -P print it, and names may be paired without their case.
+        out.paired = out.reads.length === 2 && !hasOpt(parsed, '-N', '-P', '--new-file', '--unidirectional-new-file', '--ignore-file-name-case');
+        out.trees = out.reads; out.reads = []; out.excludes = optValues(parsed, '-x', '--exclude');
+      }
     }
     // `openssl x509` parses certificates only: its input is used, not shown as is.
     if (name === 'openssl' && textOf(args[0]) !== 'x509') out.reads = [...args.keys()].filter(i => textOf(args[i]) === '-in' && args[i + 1]).map(i => args[i + 1]);
@@ -227,8 +231,12 @@ export function operandRoles(name, args) {
       }
       const parsed = parseArgs(kept, { short: 'fL', long: ['--from-file'] });
       const files = optValues(parsed, '-f', '--from-file');
-      return roles({ reads: [...reads, ...files, ...parsed.operands.slice(files.length ? 0 : 1)], data: parsed.operands.slice(0, files.length ? 0 : 1),
-        overwrites: name === 'yq' && hasOpt(parsed, '-i', '--inplace') ? parsed.operands.slice(1).map(value => ({ value })) : [] });
+      // `yq e PROGRAM FILE...`: the subcommand is not the program. A single word after it may be either.
+      const sub = name === 'yq' && /^(e|eval|ea|eval-all)$/.test(textOf(parsed.operands[0]) ?? '');
+      const operands = sub ? parsed.operands.slice(1) : parsed.operands;
+      const program = operands.slice(0, files.length ? 0 : 1);
+      return roles({ reads: [...reads, ...files, ...operands.slice(program.length), ...(sub && operands.length === 1 ? program : [])], data: program,
+        overwrites: name === 'yq' && hasOpt(parsed, '-i', '--inplace') ? operands.slice(1).map(value => ({ value })) : [] });
     }
     case 'sort': {
       const parsed = parseArgs(args, { short: 'koStT', long: ['--key', '--output', '--buffer-size', '--field-separator', '--temporary-directory', '--files0-from', '--parallel'] });

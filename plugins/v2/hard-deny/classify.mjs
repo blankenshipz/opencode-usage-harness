@@ -610,8 +610,8 @@ class Classifier {
     else if (!(value.kind === 'prefix' && value.prefix.split('/').filter(Boolean).length > 2)) this.ask(`remote ${what} has a target it could not resolve`, 'X1');
   }
 
-  /** S1-S3: `value` is read. tree: with everything below it. sink: an unresolved value is ASK. */
-  read(value, call, { tree = false, sink = false, what, excludes = [] }) {
+  /** S1-S3: `value` is read. tree: with everything below it. sink: an unresolved value is ASK. other: the tree it is compared with. */
+  read(value, call, { tree = false, sink = false, what, excludes = [], other }) {
     if (value.hint?.processSubstitution) return;
     const home = call.remote ? REMOTE_HOME : this.home;
     const far = call.remote || call.container;
@@ -623,7 +623,10 @@ class Classifier {
       const expanded = Boolean(value.globs?.some(glob => glob.matched));
       if (this.isSecret(text, null, call, expanded) || targets.some(p => this.isSecret(text, p, call, expanded))) { this.deny('secret', `${what} reads the secret path ${JSON.stringify(text)}`, 'S1'); continue; }
       if (!text.startsWith('/') && !isExact(call.cwd) && !this.below(text, call) && !far && sink && (tree || canMatchSecret(baseName(text), { credentialDir: true }))) this.ask(`${what} reads ${JSON.stringify(text)} in a directory it could not resolve`, 'S3');
-      if (!far && tree) for (const target of targets) this.readTree(target, text, what, excludes);
+      if (!far && tree) {
+        const twins = other && isExact(other) ? knownValues(other).flatMap(name => this.paths(name, call)) : [];
+        for (const target of targets) this.readTree(target, text, what, excludes, twins);
+      }
     }
     if (value.globs?.length && !far) this.readGlobs(value, call, { tree, what });
     if (isExact(value)) return;
@@ -649,11 +652,14 @@ class Classifier {
     const target = path.posix.resolve(REMOTE_HOME, text);
     if ((this.opts.remoteSecrets ?? []).some(file => contains(target, file))) this.deny('secret', `${what} reads everything below ${JSON.stringify(text)} on the remote host, which holds secret files`, 'S2');
   }
-  readTree(target, text, what, excludes) {
+  /** twins: directories of which only the files that both trees have are printed (`diff -r`). */
+  readTree(target, text, what, excludes, twins = []) {
     const patterns = excludes.flatMap(knownValues);
     const root = this.roots.some(r => contains(resolvePhysical(target, { links: this.links }), r));
     if (aboveCredentials(target, this.home, { links: this.links })) { this.deny('secret', `${what} reads everything below ${JSON.stringify(text)}, which holds credential directories`, 'S2'); return; }
-    const found = this.census(target, { exclude: patterns });
+    // A twin that is not there (yet) says nothing about what will be printed.
+    const accept = twins.length && twins.every(isDirectory) ? (file, relative) => twins.some(dir => fs.existsSync(path.posix.join(dir, relative))) : undefined;
+    const found = this.census(target, { exclude: patterns, accept });
     // A project root that cannot be inspected is assumed to hold its .env.
     if (found === 'yes' || (found === 'missing' && root && !patterns.some(pattern => globMatches(pattern, '.env', { dots: true })))) this.deny('secret', `${what} reads everything below ${JSON.stringify(text)}, which holds secret files`, 'S2');
     else if (found === 'unknown') this.ask(`${what} reads a tree too large to check for secret files (${JSON.stringify(text)})`, 'S2');
@@ -711,7 +717,7 @@ class Classifier {
   operands(name, args, roles, call) {
     const label = name;
     for (const item of roles.reads) { const { value = item, base } = item.kind ? {} : item; this.read(value, call, { sink: roles.sink && !base, what: label }); }
-    for (const value of roles.trees) this.read(value, roles.dir ? this.child(call, { chdir: roles.dir }) : call, { tree: true, sink: true, what: label, excludes: roles.excludes });
+    for (const value of roles.trees) this.read(value, roles.dir ? this.child(call, { chdir: roles.dir }) : call, { tree: true, sink: true, what: label, excludes: roles.excludes, other: roles.paired ? roles.trees.find(tree => tree !== value) : undefined });
     if (roles.search) this.search(roles.search, call);
     for (const { value, created, base, link, dirs } of roles.overwrites) {
       // `cp .env.example .env` creates a secret file from a public one.
@@ -816,7 +822,10 @@ class Classifier {
     // An --ignore-file can re-include what the other ignore files and the hidden rule leave out.
     const reincludes = plain && optValues(parsed, '--ignore-file', ...(ag ? ['-p', '--path-to-ignore'] : [])).some(value => !isExact(value) || knownValues(value).some(text => { const files = this.paths(text, call); return !files.length || files.some(mayReinclude); }));
     const ignore = !plain || reincludes ? undefined : hasOpt(parsed, '--no-ignore-vcs', '--no-ignore-dot', '--no-ignore-parent', '--no-ignore-exclude') ? 'hidden' : 'rules';
-    const modules = ignore === 'rules' || (plain && hasOpt(parsed, '--no-ignore-vcs'));
+    // rg has no rule of its own for node_modules: it is searched unless an ignore file in force leaves it out.
+    const modules = ignore === 'rules' || (plain && hasOpt(parsed, '--no-ignore-vcs')) || (rg && open && hasOpt(parsed, '-u', '--unrestricted', '--no-ignore', '--no-ignore-vcs'));
+    // The last of the two decides.
+    const anyGit = parsed.opts.findLast(option => /^--(no-)?require-git$/.test(option.name))?.name === '--no-require-git';
     const follow = ag ? hasOpt(parsed, '-f', '--follow') : rg ? hasOpt(parsed, '-L', '--follow') : hasOpt(parsed, '-R', '--dereference-recursive');
     const prints = !hasOpt(parsed, '-l', ...(rg && !ag ? [] : ['-L']), '--files', '--files-with-matches', '--files-without-match', '--files-without-matches');
     const term = open || unresolved || !patterns.length || patterns.some(value => knownValues(value).some(text => SECRET_TERM.test(text)));
@@ -829,7 +838,7 @@ class Classifier {
           const root = this.roots.some(r => contains(resolvePhysical(target, { links: this.links }), r));
           // A search for secret names over the whole project is denied whatever is there today.
           const asked = !plain && root && !exclude.length && !negated.length && !wanted.length && patterns.some(value => knownValues(value).some(text => !text || SECRET_TERM.test(text)));
-          const found = asked ? 'yes' : this.census(target, { exclude, accept, skip, ignore, modules, ag, follow });
+          const found = asked ? 'yes' : this.census(target, { exclude, accept, skip, ignore, modules, ag, anyGit, follow });
           if (plain && found === 'missing') { if (root && open) this.ask(`${what} prints every file of a project it could not check for secret files`, 'S2'); continue; }
           if (plain && !open) { if (found === 'yes') this.ask(`${what} searches ${JSON.stringify(text)}, which holds secret files, for a pattern it could not resolve`, 'S2'); continue; }
           if (found === 'yes' || (found !== 'no' && !plain && root && !exclude.some(glob => globMatches(glob, '.env', { dots: true })) && (!accept || accept('.env')))) this.deny('secret', `${what} searches ${JSON.stringify(text)} for a secret-like pattern and would print secret files`, 'S2');
@@ -872,7 +881,7 @@ class Classifier {
       if (flags.some(flag => /p/.test(flag)) && plain.some(isSecretName)) this.dump(`${name} -p prints a secret variable`, call);
     }
     if (JQ.test(name)) {
-      const { data } = operandRoles('jq', args);
+      const { data } = operandRoles(name === 'yq' ? name : 'jq', args);
       for (const program of data.flatMap(knownValues)) {
         const found = analyzeJq(program);
         if (found.environment) this.dump(`${name} prints the environment or a secret variable`, call);
