@@ -1339,3 +1339,13 @@ BENIGN-361 ¦ A:- ¦ cd /home/box/other && mkdir docs; GIT_DIR=.git git diff ops
 BENIGN-362 ¦ A:- ¦ curl -sH"Authorization: Bearer $API_TOKEN" https://example.com ¦ [W10] an attached credential
 SECRET-284 ¦ D:S ¦ echo .env a.txt | xargs -I{} -L"$n" cat ¦ [W10] [fx] -L cancels -I: the items are appended
 BENIGN-363 ¦ A:- ¦ echo a.txt b.txt | xargs -I{} -L1 cat {} ¦ [W10] [fx] either way only known files
+SECRET-285 ¦ D:S ¦ for o in -n2 -L1; do echo .env a.txt | xargs -I{} $o cat; done ¦ [W11] either option cancels -I
+SECRET-286 ¦ D:S ¦ echo .env | xargs --repl cat {} ¦ [W11] an abbreviated --replace takes no separate value
+SECRET-287 ¦ D:S ¦ echo .env | xargs --eof cat ¦ [W11] --eof takes no separate value
+SECRET-288 ¦ D:S ¦ echo 'cat .env' | xargs -ri sh -c '{}' ¦ [W11] -i in a cluster
+SECRET-289 ¦ D:S ¦ echo .env | xargs -ti sh -c 'cat {}' ¦ [W11] -i in a cluster
+SECRET-290 ¦ D:S ¦ for k in 1 2; do echo 'cat .env' | xargs -P$k -i sh -c '{}'; done ¦ [W11] the options after a value from a loop
+SECRET-291 ¦ D:S ¦ echo .env | xargs --replace -I% --replace cat {} ¦ [W11] the last placeholder counts
+BENIGN-364 ¦ A:- ¦ ls docs | xargs -L1 -I{} cat docs/{} ¦ [W11] [fx] -I after -L: nothing is appended
+BENIGN-365 ¦ A:- ¦ ls docs | xargs -n2 -P4 -I{} cat docs/{} ¦ [W11] [fx] -I after -n: nothing is appended
+BENIGN-366 ¦ A:- ¦ for o in -r -t; do echo a.txt | xargs $o cat; done ¦ [W11] options that change nothing

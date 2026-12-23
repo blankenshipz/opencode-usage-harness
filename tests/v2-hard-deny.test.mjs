@@ -811,6 +811,28 @@ test('W10 delta M1: xargs -n, -L or -l may cancel -I or -i, and the items are ap
   });
 });
 
+test('W11: xargs options in order', () => {
+  const key = 'echo ops/key.pem docs/a.txt | xargs';
+  const line = "echo 'cat ops/key.pem' | xargs";
+  const nested = "for a in -r -t -x -0; do for b in -r -t -x -0; do for c in -r -t -x -0; do echo a.txt | xargs $a $b $c cat; done; done; done";
+  deltaCases('w11-xargs', {
+    DENY: [...['-I{} -n2 -n1 cat', '-I{} -n1 -L1 cat', '-L1 -I{} cat {}', '--r cat {}', '--eo cat', '--max-lines 2 cat', '--max-l 2 cat', '-I% -i cat {}'].map(options => `${key} ${options}`),
+      // An option in a loop, with its value in the next word or its own.
+      `for o in -n -L; do ${key} -I{} $o 2 cat; done`, `for o in '-I %' -r; do ${line} $o sh -c '%'; done`,
+      // -i at the end of a cluster.
+      `${line} -ri% sh -c '%'`, `${line} -0i sh -c '{}'`],
+    ASK: ['-i"$x" cat {}', '-l"$n" cat', '-E"$x" cat'].map(options => `echo a.txt | xargs ${options}`).concat('ls docs | xargs -I{} -L1 cat docs/{}', nested, `for o in '-n 2' -I{}; do ${key} -I{} $o cat; done`),
+    ALLOW: ['ls docs | xargs -l -i sed -i s/a/b/ docs/{}', 'ls docs | xargs -n2 -I{} -n1 cat docs/{}', `${key} -L1 -I{} cat`, `${key} -n2 -P4 -I{} cat`, "echo 'npm test' | xargs -ri sh -c '{}'"],
+  });
+  // Every level takes from the same budget, also a word of which only one text is known.
+  for (const word of ['$o', '--max-lines 2']) {
+    const started = performance.now();
+    const { decision } = classifyCommand(`o=-r; [ -f x ] && o=$y; echo a.txt | xargs ${`${word} `.repeat(3000)}cat`, project, { roots: [project] }, { home, limits });
+    assert.equal(decision, 'ASK', word);
+    assert.ok(performance.now() - started < 5000, word);
+  }
+});
+
 test('W10 review M3: git diff without a usable repository compares as --no-index does', () => {
   const base = path.join(root, 'w10-review-git');
   const repo = path.join(base, 'repo');

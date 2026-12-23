@@ -577,37 +577,41 @@ function jobs(items, build, size = 1) {
   return [all, ...chunks.map(build), ...rest];
 }
 
-const XARGS = { short: 'IanPLsdE', long: ['--replace', '--max-args', '--max-procs', '--max-lines', '--max-chars', '--delimiter', '--arg-file', '--eof', '--process-slot-var'], flags: ['--null', '--no-run-if-empty', '--verbose', '--interactive', '--exit', '--open-tty', '--show-limits'], stop: true };
-function xargs(args, call) {
-  // -i[R], -l[N] and -e[E] take only an attached value.
-  let token = null;
-  let lines = false; // one command per input line
-  const list = [];
-  for (let i = 0; i < args.length; i += 1) {
-    const text = textOf(args[i]);
-    const attached = /^-([ile])(.*)$/.exec(text ?? '');
-    if (attached) { if (attached[1] === 'i') token = attached[2] || '{}'; if (attached[1] === 'l') lines = true; continue; }
-    if (text === '--replace') { token = '{}'; continue; }
-    // Without `=` it takes no value: the next word is the command, but BSD xargs reads a number there.
-    if (text !== null && resolveLong(text, [...XARGS.long, ...XARGS.flags]) === '--max-lines' && !/^\d+$/.test(textOf(args[i + 1]) ?? '')) { lines = true; continue; }
-    if (text === null && args[i].kind === 'prefix') {
-      // `-n"$n"`: only the value is not known, and more options may follow. What `-i"$x"`, -l, -e and -E do is not.
-      if (/^-[0rtpxo]*[ileE]/.test(args[i].prefix)) return [{ text: Unknown() }];
-      if (/^--[\w-]+=/.test(args[i].prefix) || attachedOption(args[i], XARGS)) { list.push(args[i]); continue; }
-    }
-    if (text === null || !text.startsWith('-') || text === '--') { list.push(...args.slice(i)); break; }
-    list.push(args[i]);
-    if (/^-[0rtpxo]*[IanPLsdE]$/.test(text) || (XARGS.long.includes(resolveLong(text, [...XARGS.long, ...XARGS.flags])))) { i += 1; if (args[i]) list.push(args[i]); }
+// -i[R], -l[N] and -e[E], and their long forms, take only an attached value.
+const XARGS = { short: 'IanPLsdE', attached: 'ile', long: ['--max-args', '--max-procs', '--max-chars', '--delimiter', '--arg-file', '--process-slot-var'], flags: ['--replace', '--max-lines', '--eof', '--null', '--no-run-if-empty', '--verbose', '--interactive', '--exit', '--open-tty', '--show-limits'], stop: true };
+/** forms: how many command lines the options that come from a loop may still make. */
+function xargs(args, call, forms = MAX_JOBS) {
+  if (forms < 1) return [{ text: Unknown() }];
+  const parsed = parseArgs(args, XARGS);
+  const [first, ...others] = parsed.rest;
+  const lead = args.slice(0, args.length - parsed.rest.length);
+  // Without `=` it takes no value: the next word is the command, but BSD xargs reads a number there.
+  const last = parsed.opts.at(-1);
+  if (first && last?.name === '--max-lines' && !last.value && textOf(lead.at(-1)) !== '--' && /^\d+$/.test(textOf(first) ?? '')) {
+    return xargs([...lead.slice(0, -1), Lit(`--max-lines=${textOf(first)}`), ...others], call, forms - 1);
   }
-  const parsed = parseArgs(list, XARGS);
-  if (!optValues(parsed, '-I', '--replace').every(certain)) return [{ text: Unknown() }]; // which words are replaced is not known
-  token = textOf(optValues(parsed, '-I', '--replace')[0]) ?? token;
+  // `xargs $o cat` in a loop: each option makes a command line of its own. multi: `$o` is several words (`-n 2`), in which order is not known.
+  if (first && textOf(first) === null && knownValues(first).some(text => text.startsWith('-'))) {
+    const texts = knownValues(first);
+    if (texts.length > forms) return [{ text: Unknown() }];
+    const left = Math.floor(forms / Math.max(2, texts.length));
+    return [...texts.flatMap(text => xargs([...lead, Lit(text, { taint: first.taint }), ...others], call, left)), ...(isExact(first) && !first.multi ? [] : [{ text: Unknown() }])];
+  }
+  // Which words are replaced is not known, or what `-l"$n"`, `-e"$x"` and `-E"$x"` do.
+  if (!optValues(parsed, '-I', '-i', '--replace').every(certain) || parsed.opts.some(({ name, value, joined }) => joined && /^-[leE]$/.test(name) && !certain(value))) return [{ text: Unknown() }];
+  // Of -I and -n, -L or -l the last one counts, so -I drops those before it.
+  let token = null;
+  let counts = [];
+  let lines = false; // one command per input line
+  for (const { name, value } of parsed.opts) {
+    if (/^(-I|-i|--replace)$/.test(name)) { token = value ? textOf(value) : '{}'; counts = []; lines = false; }
+    if (/^(-n|--max-args)$/.test(name)) counts.push(value ? Number(textOf(value)) : NaN);
+    if (/^(-L|-l|--max-lines)$/.test(name)) lines = true;
+  }
   const delimiter = optValues(parsed, '-d', '--delimiter');
   const known = !hasOpt(parsed, '-a', '--arg-file') && !delimiter.some(value => !['\\n', '\n', '\\0'].includes(textOf(value)));
   const items = call.items(known);
   if (!parsed.rest.length) return [];
-  const counts = optValues(parsed, '-n', '--max-args').map(value => Number(textOf(value)));
-  lines ||= hasOpt(parsed, '-l', '-L', '--max-lines');
   // A -n that is not known may be 1: each item is judged alone, besides the line with all of them.
   const size = lines ? 1 : counts.at(-1) >= 1 ? Math.floor(counts.at(-1)) : counts.length ? 1 : Infinity;
   // With -0 the whole input is one item, unless it has a NUL: then it is not a known one.
@@ -623,7 +627,7 @@ function xargs(args, call) {
   const appended = () => lists(delimiter.length > 0).flatMap(list => [...jobs(list, append, size), ...(limited(list) ? jobs(list, append).slice(1) : [])]);
   if (!token) return appended();
   const replaced = lists(true).flatMap(list => jobs(list, some => ({ argv: substituteItems(parsed.rest, token, some) ?? parsed.rest, stdin: null })));
-  // Of -I and -n, -L or -l the last one counts, and after -n, -L or -l the items are appended. Only `-n1` leaves -I as it is.
+  // After a later -n, -L or -l the items are appended. Only `-n1` leaves -I as it is.
   return lines || counts.some(count => count !== 1) ? [...replaced, ...appended()] : replaced;
 }
 /** The lines of a known input, where at least one is more than one word; else none, as they are the items already. */
