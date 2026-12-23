@@ -1,5 +1,18 @@
 # Changelog
 
+## [Unreleased]
+
+### Token savings
+
+- **Compression store keeps accepting results (M1).** A full store now also evicts records older than one hour, oldest first, after unverifiable and week-old ones. Records under an hour old are never evicted; if the rest cannot make room, nothing is deleted. The limit is 1024 records (was 256) or 128 MiB. One record that cannot be deleted no longer blocks the write.
+- **Shorter writer lock.** Record sizes and ages are cached per process, so a write lists the store once instead of reading every record.
+- **Leftover `.pending-*` directories** older than an hour are removed, at most 8 per write.
+- **Upgrade note.** A compression marker can now point to a missing original after one hour under load, rather than seven days.
+
+### Telemetry
+
+- **Diagnostics.** New `store_eviction` and `original_read_failed` records; reads of masked originals are counted. `harness-metrics` adds `store_evictions`, `original_read_failures`, `masked_original_retrievals` and `observed_prepared`. Existing keys keep their meaning.
+
 ## 0.4.16 - 2026-12-22
 
 ### Quota pacing

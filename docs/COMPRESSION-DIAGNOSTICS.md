@@ -15,7 +15,16 @@ or `processing_failed`. A `native_original_retrieval` record is emitted when a
 native `read` call successfully reads a `chunks.jsonl` or `original.txt` artifact
 at the configured store path. It is an observed call count, not evidence that
 the whole original was read or used by a model. It covers persisted snapshots
-after restarts without recording their paths.
+after restarts without recording their paths. Reads of an original saved by
+observation masking (under `masked/`) carry `reason: masked`.
+
+An `original_read_failed` record means that a native `read` of an artifact in
+either store did not complete, for example because the original was evicted or
+the read was denied. A `store_eviction` record reports how many records (`count`)
+one write evicted, with one record per `reason`: `unverifiable`, `expired` (older
+than 7 days) or `capacity` (older than 1 hour). Its session is the one that wrote
+the new result, not the one that owned the evicted records. See
+[the store limits](CONTEXT-COMPRESSION.md#originals-and-bounded-retrieval).
 
 `processing_ms` is local elapsed time for the observed block through projection
 and optional snapshot publication (including classification on the first block),
@@ -40,6 +49,12 @@ scope. Its `context_compression` object preserves the existing prepared-result
 fields and adds `diagnostics_status` (missing evidence is unavailable), `skipped_reasons`, `processing_overhead_ms`,
 `native_original_retrievals`, `token_estimate`, and
 `invalid_diagnostic_records`, plus the bounded `diagnostics_retention` value.
+It also reports `store_evictions` (records by reason), `original_read_failures`,
+`masked_original_retrievals` (not included in `native_original_retrievals`) and
+`observed_prepared`: the count and the original and projected characters of
+`prepared` diagnostics. `prepared_results` counts only records still in the store,
+so it falls as records are evicted; `observed_prepared` does not, but it is limited
+to the diagnostics retention. Do not add the two.
 The metrics reader reads the current file and `.1`, and does not open originals
 or chunk files.
 

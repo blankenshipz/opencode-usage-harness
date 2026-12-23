@@ -10,6 +10,11 @@ STRATEGIES = frozenset({
     'path-prefix', 'grep-lines', 'grep-groups', 'git-summary', 'diff-context-preview',
 })
 
+# The store's record limit (MAX_RECORDS in context-compression.mjs).
+MAX_RECORDS = 1024
+EVICTION_REASONS = frozenset({'unverifiable', 'expired', 'capacity'})
+MAX_EVICTION_COUNT = 4096
+
 
 def compression_metrics(directory, *, session_ids, cutoff_ms, now_ms):
     count = before = after = invalid = 0
@@ -17,9 +22,12 @@ def compression_metrics(directory, *, session_ids, cutoff_ms, now_ms):
     skipped = Counter()
     skipped_chars = Counter()
     overhead_ms = overhead_events = retrievals = invalid_diagnostics = 0
+    masked_retrievals = failed_reads = 0
+    evictions = Counter()
+    observed = Counter(count=0, original_chars=0, projected_chars=0)
     diagnostic_files = diagnostic_events = 0
     # Never open original.txt or chunks.jsonl. No provider-dollar estimates.
-    for file in list(Path(directory).glob('*/metadata.json'))[:256]:
+    for file in list(Path(directory).glob('*/metadata.json'))[:MAX_RECORDS]:
         try:
             if file.is_symlink() or file.parent.is_symlink() or file.stat().st_size > 4096:
                 raise ValueError('invalid metadata file')
@@ -40,8 +48,9 @@ def compression_metrics(directory, *, session_ids, cutoff_ms, now_ms):
             invalid += 1
     # Diagnostics are a separate best-effort stream. They never contain tool
     # content, prompts, paths, or provider/model routing data. Prepared-result
-    # counts above remain metadata-store truth; this stream adds skip/retrieval
-    # coverage and local processing overhead only.
+    # counts above remain metadata-store truth, which excludes evicted records;
+    # this stream adds skip/eviction/retrieval coverage, local processing
+    # overhead and the prepared results observed before any eviction.
     telemetry = Path(directory).parent / 'telemetry' / 'compression-diagnostics.jsonl'
     # Keep one rotated predecessor so routine traffic does not permanently
     # suppress diagnostics after a file fills. Older events are intentionally
@@ -64,7 +73,19 @@ def compression_metrics(directory, *, session_ids, cutoff_ms, now_ms):
                             continue
                         event_type = data.get('type')
                         if event_type == 'native_original_retrieval':
-                            retrievals += 1
+                            if data.get('reason') == 'masked':
+                                masked_retrievals += 1
+                            else:
+                                retrievals += 1
+                        elif event_type == 'original_read_failed':
+                            failed_reads += 1
+                        elif event_type == 'store_eviction':
+                            reason, evicted = data.get('reason'), data.get('count')
+                            if reason not in EVICTION_REASONS:
+                                raise ValueError('invalid eviction reason')
+                            if type(evicted) is not int or not 1 <= evicted <= MAX_EVICTION_COUNT:
+                                raise ValueError('invalid eviction count')
+                            evictions[reason] += evicted
                         elif event_type == 'candidate':
                             reason = data.get('reason')
                             if not isinstance(reason, str) or len(reason) > 80:
@@ -80,6 +101,11 @@ def compression_metrics(directory, *, session_ids, cutoff_ms, now_ms):
                                     raise ValueError('invalid processing time')
                                 overhead_ms += processing
                                 overhead_events += 1
+                            if reason == 'prepared':
+                                a, b = data.get('original_chars'), data.get('projected_chars')
+                                # A record without usable character counts is not a measurement.
+                                if type(a) is int and type(b) is int and 0 < b < a <= 1024 * 1024:
+                                    observed.update(count=1, original_chars=a, projected_chars=b)
                         else:
                             raise ValueError('invalid diagnostics event')
                         diagnostic_events += 1
@@ -98,6 +124,10 @@ def compression_metrics(directory, *, session_ids, cutoff_ms, now_ms):
             'processing_overhead_ms': {'total': overhead_ms, 'events': overhead_events,
                                        'average': overhead_ms / overhead_events if overhead_events else None},
             'native_original_retrievals': retrievals,
+            'masked_original_retrievals': masked_retrievals,
+            'original_read_failures': failed_reads,
+            'store_evictions': dict(evictions),
+            'observed_prepared': dict(observed),
             'token_estimate': {'status': 'unavailable', 'reason': 'no-model-specific-tokenizer'},
             'invalid_diagnostic_records': invalid_diagnostics,
             'diagnostics_retention': 'current-and-one-rotated-file',

@@ -11,10 +11,20 @@ import { isNativeAgent } from './agent-mode.mjs';
 const digest = text => crypto.createHash('sha256').update(text).digest('hex');
 const key = e => JSON.stringify([e.sessionID, e.messageID, e.id]);
 const marker = '[harness compacted';
-const MAX_RECORDS = 256, MAX_STORE_BYTES = 128 * 1024 * 1024;
+// src/compression_metrics.py reads at most this many records; keep the two equal.
+const MAX_RECORDS = 1024;
+const MAX_STORE_BYTES = 128 * 1024 * 1024;
 const RECORD_NAME = /^[a-f0-9]{64}$/;
-// Only records older than this may be evicted, and only when the store is full.
-const EVICTABLE_AGE_MS = 7 * 24 * 60 * 60 * 1000;
+// Eviction happens only when the store is full: unverifiable records first, then those
+// past EXPIRED_AGE_MS, then those past MIN_RETENTION_MS. Younger records are never evicted.
+const EXPIRED_AGE_MS = 7 * 24 * 60 * 60 * 1000;
+const MIN_RETENTION_MS = 60 * 60 * 1000;
+// A small clock step may date a record in the future; beyond this the date is not credible.
+const MAX_FUTURE_MS = 24 * 60 * 60 * 1000;
+const EVICTION_TIERS = ['unverifiable', 'expired', 'capacity'];
+const PENDING_PREFIX = '.pending-';
+const ABANDONED_PENDING_AGE_MS = 60 * 60 * 1000;
+const MAX_PENDING_REMOVALS = 8;
 // A lock without a readable PID may be mid-write; treat it as abandoned after this.
 const UNREADABLE_LOCK_AGE_MS = 60 * 1000;
 // Outputs that must reach the model verbatim: source text that edits anchor on
@@ -71,19 +81,54 @@ export function compressionKind(event) {
   }
 }
 
-// Oldest first. A record whose metadata is missing or corrupt cannot be verified or
-// reused, so it sorts first; any other read error (EMFILE, EACCES) keeps the record.
-async function evictableRecords(io, directory, names, now) {
-  const found = [];
-  for (const name of names) {
-    let created = 0;
-    try {
-      const value = JSON.parse(await io.readFile(path.join(directory, name, 'metadata.json'), 'utf8'))?.created_ms;
-      if (Number.isFinite(value)) created = value;
-    } catch (error) { if (error.code !== 'ENOENT' && !(error instanceof SyntaxError)) continue; }
-    if (now - created > EVICTABLE_AGE_MS) found.push({ name, created });
+// Size and creation time of one published record. `created` is null when the metadata is
+// definitively missing or corrupt. Any other failure (EMFILE, EACCES) is transient: the
+// record still takes a slot, but it is not evictable and is read again on the next write.
+async function readRecord(io, record) {
+  let size = 0;
+  try {
+    for (const file of await io.readdir(record)) size += (await io.lstat(path.join(record, file))).size;
+  } catch (error) { return error.code === 'ENOENT' ? undefined : { size, transient: true }; }
+  try {
+    const value = JSON.parse(await io.readFile(path.join(record, 'metadata.json'), 'utf8'))?.created_ms;
+    return { size, created: Number.isFinite(value) ? value : null };
+  } catch (error) {
+    return error.code === 'ENOENT' || error instanceof SyntaxError ? { size, created: null } : { size, transient: true };
   }
-  return found.sort((a, b) => a.created - b.created).map(x => x.name);
+}
+
+function evictionTier({ created, transient }, now, minRetentionMs) {
+  if (transient) return undefined;
+  if (created === null || created - now > MAX_FUTURE_MS) return 'unverifiable';
+  const age = now - created;
+  if (age <= minRetentionMs) return undefined;
+  return age > EXPIRED_AGE_MS ? 'expired' : 'capacity';
+}
+
+// Every record that may be evicted, in eviction order: by tier, oldest first within one.
+function evictionCandidates(records, now, minRetentionMs) {
+  const found = [];
+  for (const [name, record] of records) {
+    const tier = evictionTier(record, now, minRetentionMs);
+    if (tier) found.push({ name, tier, size: record.size, created: record.created ?? 0 });
+  }
+  return found.sort((a, b) => EVICTION_TIERS.indexOf(a.tier) - EVICTION_TIERS.indexOf(b.tier) || a.created - b.created);
+}
+
+// Unpublished leftovers of a crashed writer. The caller holds the writer lock, so the
+// age guard only matters for a writer whose lock was taken over as stale.
+async function removeAbandonedPending(io, directory, entries, now) {
+  let attempts = 0;
+  for (const entry of entries) {
+    if (attempts >= MAX_PENDING_REMOVALS) return;
+    if (!entry.isDirectory() || !entry.name.startsWith(PENDING_PREFIX)) continue;
+    const pending = path.join(directory, entry.name);
+    try {
+      if (now - (await io.lstat(pending)).mtimeMs <= ABANDONED_PENDING_AGE_MS) continue;
+      attempts++;
+      await io.rm(pending, { recursive: true, force: true });
+    } catch { /* Best effort: a later write retries. */ }
+  }
 }
 
 // True when the lock's owner is gone. The lock is re-checked just before removal so
@@ -109,6 +154,27 @@ export function createOutputStore(directory = statePath('tool-output-store'), op
   const maxRecords = options.maxRecords ?? MAX_RECORDS;
   const maxBytes = options.maxBytes ?? MAX_STORE_BYTES;
   const reserveBytes = options.reserveBytes ?? 256 * 1024 * 1024;
+  const now = options.now ?? Date.now;
+  const minRetentionMs = options.minRetentionMs ?? MIN_RETENTION_MS;
+  // Records are published by atomic rename and never modified, so each is read once per
+  // process. Used only under the writer lock. If another process evicts and republishes
+  // the same reference between two writes here, the cached age is too old and the record
+  // may be evicted early; that is rare, bounded to that record and otherwise harmless.
+  const known = new Map();
+  // Every published record, including those that could not be read this time.
+  const scan = async entries => {
+    const records = new Map();
+    for (const entry of entries) {
+      // masked/ has its own budget and pruning.
+      if (!entry.isDirectory() || !RECORD_NAME.test(entry.name)) continue;
+      const record = known.get(entry.name) ?? await readRecord(io, path.join(directory, entry.name));
+      if (!record) continue; // Removed since the listing.
+      records.set(entry.name, record);
+      if (!record.transient) known.set(entry.name, record);
+    }
+    for (const name of known.keys()) if (!records.has(name)) known.delete(name);
+    return records;
+  };
   return async (event, index, original, compacted, onSkip = () => {}) => {
     const skip = reason => { try { onSkip(reason); } catch {} return undefined; };
     const hash = digest(original);
@@ -150,17 +216,10 @@ export function createOutputStore(directory = statePath('tool-output-store'), op
         return skip('snapshot_conflict');
       } catch (error) { if (error.code !== 'ENOENT') throw error; }
       const entries = await io.readdir(directory, { withFileTypes: true });
-      // masked/ has its own budget and pruning; .pending-* are unpublished leftovers.
-      const sizes = new Map();
-      for (const entry of entries) {
-        if (!entry.isDirectory() || !RECORD_NAME.test(entry.name)) continue;
-        let size = 0;
-        for (const file of await io.readdir(path.join(directory, entry.name))) {
-          size += (await io.lstat(path.join(directory, entry.name, file))).size;
-        }
-        sizes.set(entry.name, size);
-      }
-      let used = [...sizes.values()].reduce((sum, size) => sum + size, 0);
+      await removeAbandonedPending(io, directory, entries, now());
+      const records = await scan(entries);
+      let used = 0;
+      for (const { size } of records.values()) used += size;
       // Native read clamps each line at 2,000 code units. Budget escaped JSON,
       // not raw characters, and iterate code points to retain surrogate pairs.
       const chunks = []; let chunk = '', encodedLength = 2;
@@ -171,24 +230,36 @@ export function createOutputStore(directory = statePath('tool-output-store'), op
       }
       if (chunk) chunks.push(JSON.stringify(chunk));
       const chunkText = chunks.join('\n') + '\n';
-      const metadata = JSON.stringify({ version: 1, reference, session_id: event.sessionID, created_ms: Date.now(),
+      const created = now();
+      const metadata = JSON.stringify({ version: 1, reference, session_id: event.sessionID, created_ms: created,
         strategy: compacted.strategy, digest: hash, chunks_digest: digest(chunkText), original_chars: original.length, projected_chars: projected.length });
       const bytes = Buffer.byteLength(original) + Buffer.byteLength(chunkText) + Buffer.byteLength(metadata);
-      const overRecords = () => sizes.size >= maxRecords, overBytes = () => used + bytes > maxBytes;
-      if (overRecords() || overBytes()) {
-        // Choose first, delete second: nothing is lost when eviction cannot make room.
-        const evict = [];
-        for (const name of await evictableRecords(io, directory, [...sizes.keys()], Date.now())) {
-          if (!overRecords() && !overBytes()) break;
-          used -= sizes.get(name); sizes.delete(name); evict.push(name);
+      if (records.size >= maxRecords || used + bytes > maxBytes) {
+        const candidates = evictionCandidates(records, created, minRetentionMs).filter(x => x.name !== reference);
+        let reclaimableRecords = candidates.length;
+        let reclaimableBytes = candidates.reduce((sum, x) => sum + x.size, 0);
+        const evicted = new Map();
+        let blocked;
+        while (records.size >= maxRecords || used + bytes > maxBytes) {
+          // Before each deletion, check that the remaining candidates can make room:
+          // nothing is lost when they cannot. A failed removal moves on to the next one.
+          if (records.size - reclaimableRecords >= maxRecords) { blocked = 'store_record_limit'; break; }
+          if (used - reclaimableBytes + bytes > maxBytes) { blocked = 'store_byte_limit'; break; }
+          const { name, tier, size } = candidates.shift();
+          reclaimableRecords--; reclaimableBytes -= size;
+          known.delete(name); // A failed removal may be partial, so read it again next time.
+          try { await io.rm(path.join(directory, name), { recursive: true, force: true }); } catch { continue; }
+          records.delete(name); used -= size;
+          evicted.set(tier, (evicted.get(tier) ?? 0) + 1);
         }
-        if (overRecords()) return skip('store_record_limit');
-        if (overBytes()) return skip('store_byte_limit');
-        for (const name of evict) await io.rm(path.join(directory, name), { recursive: true, force: true });
+        for (const [reason, count] of evicted) {
+          try { options.onEvicted?.({ sessionID: event.sessionID, reason, count }); } catch { /* Telemetry only. */ }
+        }
+        if (blocked) return skip(blocked);
       }
       const space = await io.statfs(directory);
       if (space.bavail * space.bsize < reserveBytes + bytes) return skip('disk_reserve');
-      temporary = await io.mkdtemp(path.join(directory, '.pending-'));
+      temporary = await io.mkdtemp(path.join(directory, PENDING_PREFIX));
       await io.chmod(temporary, 0o700);
       for (const [name, content] of [['original.txt', original], ['chunks.jsonl', chunkText], ['metadata.json', metadata]]) {
         const handle = await io.open(path.join(temporary, name), 'wx', 0o600);
@@ -197,6 +268,7 @@ export function createOutputStore(directory = statePath('tool-output-store'), op
       const pendingDirectory = await io.open(temporary, 'r');
       try { await pendingDirectory.sync(); } finally { await pendingDirectory.close(); }
       await io.rename(temporary, destination); temporary = undefined;
+      known.set(reference, { size: bytes, created });
       const parent = await io.open(directory, 'r');
       try { await parent.sync(); } finally { await parent.close(); }
       options.onPublished?.({ sessionID: event.sessionID, chunksPath });
@@ -213,14 +285,22 @@ export async function installContextCompression(ctx, options = {}) {
   const diagnostics = options.diagnostics ?? createCompressionDiagnostics();
   const roots = new Map(), mcpNamespaces = new Set();
   const snapshotDirectory = options.snapshotDirectory ?? (options.save ? undefined : statePath('tool-output-store'));
-  const isSnapshotRead = requested => typeof requested === 'string' && typeof snapshotDirectory === 'string' &&
-    (path.basename(requested) === 'chunks.jsonl' || path.basename(requested) === 'original.txt') &&
-    path.dirname(path.dirname(requested)) === snapshotDirectory && /^[a-f0-9]{64}$/.test(path.basename(path.dirname(requested)));
-  const save = options.save ?? createOutputStore(snapshotDirectory);
+  // Which store an exact artifact path belongs to: 'compressed', 'masked' or neither.
+  const originalStore = requested => {
+    if (typeof requested !== 'string' || typeof snapshotDirectory !== 'string') return undefined;
+    if (!['chunks.jsonl', 'original.txt'].includes(path.basename(requested))) return undefined;
+    const record = path.dirname(requested), root = path.dirname(record);
+    if (!RECORD_NAME.test(path.basename(record))) return undefined;
+    if (root === snapshotDirectory) return 'compressed';
+    return root === path.join(snapshotDirectory, 'masked') ? 'masked' : undefined;
+  };
   const controller = new AbortController();
   const observe = event => {
     try { diagnostics?.record?.(event); } catch { /* Telemetry is never on the result path. */ }
   };
+  const save = options.save ?? createOutputStore(snapshotDirectory, {
+    onEvicted: eviction => observe({ type: 'store_eviction', ...eviction }),
+  });
   // Identify MCP registrations from native namespace metadata, never name guesses.
   if (typeof ctx.mcp?.transform === 'function') {
     await ctx.mcp.transform(editor => {
@@ -249,9 +329,9 @@ export async function installContextCompression(ctx, options = {}) {
     const started = Date.now();
     let blockStarted = started;
     const id = key(event), current = roots.get(id);
-    if (event.tool === 'read' && event.status === 'completed' && isSnapshotRead(event.input?.path)) {
-      observe({ type: 'native_original_retrieval', sessionID: event.sessionID });
-    }
+    const store = event.tool === 'read' ? originalStore(event.input?.path) : undefined;
+    if (store && event.status !== 'completed') observe({ type: 'original_read_failed', sessionID: event.sessionID });
+    else if (store) observe({ type: 'native_original_retrieval', sessionID: event.sessionID, ...(store === 'masked' && { reason: 'masked' }) });
     if (!current) { observe({ type: 'candidate', sessionID: event.sessionID, reason: 'missing_root_tracking', processingMs: Date.now() - started }); return; }
     if (--current.depth > 0) return; // CodeMode leaves must keep even fallback text untouched.
     roots.delete(id);

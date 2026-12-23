@@ -94,13 +94,23 @@ revoke an existing snapshot. This is not per-session isolation or per-source
 reauthorization. Keep the state directory out of Git, sharing and broad indexes,
 just as you would conversation history. Do not widen permissions to read it.
 
-The store stops adding records at 256 directories or 128 MiB, and reserves
-256 MiB of free disk space. Only published records count; `masked/` has its own
-budget. When either limit is reached, records older than 7 days (or with missing
-or corrupt metadata) are deleted, oldest first, until the new one fits. A marker
-in a chat older than that can therefore point to an original that no longer
-exists. If too few records are old enough, nothing is deleted and new output
-passes through normally. Archive originals you need for longer.
+The store holds at most 1024 records or 128 MiB, and reserves 256 MiB of free
+disk space. Only published records count; `masked/` has its own budget. When
+either limit is reached, only as many records as the new one needs are deleted,
+in this order:
+
+1. records with missing or corrupt metadata, or dated more than 24 hours ahead;
+2. records older than 7 days, oldest first;
+3. records older than 1 hour, oldest first.
+
+Records less than an hour old are never evicted. If the rest cannot make room,
+nothing is deleted and new output passes through normally. Under load, a marker
+can therefore point to an original that no longer exists after one hour; run the
+tool again, and archive originals you need for longer.
+
+Each process reads a record's size and age once and then only lists the store, so
+the first write after a start is the slowest. `.pending-*` directories left by a
+crash are removed once they are over an hour old, at most 8 per write.
 
 A nonblocking writer lock also falls back to native output while busy. A
 `.writer.lock` left by an unclean exit is removed automatically when its recorded

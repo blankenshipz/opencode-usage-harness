@@ -414,8 +414,8 @@ ceiling or a promised percentage saving.
 
 Compression only considers results from 4,096 characters up to 1 MiB and requires
 at least 512 characters and 15% savings, including retrieval instructions. The
-private original store is bounded; once full, it evicts originals older than 7 days,
-and new results pass through when none are that old. These are character reductions, not measured subscription-token
+private original store is bounded (1024 records or 128 MiB); once full, it evicts the oldest
+originals, but never one less than an hour old, and new results pass through when nothing can go. These are character reductions, not measured subscription-token
 savings. Provider-hosted tools and background completion results are not covered
 by this local compression hook.
 
@@ -525,7 +525,7 @@ Each prune that removes anything logs `observation_mask_pruned` (`sessions`, `or
 
 `harness-daily-rollup.mjs` includes the same day summary under `tokenSaving`. `tokensRemoved` is the size of the context removed from each later request in that session until compaction, not a one-off saving. The per-request saving is roughly `tokensRemoved × remaining turns`, minus the one cache rewrite per batch.
 
-**Risk:** A model may redo work it can no longer see. Watch re-reads and `native_original_retrievals`. Reading an original uses ordinary native read permissions: the store is outside the workspace, so the read may ask for permission.
+**Risk:** A model may redo work it can no longer see. Watch re-reads and `masked_original_retrievals`. Reading an original uses ordinary native read permissions: the store is outside the workspace, so the read may ask for permission.
 
 **Configure:** `observationMasking.*`. Turn it off with `HARNESS_OBSERVATION_MASKING=off`.
 

@@ -7,6 +7,7 @@ import { statePath } from './paths.mjs';
 
 const MAX_BYTES = 2 * 1024 * 1024;
 const MAX_PENDING = 256;
+const MAX_COUNT = 4096;
 
 export function createCompressionDiagnostics(file = statePath('telemetry/compression-diagnostics.jsonl'), options = {}) {
   const io = options.io ?? fs;
@@ -27,6 +28,7 @@ export function createCompressionDiagnostics(file = statePath('telemetry/compres
       if (Number.isSafeInteger(event.processingMs) && event.processingMs >= 0) record.processing_ms = event.processingMs;
       if (Number.isSafeInteger(event.originalChars) && event.originalChars >= 0) record.original_chars = event.originalChars;
       if (Number.isSafeInteger(event.projectedChars) && event.projectedChars >= 0) record.projected_chars = event.projectedChars;
+      if (Number.isSafeInteger(event.count) && event.count >= 1 && event.count <= MAX_COUNT) record.count = event.count;
       if (typeof event.strategy === 'string') record.strategy = event.strategy;
       // A tokenizer is deliberately not selected from model/provider metadata.
       record.token_estimate = { status: 'unavailable', reason: 'no-model-specific-tokenizer' };
