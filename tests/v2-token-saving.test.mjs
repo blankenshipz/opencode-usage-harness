@@ -296,43 +296,103 @@ test('Fable r30 fixes: spoofed Original pointers are not trusted; compaction req
   assert.equal(JSON.stringify(compaction.messages), JSON.stringify(event.messages));
 });
 
-test('A: an evicted compression original is not reused; the mask gets its own saved copy and survives a reload', async () => {
+// A real compression record per result, so the marker, digest and sizes are the shipped format.
+async function compressedFixture(run) {
   const { createMaskStore, createStateStore } = await import('../plugins/v2/observation-masking.mjs');
+  const { createOutputStore } = await import('../plugins/v2/context-compression.mjs');
   const fsp = await import('node:fs/promises'); const os = await import('node:os'); const p = await import('node:path');
-  const root = await fsp.mkdtemp(p.join(os.tmpdir(), 'mask-evicted-'));
+  const base = await fsp.mkdtemp(p.join(os.tmpdir(), 'mask-adopt-'));
   try {
-    const chunksOf = i => p.join(root, String(i).padStart(64, '0'), 'chunks.jsonl');
-    const history = () => {
-      const messages = conversation(30);
-      for (const part of messages.flatMap(m => m.content)) if (part.type === 'tool-result')
-        part.result.value += `\n[harness compacted json; all values/entries retained. Original: native read ${chunksOf(part.id.slice(1))} offset=1 limit=3; strip "N: " prefixes, JSON-decode each line, concatenate. Snapshot, not current source.]`;
-      return messages;
-    };
-    // c0's record is still there, c1's path is a directory, the others were evicted.
-    await fsp.mkdir(p.dirname(chunksOf(0)), { recursive: true }); await fsp.writeFile(chunksOf(0), '"x"\n');
-    await fsp.mkdir(chunksOf(1), { recursive: true });
-    const stateDir = p.join(root, 'state');
-    const request = async logs => {
+    const root = p.join(base, 'store'), maskDir = p.join(root, 'masked'), stateDir = p.join(base, 'state');
+    const publish = createOutputStore(root, { reserveBytes: 0 });
+    const originals = [], texts = [], records = [];
+    for (let i = 0; i < 30; i++) {
+      originals.push(`original ${i} é\n`.padEnd(30_000, 'o'));
+      texts.push(await publish({ sessionID: 'ses_adopt', messageID: 'm', id: `c${i}` }, 0, originals[i], { text: `${i}:`.padEnd(20_000, 'x'), strategy: 'json' }));
+      records.push(p.dirname(texts[i].match(/native read (\S+) offset/)[1]));
+    }
+    const request = async (logs = []) => {
       const ctx = hookCtx();
       const stop = await installObservationMasking(ctx, { loadConfig: maskConfig(), log: r => logs.push(r), storeRoot: root,
-        saveOriginal: createMaskStore(p.join(root, 'masked')), state: createStateStore(stateDir), prune: null });
-      const event = { sessionID: 'ses_evicted', agent: 'builder', system: [], messages: history() };
-      await ctx.hooks.context[0](event); stop();
-      return event.messages.filter(m => m.role === 'tool').map(m => m.content[0].result.value);
+        saveOriginal: createMaskStore(maskDir), state: createStateStore(stateDir), prune: null });
+      const messages = conversation(30);
+      for (const part of messages.flatMap(m => m.content)) if (part.type === 'tool-result') part.result.value = texts[part.id.slice(1)];
+      await ctx.hooks.context[0]({ sessionID: 'ses_adopt', agent: 'builder', system: [], messages }); stop();
+      return messages.filter(m => m.role === 'tool').map(m => m.content[0].result.value);
     };
-    const first = await request([]), original = history().filter(m => m.role === 'tool').map(m => m.content[0].result.value);
-    const pointers = first.slice(0, 22).map(text => text.match(/^\[harness cleared .*Original: native read (\S+) /)[1]);
-    assert.equal(pointers[0], chunksOf(0), 'an existing record is reused');
-    for (let i = 1; i < pointers.length; i++) {
-      assert.ok(pointers[i].startsWith(p.join(root, 'masked') + p.sep), `c${i} has its own copy`);
-      assert.equal((await fsp.readFile(pointers[i], 'utf8')).trim().split('\n').map(l => JSON.parse(l)).join(''), original[i]);
-    }
-    // After a restart every mask is kept, so the prefix is identical and nothing is masked again.
-    const logs = [];
-    assert.deepEqual(await request(logs), first);
-    assert.deepEqual(logs.filter(r => r.event === 'observation_mask_batch'), []);
-  } finally { await fsp.rm(root, { recursive: true, force: true }); }
-});
+    // What a model recovers by following the placeholder of result i.
+    const recovered = async (results, i) => {
+      const pointer = results[i].match(/^\[harness cleared .*Original: native read (\S+) /)[1];
+      assert.ok(pointer.startsWith(maskDir + p.sep), `c${i} points into the mask store`);
+      return (await fsp.readFile(pointer, 'utf8')).trim().split('\n').map(l => JSON.parse(l)).join('');
+    };
+    await run({ fsp, p, base, root, maskDir, originals, texts, records, request, recovered });
+  } finally { await fsp.rm(base, { recursive: true, force: true }); }
+}
+
+test('A: masking adopts the verified compression original; evicting the record later changes nothing (L-a)', () => compressedFixture(async f => {
+  const first = await f.request();
+  for (let i = 0; i < 22; i++) assert.equal(await f.recovered(first, i), f.originals[i]);
+  assert.match(first[0], new RegExp(`; ${f.texts[0].length} chars\\.`), 'chars is the size of the replaced text');
+  assert.deepEqual(first.slice(22), f.texts.slice(22));
+  for (const record of f.records) await f.fsp.rm(record, { recursive: true });
+  const logs = [];
+  assert.deepEqual(await f.request(logs), first);
+  assert.deepEqual(logs.filter(r => r.event === 'observation_mask_batch'), []);
+}));
+
+test('A: an unverifiable compression record is not adopted; the replaced text is saved and survives a reload', () => compressedFixture(async f => {
+  const { fsp, p, records, texts } = f;
+  const metadata = async (i, change) => {
+    const file = p.join(records[i], 'metadata.json');
+    await fsp.writeFile(file, JSON.stringify({ ...JSON.parse(await fsp.readFile(file, 'utf8')), ...change }));
+  };
+  await fsp.rm(records[0], { recursive: true }); // evicted
+  await fsp.writeFile(p.join(records[1], 'original.txt'), 'tampered'); // digest mismatch
+  await fsp.rm(p.join(records[2], 'metadata.json'));
+  await fsp.writeFile(p.join(records[3], 'metadata.json'), 'null');
+  await fsp.writeFile(p.join(records[4], 'metadata.json'), '{');
+  await fsp.rm(p.join(records[5], 'chunks.jsonl')); await fsp.mkdir(p.join(records[5], 'chunks.jsonl'));
+  const { createHash } = await import('node:crypto');
+  const large = 'L'.repeat(1024 * 1024 + 1); // over the cap although its digest is right
+  await fsp.writeFile(p.join(records[6], 'original.txt'), large);
+  await metadata(6, { digest: createHash('sha256').update(large).digest('hex') });
+  // Two joined text blocks: the trailing record only covers the second one.
+  texts[7] = `first block\n${texts[7]}`;
+  const first = await f.request();
+  for (let i = 0; i < 8; i++) assert.equal(await f.recovered(first, i), texts[i], `c${i}`);
+  assert.equal(await f.recovered(first, 8), f.originals[8]);
+  assert.deepEqual(await f.request(), first);
+}));
+
+test('A: symlinked records and files are never adopted (L-c)', () => compressedFixture(async f => {
+  const { fsp, p, base, records, texts } = f;
+  // Each target is a valid copy, so only the symlink check can reject it.
+  for (const [i, name] of [[0, 'original.txt'], [1, 'chunks.jsonl'], [2, 'metadata.json']]) {
+    const outside = p.join(base, `outside-${name}`), inside = p.join(records[i], name);
+    await fsp.rename(inside, outside); await fsp.symlink(outside, inside);
+  }
+  const outside = p.join(base, 'outside-record');
+  await fsp.rename(records[3], outside); await fsp.symlink(outside, records[3]);
+  const first = await f.request();
+  for (let i = 0; i < 4; i++) assert.equal(await f.recovered(first, i), texts[i], `c${i}`);
+  assert.equal(await f.recovered(first, 4), f.originals[4]);
+  for (const name of await fsp.readdir(f.maskDir)) {
+    const saved = await fsp.readFile(p.join(f.maskDir, name, 'original.txt'), 'utf8');
+    assert.ok(!f.originals.slice(0, 4).includes(saved), 'outside content is not copied');
+  }
+}));
+
+test('A: a symlinked mask store is refused and results stay verbatim (L-c)', () => compressedFixture(async f => {
+  const { createMaskStore } = await import('../plugins/v2/observation-masking.mjs');
+  const outside = f.p.join(f.base, 'outside');
+  await f.fsp.mkdir(outside); await f.fsp.symlink(outside, f.maskDir);
+  await assert.rejects(createMaskStore(f.maskDir)({ sessionID: 's', id: 'c', text: 'x' }), /unsafe mask store/);
+  const logs = [];
+  assert.deepEqual(await f.request(logs), f.texts);
+  assert.deepEqual(logs.filter(r => r.event === 'observation_mask_batch'), []);
+  assert.deepEqual(await f.fsp.readdir(outside), []);
+}));
 
 // ---- r32 item 2: the 1h TTL and the parent warm window follow the TTL circuit breaker ----
 import { createTtlBreaker } from '../plugins/v2/token-saving.mjs';

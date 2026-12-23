@@ -18,3 +18,13 @@ test('rotation retains one prior segment and storage failure never rejects',asyn
  assert.equal(JSON.parse((await fs.readFile(file,'utf8')).trim()).reason,'three');assert.equal(JSON.parse((await fs.readFile(file+'.1','utf8')).trim()).reason,'two');
  const failed=createCompressionDiagnostics(file,{io:{mkdir:async()=>{throw Error('offline');}}});failed.record({type:'candidate',sessionID:'s'});await assert.doesNotReject(failed.flush());
 });
+
+test('eviction counts are recorded only as integers from 1 to 4096',async t=>{
+ const dir=await fs.mkdtemp(path.join(os.tmpdir(),'compression-diagnostics-'));t.after(()=>fs.rm(dir,{recursive:true,force:true}));
+ const file=path.join(dir,'records.jsonl'),sink=createCompressionDiagnostics(file);
+ for(const count of [1,4096,0,4097,1.5,'2',undefined])sink.record({type:'store_eviction',sessionID:'s',reason:'capacity',count});
+ await sink.flush();
+ const records=(await fs.readFile(file,'utf8')).trim().split('\n').map(JSON.parse);
+ assert.deepEqual(records.map(x=>x.count),[1,4096,...Array(5).fill(undefined)]);
+ assert.ok(records.every(x=>x.type==='store_eviction'&&x.reason==='capacity'));
+});

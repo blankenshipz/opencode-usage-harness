@@ -14,6 +14,7 @@ import path from 'node:path';
 import crypto from 'node:crypto';
 import { statePath } from './paths.mjs';
 import { isNativeAgent } from './agent-mode.mjs';
+import { isUnsafeFileError, readRegularFile } from './bounded-read.mjs';
 import { PROTECTED_TOOLS } from './context-compression.mjs';
 import { loadTokenSavingConfig, logOnce, logTokenSaving } from './token-saving.mjs';
 import { compactionTokenThreshold } from './work-checkpoint.mjs';
@@ -29,18 +30,20 @@ export const PRUNE_DEFAULTS = Object.freeze({
   minIdleMs: 6 * 3600_000,           // size pressure never evicts a session active more recently
   highWaterBytes: Math.floor(MAX_STORE_BYTES * 0.75),
   lowWaterBytes: Math.floor(MAX_STORE_BYTES * 0.5),
-  pendingMaxAgeMs: 3600_000,         // abandoned .pending-* temp dirs
+  pendingMaxAgeMs: 3600_000,         // abandoned .pending-* temp dirs and state *.tmp files
   intervalMs: 6 * 3600_000,
 });
 const TOUCH_INTERVAL_MS = 10 * 60_000;
 export const sessionStateName = sessionID => `${sha(String(sessionID)).slice(0, 32)}.json`;
+const STATE_FILE = /^[a-f0-9]{32}\.json$/;
+const STATE_TEMP_FILE = /^[a-f0-9]{32}\.json\.[0-9a-f-]{36}\.tmp$/;
 export class MaskStoreFullError extends Error {
   constructor() { super('observation mask store is full'); this.code = 'MASK_STORE_FULL'; }
 }
 // `read` results are the main target; every other protected control record stays.
 export const MASK_PROTECTED_TOOLS = new Set([...PROTECTED_TOOLS].filter(name => name !== 'read').concat(['review_verdict', 'check_rerun']));
 // Fable r30 #1: only the harness compression marker at the END of the text, pointing
-// inside the tool-output store, is trusted; anything else gets its own saved original.
+// inside the tool-output store, is trusted; for anything else the result text itself is saved.
 const EXISTING_ORIGINAL = /\[harness compacted [^\]]*Original: native read (\S+\/chunks\.jsonl) offset=1 limit=3;[^\]]*\]\s*$/;
 export function trustedExistingOriginal(text, storeRoot = statePath('tool-output-store')) {
   const found = typeof text === 'string' ? text.match(EXISTING_ORIGINAL)?.[1] : undefined;
@@ -49,12 +52,46 @@ export function trustedExistingOriginal(text, storeRoot = statePath('tool-output
   return /^[a-f0-9]{64}\/chunks\.jsonl$/.test(relative.split(path.sep).join('/')) ? found : undefined;
 }
 
-// Compression records can be evicted, so a trusted pointer is reused only while
-// its file exists; otherwise the caller saves its own copy.
-async function liveExistingOriginal(text, storeRoot) {
+// The compressor never stores a larger original, so anything bigger is not its record.
+const MAX_ADOPTED_BYTES = 1024 * 1024;
+const MAX_METADATA_BYTES = 4096;
+// At most MAX_MASKED_PER_SESSION placeholders of a few hundred bytes each.
+const MAX_STATE_BYTES = 16 * 1024 * 1024;
+// Compression records can be evicted at any time, so a mask never points at one. This
+// returns the verified original behind a trusted pointer, for the caller to save in the
+// mask store: `{ original, foreignSession, legacy }`. Without a trusted pointer it returns undefined;
+// when the record cannot be trusted, `{ reason }`. In both cases the caller saves `text` itself.
+// Reasons: missing | unsafe (wrong file type, too large or swapped) | io (any other read error,
+// often transient, such as EMFILE or EACCES) | metadata | length | projection | digest.
+export async function adoptExistingOriginal(text, storeRoot = statePath('tool-output-store'), { sessionID, io = fs } = {}) {
   const found = trustedExistingOriginal(text, storeRoot);
   if (!found) return undefined;
-  try { return (await fs.lstat(found)).isFile() ? found : undefined; } catch { return undefined; }
+  const record = path.dirname(path.resolve(found));
+  try {
+    // lstat, not stat: a symlink must never copy an outside file into the mask store.
+    if (!(await io.lstat(storeRoot)).isDirectory()) return { reason: 'unsafe' };
+    const before = await io.lstat(record);
+    if (!before.isDirectory()) return { reason: 'unsafe' };
+    if (!(await io.lstat(path.join(record, 'chunks.jsonl'))).isFile()) return { reason: 'unsafe' };
+    const metadataText = await readRegularFile(io, path.join(record, 'metadata.json'), MAX_METADATA_BYTES);
+    let metadata;
+    try { metadata = JSON.parse(metadataText); } catch { /* rejected below */ }
+    if (!metadata || typeof metadata !== 'object' || metadata.reference !== path.basename(record)) return { reason: 'metadata' };
+    // A result with several text blocks is joined before masking, but a record covers one
+    // block. Adopting it for the whole text would lose the other blocks.
+    if (!Number.isSafeInteger(metadata.projected_chars) || metadata.projected_chars !== text.length) return { reason: 'length' };
+    // Records from 0.4.16 and earlier have no projected_digest, so only their length ties them to
+    // this text. They are evicted only when the store needs room, not at a fixed age; `legacy`
+    // shows whether any are still in use.
+    if (metadata.projected_digest !== undefined && metadata.projected_digest !== sha(text)) return { reason: 'projection' };
+    const original = await readRegularFile(io, path.join(record, 'original.txt'), MAX_ADOPTED_BYTES);
+    if (sha(original) !== metadata.digest) return { reason: 'digest' };
+    // Node has no openat(), so a record directory swapped during the reads is only detected here.
+    const after = await io.lstat(record);
+    if (after.dev !== before.dev || after.ino !== before.ino) return { reason: 'unsafe' };
+    // A forked or resumed session may carry another session's result, so this is only reported.
+    return { original, foreignSession: metadata.session_id !== sessionID, legacy: metadata.projected_digest === undefined };
+  } catch (error) { return { reason: error?.code === 'ENOENT' ? 'missing' : isUnsafeFileError(error) ? 'unsafe' : 'io' }; }
 }
 
 export function resultText(result) {
@@ -123,16 +160,25 @@ export function placeholderText({ name, input, chars, chunksPath }) {
 }
 
 export function createMaskStore(directory = statePath('tool-output-store', 'masked'), { io = fs, maxBytes = MAX_STORE_BYTES, now = Date.now, recountMs = 10 * 60_000 } = {}) {
-  let used, countedAt = 0;
-  const count = async () => {
-    used = 0; countedAt = now();
+  let used, countedAt = 0, counting, savedBytes = 0;
+  // Concurrent saves share one count. A failed count changes nothing, so the next save counts
+  // again. Entries that are gone or can never be read are left out; any other error fails the
+  // count, because a partial total would let the store grow past maxBytes.
+  const skipUncountable = error => {
+    if (error?.code !== 'ENOENT' && !LASTING_READ_ERRORS.has(error?.code)) throw error;
+  };
+  const count = () => counting ??= (async () => {
+    const startedAt = now(), savedBefore = savedBytes;
+    let total = 0;
     for (const entry of await io.readdir(directory, { withFileTypes: true })) {
       if (!entry.isDirectory()) continue;
-      for (const file of await io.readdir(path.join(directory, entry.name)).catch(() => [])) {
-        try { used += (await io.lstat(path.join(directory, entry.name, file))).size; } catch {}
+      for (const file of await io.readdir(path.join(directory, entry.name)).catch(error => { skipUncountable(error); return []; })) {
+        try { total += (await io.lstat(path.join(directory, entry.name, file))).size; } catch (error) { skipUncountable(error); }
       }
     }
-  };
+    // The scan may have missed originals saved while it ran; counting one twice is harmless.
+    used = total + savedBytes - savedBefore; countedAt = startedAt;
+  })().finally(() => { counting = undefined; });
   const save = async ({ sessionID, id, text }) => {
     const reference = sha(JSON.stringify([sessionID, id, sha(text)]));
     const destination = path.join(directory, reference);
@@ -151,6 +197,8 @@ export function createMaskStore(directory = statePath('tool-output-store', 'mask
     if (chunk || !chunks.length) chunks.push(JSON.stringify(chunk));
     const chunkText = chunks.join('\n') + '\n';
     const metadata = JSON.stringify({ version: 1, kind: 'observation_mask', reference, session_id: sessionID, created_ms: Date.now(), digest: sha(text), original_chars: text.length });
+    // The pruner refuses larger metadata, so it could not tell which session owns this original.
+    if (Buffer.byteLength(metadata) > MAX_METADATA_BYTES) throw new Error('mask metadata too large');
     const bytes = Buffer.byteLength(text) + Buffer.byteLength(chunkText) + Buffer.byteLength(metadata);
     // Fable r32 #2: a prune by another plugin instance frees space this count cannot see.
     if (used + bytes > maxBytes && now() - countedAt >= recountMs) await count();
@@ -166,7 +214,8 @@ export function createMaskStore(directory = statePath('tool-output-store', 'mask
       try { if ((await io.lstat(chunksPath)).isFile()) return chunksPath; } catch {}
       throw error;
     }
-    used += bytes;
+    savedBytes += bytes;
+    if (used !== undefined) used += bytes; // a prune may have reset it during this save
     return chunksPath;
   };
   save.directory = directory;
@@ -174,6 +223,8 @@ export function createMaskStore(directory = statePath('tool-output-store', 'mask
   return save;
 }
 
+// Read errors that may never go away, unlike EMFILE and similar.
+const LASTING_READ_ERRORS = new Set(['EACCES', 'EPERM', 'EIO']);
 async function treeBytes(io, directory) {
   let total = 0;
   for (const name of await io.readdir(directory).catch(() => [])) {
@@ -182,12 +233,16 @@ async function treeBytes(io, directory) {
   return total;
 }
 // r32: prune the masked-original store and the per-session mask state.
-// 1. abandoned `.pending-*` temp dirs older than pendingMaxAgeMs;
+// 1. abandoned `.pending-*` temp dirs and state temp files older than pendingMaxAgeMs;
 // 2. sessions idle (state mtime, refreshed while the session is used) longer than maxIdleMs;
 // 3. originals with no state file (orphans) older than maxIdleMs;
 // 4. while the store is above highWaterBytes, the least recently active sessions idle at
 //    least minIdleMs, until it is below lowWaterBytes.
-// Never removes anything belonging to a session active within minIdleMs.
+// Never removes anything belonging to a session active within minIdleMs. An original whose owner
+// cannot be read because of a transient error (such as EMFILE) counts toward the size but is kept
+// in this pass. EACCES, EPERM and EIO can last forever, so after maxIdleMs such an original becomes
+// an orphan, unless the state of a session active within maxIdleMs refers to it or cannot be read.
+// That is checked again just before eviction, because a session may resume during the pass.
 export async function pruneMaskStore({ maskDir = statePath('tool-output-store', 'masked'), stateDir = statePath('observation-masking'),
   io = fs, now = Date.now(), limits = {} } = {}) {
   const l = { ...PRUNE_DEFAULTS, ...limits };
@@ -197,11 +252,42 @@ export async function pruneMaskStore({ maskDir = statePath('tool-output-store', 
   // Session activity from the state files.
   const states = new Map(); // state file name -> mtimeMs
   for (const name of await io.readdir(stateDir).catch(() => [])) {
-    if (!/^[a-f0-9]{32}\.json$/.test(name)) continue;
+    if (STATE_TEMP_FILE.test(name)) { // a crash between createStateStore's write and rename
+      const file = path.join(stateDir, name);
+      try {
+        const info = await io.lstat(file);
+        if (info.isFile() && now - info.mtimeMs > l.pendingMaxAgeMs) { await io.rm(file, { force: true }); result.pending++; count('pending'); }
+      } catch {}
+      continue;
+    }
+    if (!STATE_FILE.test(name)) continue;
     try { states.set(name, (await io.lstat(path.join(stateDir, name))).mtimeMs); } catch {}
   }
+  // Whether a session active within maxIdleMs refers to this original. The state files are listed
+  // and read only when needed, and the result is reused until `references` is cleared; if any
+  // cannot be listed, checked or read, every original counts as referenced.
+  let references;
+  const activeReferences = async () => {
+    const found = new Set();
+    let names;
+    try { names = await io.readdir(stateDir); } catch (error) { return error?.code === 'ENOENT' ? found : undefined; }
+    for (const name of names) {
+      if (!STATE_FILE.test(name)) continue;
+      const file = path.join(stateDir, name);
+      try {
+        if (now - (await io.lstat(file)).mtimeMs > l.maxIdleMs) continue;
+        const text = await readRegularFile(io, file, MAX_STATE_BYTES);
+        for (const match of text.matchAll(/([a-f0-9]{64})\/chunks\.jsonl/g)) found.add(match[1]);
+      } catch (error) { if (error?.code !== 'ENOENT') return undefined; }
+    }
+    return found;
+  };
+  const isReferenced = async reference => {
+    const found = await (references ??= activeReferences());
+    return !found || found.has(reference);
+  };
   // Originals grouped by owning session.
-  const groups = new Map(); // state name -> {entries:[{dir,bytes,created}]}
+  const groups = new Map(); // state name -> {owner, unverified, entries:[{dir,bytes,created}]}; unverified: owner unreadable
   let total = 0;
   for (const entry of await io.readdir(maskDir, { withFileTypes: true }).catch(() => [])) {
     const dir = path.join(maskDir, entry.name);
@@ -214,16 +300,25 @@ export async function pruneMaskStore({ maskDir = statePath('tool-output-store', 
     }
     if (!/^[a-f0-9]{64}$/.test(entry.name)) continue;
     const bytes = await treeBytes(io, dir);
-    let owner, created;
+    total += bytes;
+    let owner, created, unverified = false;
     try {
-      const meta = JSON.parse(await io.readFile(path.join(dir, 'metadata.json'), 'utf8'));
+      const meta = JSON.parse(await readRegularFile(io, path.join(dir, 'metadata.json'), MAX_METADATA_BYTES));
       if (typeof meta?.session_id === 'string') owner = sessionStateName(meta.session_id);
       if (Number.isFinite(meta?.created_ms)) created = meta.created_ms;
-    } catch {}
+    } catch (error) {
+      // Metadata that is definitely unusable makes this an orphan. After another error it is one
+      // only if the error may be permanent, the original is old and no active session uses it.
+      if (error?.code !== 'ENOENT' && !(error instanceof SyntaxError) && !isUnsafeFileError(error)) {
+        if (!LASTING_READ_ERRORS.has(error?.code)) continue;
+        try { created = (await io.lstat(dir)).mtimeMs; } catch { continue; }
+        if (now - created <= l.maxIdleMs || await isReferenced(entry.name)) continue;
+        unverified = true;
+      }
+    }
     if (created === undefined) { try { created = (await io.lstat(dir)).mtimeMs; } catch { created = now; } }
-    total += bytes;
     const key = owner ?? `orphan:${entry.name}`;
-    if (!groups.has(key)) groups.set(key, { owner, entries: [] });
+    if (!groups.has(key)) groups.set(key, { owner, unverified, entries: [] });
     groups.get(key).entries.push({ dir, bytes, created });
   }
   // Fable r32 #3: re-check activity right before evicting (a session may have resumed since the scan);
@@ -235,27 +330,41 @@ export async function pruneMaskStore({ maskDir = statePath('tool-output-store', 
   };
   const evict = async (key, group, reason) => {
     if (group.owner) { try { await io.rm(path.join(stateDir, group.owner), { force: true }); } catch { return; } }
+    const hadState = states.has(group.owner);
+    let removed = 0;
     for (const item of group.entries) {
-      try { await io.rm(item.dir, { recursive: true, force: true }); result.originals++; result.freedBytes += item.bytes; total -= item.bytes; } catch {}
+      try { await io.rm(item.dir, { recursive: true, force: true }); removed++; result.originals++; result.freedBytes += item.bytes; total -= item.bytes; } catch {}
     }
-    if (group.owner) states.delete(group.owner);
-    if (group.owner || !group.entries.length) result.sessions++;
-    groups.delete(key); count(reason);
+    groups.delete(key);
+    if (!hadState && !removed) return; // nothing was evicted; the next pass tries again
+    states.delete(group.owner);
+    if (group.owner) result.sessions++;
+    count(reason);
   };
   // Last activity of a group: its state mtime, else its newest original.
   const activity = group => group.owner && states.has(group.owner) ? states.get(group.owner) : Math.max(...group.entries.map(e => e.created));
   for (const [key, group] of [...groups]) {
+    if (group.unverified) continue;
     const last = activity(group);
     if (now - last > l.maxIdleMs && await stillIdle(group, l.maxIdleMs)) await evict(key, group, group.owner && states.has(group.owner) ? 'idle' : 'orphan');
   }
-  // Idle state files whose originals are already gone.
+  // Idle state files whose originals are already gone, unless their session resumed since the scan.
   for (const [name, mtime] of states) {
     if (now - mtime > l.maxIdleMs && ![...groups.values()].some(g => g.owner === name)) {
-      try { await io.rm(path.join(stateDir, name), { force: true }); result.sessions++; count('idle_state'); } catch {}
+      const file = path.join(stateDir, name);
+      try {
+        if ((await io.lstat(file)).mtimeMs !== mtime) continue;
+        await io.rm(file, { force: true }); result.sessions++; count('idle_state');
+      } catch {}
     }
   }
+  // Originals whose owner cannot be read: check again that no session that resumed since uses them.
+  references = undefined;
+  for (const [key, group] of [...groups]) {
+    if (group.unverified && !await isReferenced(path.basename(group.entries[0].dir))) await evict(key, group, 'orphan');
+  }
   if (total > l.highWaterBytes) {
-    const candidates = [...groups].map(([key, group]) => ({ key, group, last: activity(group) }))
+    const candidates = [...groups].filter(([, group]) => !group.unverified).map(([key, group]) => ({ key, group, last: activity(group) }))
       .filter(c => now - c.last >= l.minIdleMs).sort((a, b) => a.last - b.last);
     for (const c of candidates) { if (total <= l.lowWaterBytes) break; if (await stillIdle(c.group, l.minIdleMs)) await evict(c.key, c.group, 'size'); }
   }
@@ -272,9 +381,15 @@ export function createStateStore(directory = statePath('observation-masking'), i
     async load(sessionID) {
       let masked;
       try {
-        const value = JSON.parse(await io.readFile(file(sessionID), 'utf8'));
+        const value = JSON.parse(await readRegularFile(io, file(sessionID), MAX_STATE_BYTES));
         masked = value?.version === 1 && value.masked && typeof value.masked === 'object' ? new Map(Object.entries(value.masked).filter(([, v]) => typeof v === 'string')) : new Map();
-      } catch { return new Map(); }
+      } catch (error) {
+        // After a transient error (such as EMFILE) an empty set would be cached, and the next
+        // batch would overwrite the saved masks. The caller skips this request and loads again.
+        if (error?.code !== 'ENOENT' && !(error instanceof SyntaxError) && !isUnsafeFileError(error)
+          && !LASTING_READ_ERRORS.has(error?.code)) throw error;
+        return new Map();
+      }
       // Fable r32 #3: a mask whose original was pruned is dropped (the result shows verbatim again).
       for (const [id, placeholder] of masked) {
         const original = placeholder.match(/Original: native read (\S+) offset=1 limit=3;/)?.[1];
@@ -342,7 +457,7 @@ let lastPruneAt = 0, pruning, pruneGeneration = 0; // generation: bumps when a p
 export function resetMaskPruneSchedule() { lastPruneAt = 0; pruning = undefined; }
 
 export async function installObservationMasking(ctx, { loadConfig = loadTokenSavingConfig, log = logTokenSaving, once = logOnce, saveOriginal = createMaskStore(),
-  state = createStateStore(), onBatch = () => {}, storeRoot = statePath('tool-output-store'), prune = pruneMaskStore,
+  state = createStateStore(), onBatch = () => {}, storeRoot = statePath('tool-output-store'), adoptionIo = fs, prune = pruneMaskStore,
   pruneOptions = {}, now = Date.now, setTimer = setInterval, clearTimer = clearInterval, compactionThreshold = () => compactionTokenThreshold() } = {}) {
   if (typeof ctx?.session?.hook !== 'function') return () => {};
   const sessions = new Map(); // sessionID -> Map(id -> placeholder)
@@ -429,18 +544,27 @@ export async function installObservationMasking(ctx, { loadConfig = loadTokenSav
       if (estimate < config.minBatchTokens) return;
       const batch = new Map();
       let savedChars = 0, storeFull = false;
+      // Only results that enter the batch and had a compression marker are counted.
+      const adoption = { adopted: 0, adoptedChars: 0, adoptedForeignSession: 0, adoptedLegacy: 0, adoptFallback: 0, adoptFallbackReasons: {} };
       for (const candidate of candidates) {
         if (masked.size + batch.size >= MAX_MASKED_PER_SESSION) break;
-        let chunksPath = await liveExistingOriginal(candidate.text, storeRoot);
-        if (!chunksPath) {
-          try { chunksPath = await saveOriginal({ sessionID: event.sessionID, id: candidate.id, text: candidate.text }); }
-          catch (error) { chunksPath = undefined; if (error?.code === 'MASK_STORE_FULL') storeFull = true; }
-        }
+        const adoptable = await adoptExistingOriginal(candidate.text, storeRoot, { sessionID: event.sessionID, io: adoptionIo });
+        let chunksPath;
+        try { chunksPath = await saveOriginal({ sessionID: event.sessionID, id: candidate.id, text: adoptable?.original ?? candidate.text }); }
+        catch (error) { if (error?.code === 'MASK_STORE_FULL') storeFull = true; }
         if (!chunksPath) continue; // unrecoverable: keep verbatim
         const placeholder = placeholderText({ name: candidate.name, input: candidate.input, chars: candidate.text.length, chunksPath });
         if (placeholder.length >= candidate.text.length) continue;
         batch.set(candidate.id, placeholder);
         savedChars += candidate.text.length - placeholder.length;
+        if (adoptable?.reason) {
+          adoption.adoptFallback++;
+          adoption.adoptFallbackReasons[adoptable.reason] = (adoption.adoptFallbackReasons[adoptable.reason] ?? 0) + 1;
+        } else if (adoptable) {
+          adoption.adopted++; adoption.adoptedChars += adoptable.original.length;
+          if (adoptable.foreignSession) adoption.adoptedForeignSession++;
+          if (adoptable.legacy) adoption.adoptedLegacy++;
+        }
       }
       if (storeFull) {
         stoppedOnce(event.sessionID, event.agent, 'store_cap', { cap: MAX_STORE_BYTES, tokensBefore: tokens, partialResults: batch.size });
@@ -457,7 +581,7 @@ export async function installObservationMasking(ctx, { loadConfig = loadTokenSav
       log({ event: 'observation_mask_batch', session: event.sessionID, agent: event.agent, results: batch.size,
         charsRemoved: savedChars, tokensRemoved, tokensCleared: tokensRemoved, tokensBefore: tokens, tokenBasis, estimatedTokens,
         triggerTokens, configuredTriggerTokens: config.triggerTokens, minBatchTokens: config.minBatchTokens, keepRecentTurns: config.keepRecentTurns,
-        maskedTotal: masked.size });
+        maskedTotal: masked.size, ...adoption });
       if (masked.size >= MAX_MASKED_PER_SESSION) stoppedOnce(event.sessionID, event.agent, 'id_cap', { maskedTotal: masked.size, cap: MAX_MASKED_PER_SESSION, tokensBefore: tokens });
     } catch (error) {
       try { log({ event: 'observation_mask_error', session: event.sessionID, error: String(error?.message ?? error).slice(0, 200) }); } catch {}

@@ -18,7 +18,7 @@
 // Missing data fails open (0.4.7: a missing burn rate does not; see weeklyStatus). HARNESS_BUDGET_BRAKE=off disables it.
 import { quotaPace, modelReference, routeUnavailableReason } from './dispatch-routing.mjs';
 import { canonicalHarnessRole, harnessRoleIDs } from './agent-mode.mjs';
-import { windowBurn } from './burn-pacing.mjs';
+import { enableBurnPersistence, windowBurn } from './burn-pacing.mjs';
 import fs from 'node:fs';
 import path from 'node:path';
 import { statePath } from './paths.mjs';
@@ -155,13 +155,14 @@ export function brakeLevel(quota, provider = 'openai', now = Date.now(), burn = 
   let p;
   try { p = weeklyStatus(quota, provider, now, burn); } catch { return { level: 0, reason: 'read_failed' }; }
   if (!p) return { level: 0, reason: 'no_window' };
+  // no_rate is a safeguard only: since 0.4.7 weeklyStatus always produces a finite rate.
   return { level: levelOf(p), projected: p.projected, used: p.used, resetsAt: p.resetsAt, rateSource: p.rateSource,
     ...(p.stale ? { stale: true } : {}), ...(p.reason ? { reason: p.reason } : !Number.isFinite(p.projected) ? { reason: 'no_rate' } : {}) };
 }
 // Shared gate (bin/subscription-quota.mjs --gate): ok | slow | hold.
+export const gateWord = level => level >= 2 ? 'hold' : level === 1 ? 'slow' : 'ok';
 export function gateLevel(quota, provider = 'anthropic', now = Date.now(), burn = windowBurn) {
-  const { level } = brakeLevel(quota, provider, now, burn);
-  return level >= 2 ? 'hold' : level === 1 ? 'slow' : 'ok';
+  return gateWord(brakeLevel(quota, provider, now, burn).level);
 }
 // dec10 (a3 H3): at brake level >= 1 a NEW builder-family child is routed one tier down within its
 // provider: senior-builder -> the builder role's model, builder -> the quick-builder role's model,
@@ -237,6 +238,7 @@ export function sampleQuota(quota, now = Date.now()) {
 
 export function installQuotaSampler(ctx, { read, intervalMs = QUOTA_SAMPLE_MS, setTimer = setInterval, clearTimer = clearInterval, now = Date.now, onSample = () => {}, log = logQuotaSample } = {}) {
   if (typeof read !== 'function') return { stop() {}, sample: async () => undefined };
+  enableBurnPersistence();
   let busy = false, providers = ['openai'];
   const sample = async () => {
     if (busy) return undefined;

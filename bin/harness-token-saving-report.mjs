@@ -30,7 +30,7 @@ const label = v => (typeof v === 'string' && /^[a-z0-9_.-]{1,48}$/i.test(v) ? v 
 const bump = (o, k, n = 1) => { o[k] = (o[k] ?? 0) + n; };
 function emptyDay() {
   return {
-    masking: { batches: 0, results: 0, charsRemoved: 0, estTokensRemoved: 0, sessions: 0, stopped: {}, prunes: 0, prunedSessions: 0, prunedOriginals: 0, prunedBytes: 0, errors: 0 },
+    masking: { batches: 0, results: 0, charsRemoved: 0, estTokensRemoved: 0, adopted: 0, adoptFallback: 0, sessions: 0, stopped: {}, prunes: 0, prunedSessions: 0, prunedOriginals: 0, prunedBytes: 0, errors: 0 },
     parentTtl: { applied: 0, sessions: 0, unsupported: {}, breakerTrips: 0, fallbacks: 0 },
     auth: { recoveries: {} },
   };
@@ -48,6 +48,7 @@ export function summarizeTokenSaving(records) {
     switch (r.event) {
       case 'observation_mask_batch': {
         m.batches++; m.results += num(r.results);
+        m.adopted += num(r.adopted); m.adoptFallback += num(r.adoptFallback);
         // 0.3.0 events have only tokensCleared; chars are then estimated from it.
         const tokens = num(r.tokensRemoved ?? r.tokensCleared);
         m.estTokensRemoved += tokens; m.charsRemoved += Number.isFinite(r.charsRemoved) ? r.charsRemoved : tokens * 4;
@@ -77,7 +78,7 @@ export function formatTokenSaving(summary) {
     const stops = Object.entries(m.stopped).map(([k, v]) => `${k}=${v}`).join(',') || '-';
     const unsupported = Object.entries(p.unsupported).map(([k, v]) => `${k}=${v}`).join(',') || '-';
     const auth = Object.entries(d.auth.recoveries).map(([k, v]) => `${k}=${v}`).join(',') || '-';
-    lines.push(`${day}  masking: ${m.batches} batches, ${m.results} results, ~${m.estTokensRemoved} tokens (${m.charsRemoved} chars) removed, ${m.sessions} sessions; stops ${stops}; prunes ${m.prunes} (${m.prunedSessions} sessions, ${m.prunedBytes} bytes)${m.errors ? `; errors ${m.errors}` : ''}`);
+    lines.push(`${day}  masking: ${m.batches} batches, ${m.results} results, ~${m.estTokensRemoved} tokens (${m.charsRemoved} chars) removed, ${m.sessions} sessions; stops ${stops}; prunes ${m.prunes} (${m.prunedSessions} sessions, ${m.prunedBytes} bytes); originals adopted ${m.adopted}, fallback ${m.adoptFallback}${m.errors ? `; errors ${m.errors}` : ''}`);
     lines.push(`${' '.repeat(day.length)}  1h ttl:  applied ${p.applied} (${p.sessions} sessions); breaker trips ${p.breakerTrips}; fallbacks ${p.fallbacks}; unsupported ${unsupported}; auth recovery ${auth}`);
   }
   return lines.length ? lines.join('\n') : 'no token-saving events';

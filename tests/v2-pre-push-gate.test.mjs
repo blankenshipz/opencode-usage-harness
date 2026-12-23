@@ -64,6 +64,13 @@ test('installer refuses to overwrite a different existing hook', () => {
   assert.equal(fs.readFileSync(hook, 'utf8'), '#!/bin/sh\nexit 0\n');
 });
 
+test('installer works by relative path with CDPATH set', () => {
+  const { work } = setup();
+  const r = spawnSync('bash', ['scripts/install-git-hooks.sh', '--force', work], { cwd: root, env: { ...env, CDPATH: root }, encoding: 'utf8' });
+  assert.equal(r.status, 0, r.stderr);
+  assert.deepEqual(fs.readFileSync(path.join(work, '.git', 'hooks', 'pre-push')), fs.readFileSync(path.join(root, 'scripts', 'git-hooks', 'pre-push')));
+});
+
 test('a dirty working tree verdict matches the tree of a later commit of exactly those files', async () => {
   const { work, state } = setup();
   fs.writeFileSync(path.join(work, 'new.txt'), 'n\n');

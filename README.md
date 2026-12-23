@@ -412,10 +412,10 @@ ceiling or a promised percentage saving.
 | **Parent cancellation of own children** | A router or coordinator can call `task_dispatch_cancel {taskId, workKey|sessionID, reason}` to stop a child it dispatched itself (for example after the operator changes the rules). It interrupts the child and its active descendants, rejects their pending permission asks, records `cancelled` with reason, time and caller, and releases the child's ownership and writer leases so a new lane can be admitted. Other sessions' children are refused. See [task cancellation](docs/TASK-CANCELLATION.md). |
 | **Root progress reminders** | Managed root routers receive a concise progress reminder on an existing request after ten minutes without visible text during the current native execution. No timer creates work, changes models, interrupts a tool, or forces a handoff; unavailable timestamps remain unknown. |
 
-Compression only considers results from 4,096 characters up to 1 MiB and requires
+Compression only considers results from 2,048 characters (4,096 for projections that omit values) up to 1 MiB and requires
 at least 512 characters and 15% savings, including retrieval instructions. The
-private original store is bounded; once full, it evicts originals older than 7 days,
-and new results pass through when none are that old. These are character reductions, not measured subscription-token
+private original store is bounded (1024 records or 128 MiB); once full, it evicts the oldest
+originals, but never one less than an hour old, and new results pass through when nothing can go. These are character reductions, not measured subscription-token
 savings. Provider-hosted tools and background completion results are not covered
 by this local compression hook.
 
@@ -499,7 +499,7 @@ After 24 hours the 1h TTL is tried again. To retry sooner, delete `ttl-breaker.j
 
 Tool calls are never changed. Control records (`task_*`, `check_*`, `large_file_*`, `review_verdict` and others) and error, image and media results stay verbatim.
 
-Each original is saved first, in the same chunked format, under `<state>/tool-output-store/masked/`. A result that already points at a compression original reuses that original. A result whose original cannot be saved is not masked.
+Each original is saved first, in the same chunked format, under `<state>/tool-output-store/masked/`. If the result was already compressed, the verified original is copied from its compression record, so the placeholder leads to the full original and stays valid when that record is evicted. The record must match the result text exactly (`projected_chars`, and `projected_digest` when present). If it does not, or if it is gone, fails its digest check, or involves a symlink, FIFO or oversize file, the text being replaced is saved instead. A result whose original cannot be saved is not masked.
 
 A batch is applied only when it frees at least `minBatchTokens`. The masked set is persisted per session in `<state>/observation-masking/` and re-applied byte-identically on every later request, so the cached prefix changes only once per batch. `cache-drift` records the batch as an expected `masking_boundary` reset. Native agents are not masked.
 
@@ -508,12 +508,12 @@ A batch is applied only when it frees at least `minBatchTokens`. The masked set 
 - Simple observation masking matched LLM summarization's solve rate at about 52% lower cost ([JetBrains Research, arXiv 2508.21433](https://arxiv.org/abs/2508.21433)).
 - Clearing on every turn would break the cache each time ([write-up](https://abhimanyuaryan.github.io/ai-bytes/2026-04-11-why-i-dont-like-opencode)), which is why masking works in large batches.
 
-**Telemetry (0.3.1):** each batch logs `observation_mask_batch` with `session`, `agent`, `results` (results masked), `charsRemoved`, `tokensRemoved` (estimated at 4 chars per token; `tokensCleared` is the same value under its 0.3.0 name), `tokensBefore` (the context size that triggered it), `tokenBasis` (`observed_usage` or `calibrated_estimate`), `estimatedTokens` (the raw chars/4 estimate) and the thresholds in effect (`triggerTokens` is the effective trigger, `configuredTriggerTokens` the configured one, `minBatchTokens`, `keepRecentTurns`). When masking stops for a session it logs `observation_mask_stopped` once per session: `reason: "id_cap"` means the session has 5000 masked results, and `reason: "store_cap"` means the store reached 256 MiB.
+**Telemetry (0.3.1):** each batch logs `observation_mask_batch` with `session`, `agent`, `results` (results masked), `charsRemoved`, `tokensRemoved` (estimated at 4 chars per token; `tokensCleared` is the same value under its 0.3.0 name), `tokensBefore` (the context size that triggered it), `tokenBasis` (`observed_usage` or `calibrated_estimate`), `estimatedTokens` (the raw chars/4 estimate) and the thresholds in effect (`triggerTokens` is the effective trigger, `configuredTriggerTokens` the configured one, `minBatchTokens`, `keepRecentTurns`). For results that were already compressed it also logs `adopted` (originals copied from the compression record), `adoptedChars` (their total length), `adoptedForeignSession` (adopted from a record of another session, for example after a fork), `adoptFallback` (the replaced text was saved instead) and `adoptFallbackReasons` (counts by `missing`, `unsafe`, `metadata`, `length`, `projection` or `digest`). `harness-token-saving-report.mjs` sums `adopted` and `adoptFallback` per day. When masking stops for a session it logs `observation_mask_stopped` once per session: `reason: "id_cap"` means the session has 5000 masked results, and `reason: "store_cap"` means the store reached 256 MiB.
 
 **Pruning (0.3.1):** whole sessions are evicted, meaning the state file plus all of the session's originals, so a placeholder in a live context never loses its original. Pruning runs at startup, at most every 6 hours, and early (at most once per 10 minutes) when the store is full. It evicts:
 - sessions idle for more than 7 days (the state file mtime is refreshed while a session is in use);
 - originals with no session state that are older than 7 days;
-- abandoned `.pending-*` directories;
+- `.pending-*` directories and mask-state `*.tmp` files left by a crash, once they are over an hour old;
 - when the store is above 75% of the cap, the least recently active sessions that have been idle for at least 6 hours, until the store is below 50%.
 
 Each prune that removes anything logs `observation_mask_pruned` (`sessions`, `originals`, `freedBytes`, `remainingBytes`, `reasons`). A session evicted while it is idle gets its results back unmasked if it resumes, and may be masked again later.
@@ -525,7 +525,7 @@ Each prune that removes anything logs `observation_mask_pruned` (`sessions`, `or
 
 `harness-daily-rollup.mjs` includes the same day summary under `tokenSaving`. `tokensRemoved` is the size of the context removed from each later request in that session until compaction, not a one-off saving. The per-request saving is roughly `tokensRemoved × remaining turns`, minus the one cache rewrite per batch.
 
-**Risk:** A model may redo work it can no longer see. Watch re-reads and `native_original_retrievals`. Reading an original uses ordinary native read permissions: the store is outside the workspace, so the read may ask for permission.
+**Risk:** A model may redo work it can no longer see. Watch re-reads and `masked_original_retrievals`. Reading an original uses ordinary native read permissions: the store is outside the workspace, so the read may ask for permission.
 
 **Configure:** `observationMasking.*`. Turn it off with `HARNESS_OBSERVATION_MASKING=off`.
 
