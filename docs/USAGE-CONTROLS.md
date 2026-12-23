@@ -48,13 +48,15 @@ and saving. Samples are not tied to an account. If the first reading after a res
 more than 2 points plus 5 points per hour of downtime above the last saved sample, the
 restored samples are dropped and the check needs 30 minutes of new ones; the
 projection and the 90% hold still apply meanwhile. `--gate` never saves samples, so
-while the runtime is stopped it repeats this comparison on every run. After a discard it
-has no 3-hour burn check until the runtime is back and has saved 30 minutes of new
-samples; the week average, the 12-hour floor and the 90% hold still apply. A switch to
-another account of the same provider can still mix both accounts for up to 3 hours if its
-weekly reset falls within an hour of the old one and its usage is within that bound, or
-if it happens without a restart. To clear the samples, stop the runtime, delete the file
-and start it again.
+while the runtime is stopped it repeats this comparison on every run. The gate
+uses the 3-hour burn only in the first 12 hours of a weekly window, and only when the
+provider reports no burn rate. After a discard in that period it uses the 12-hour floor
+until the runtime is back and has saved 30 minutes of new samples. Later in the week it
+uses the week average, so a discard does not affect it. The 90% hold always applies. A
+switch to another account of the same provider can still mix both accounts for up to 3
+hours if its weekly reset falls within an hour of the old one and its usage is within
+that bound, or if it happens without a restart. To clear the samples, stop the runtime,
+delete the file and start it again.
 
 ## Background completion and review
 
@@ -220,9 +222,9 @@ and continuing an existing child still requires its stored agent and parent.
 
 ## Shared quota gate
 
-`node <harness>/bin/subscription-quota.mjs --gate` prints exactly `ok`, `slow` or `hold` from the cached Claude quota snapshot (no network call) and always exits 0. `slow` = weekly usage projected over 100% at reset; `hold` = used at least 90%, or projected over 115% once at least 35% is used (0.4.12: before that, a busy first day projected from the 12-hour floor held new builders for days; it is now `slow`). A missing or stale snapshot fails open (`ok`) with a note on stderr. External launchers such as `cc` should call it before starting work. Each quota sample's projection, level and decision is logged to `state/telemetry/quota-throttle.jsonl`, at most one row per provider and minute. In the first 12 hours of a weekly window the projection uses the used percent averaged over at least 12 hours, so the gauge and the brake work right after a reset; a snapshot from before the reset is read as the fresh window (`reason: window_expired`).
+`node <harness>/bin/subscription-quota.mjs --gate` prints exactly `ok`, `slow` or `hold` from the cached Claude quota snapshot (no network call) and always exits 0. `slow` = weekly usage projected over 100% at reset; `hold` = used at least 90%, or projected over 115% once at least 35% is used (0.4.12: before that, a busy first day projected from the 12-hour floor held new builders for days; it is now `slow`). A missing or stale snapshot fails open (`ok`) with a note on stderr. External launchers such as `cc` should call it before starting work. Each quota sample's projection, level and decision is logged to `state/telemetry/quota-throttle.jsonl`, at most one row per provider and minute. In the first 12 hours of a weekly window the projection uses the used percent averaged over at least 12 hours, so the gauge and the brake work right after a reset; a quota sample from before the reset is logged as the fresh window (`reason: window_expired`, rate source `fresh_window`). Those two values appear only in this telemetry: for such a snapshot the gate prints `ok`, and `--why` gives `ok (reason no_window)`, because the cache reader clears a reset that has passed.
 
-Add `--why` to see what the answer rests on. It prints one line on stderr, for example `quota gate: slow (used 42%, projected 108.3% at reset 2026-12-28T09:00:00.000Z, rate source trailing_burn)`; stdout and the exit code stay the same. The rate source is `provider` (reported burn rate), `week_average`, `trailing_burn` (last 3 hours, only in the first 12 hours of a window), `fresh_window_floor` (the 12-hour floor) or `fresh_window` (the snapshot predates the reset). Without a weekly window the line gives only the reason (`no_window`).
+Add `--why` to see what the answer rests on. It prints one line on stderr, for example `quota gate: slow (used 42%, projected 108.3% at reset 2026-12-28T09:00:00.000Z, rate source trailing_burn)`; stdout and the exit code stay the same. The rate source is `provider` (reported burn rate), `week_average`, `trailing_burn` (last 3 hours, only in the first 12 hours of a window) or `fresh_window_floor` (the 12-hour floor). Without a usable weekly window, including when the snapshot predates the reset, the line gives only the reason (`no_window`).
 
 **Brake levels inside the harness (0.4.12).** Level 1 (`slow`) caps new builder children to one active per root and routes each new `senior-builder`, `builder-high` or `builder` child one tier down within its provider: senior-builder and builder-high to the `builder` role's model, builder to the `quick-builder` role's model (not for `risk: high` or `complexity: complex`). Since 0.4.13 the lower tier must also pass the availability checks the dispatcher applies to its own route: with routing policy v1 enabled, a scoped quota for that model that is exhausted (within the reserve), locked, past its reset or ambiguous skips the demotion, and so does a strict task fit (complex or high-risk work with supported preferred candidates) that the lower tier is not one of; the child then keeps its configured tier. Level 2 (`hold`) refuses new builder children unless `routing.priority` is `user`. Running and continued children keep their model; explicit models, overrides, required independent reviews and compaction are never demoted. The router sees a `Dispatch note: weekly quota brake level N ...` line in the handoff result (`metadata.dispatchNotes`). `HARNESS_THROTTLE_DEMOTION=off` turns demotion off; `HARNESS_BUDGET_BRAKE=off` turns off the brake and demotion.
 

@@ -28,9 +28,9 @@ function cached(used, { verified = Date.now() - 45_000, resets, change } = {}) {
   if (resets !== undefined) value.seven_day.resets_at = value.limits[0].resets_at = new Date(resets).toISOString();
   return [[`${key('a')}.json`, { version: 1, provider: 'anthropic', verified_at: verified, snapshot: { ...value, ...change } }]];
 }
-function runGate(state, args = [], stdio = 'pipe') {
+function runGate(state, args = [], stdio = 'pipe', nodeArgs = []) {
   const env = { PATH: process.env.PATH, HOME: state, HARNESS_STATE_DIR: state };
-  const { status, stdout, stderr } = spawnSync(process.execPath, [path.join(root, 'bin/subscription-quota.mjs'), '--gate', ...args], { env, encoding: 'utf8', stdio });
+  const { status, stdout, stderr } = spawnSync(process.execPath, [...nodeArgs, path.join(root, 'bin/subscription-quota.mjs'), '--gate', ...args], { env, encoding: 'utf8', stdio });
   assert.equal(status, 0);
   return { stdout, stderr };
 }
@@ -119,4 +119,10 @@ test('--gate --why keeps its answer when stderr cannot be written', { skip: !fs.
   const full = fs.openSync('/dev/full', 'w');
   try { assert.equal(runGate(fixture(cached(95)).state, ['--why'], ['ignore', 'pipe', full]).stdout, 'hold\n'); }
   finally { fs.closeSync(full); }
+});
+
+// Writing to /dev/full does not throw, so a preload makes the real CLI's stderr throw.
+test('--gate --why keeps its answer when writing to stderr throws', () => {
+  const preload = 'data:text/javascript,process.stderr.write=()=>{throw new Error("stderr failed")}';
+  assert.equal(runGate(fixture(cached(95)).state, ['--why'], 'pipe', ['--import', preload]).stdout, 'hold\n');
 });

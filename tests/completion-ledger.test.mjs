@@ -3,6 +3,7 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import { mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { spawn, spawnSync } from 'node:child_process';
+import { EventEmitter } from 'node:events';
 import os from 'node:os';
 import path from 'node:path';
 import { recordCompletion, runPython, deduplicateCompletionRecords, readCompletionLedger } from '../plugins/v2/completion-ledger.mjs';
@@ -21,7 +22,7 @@ test('completion ledger deduplicates concurrent writers and retries after a fail
     assert.equal(await recordCompletion({ database, value: row('session-b', 'message-a'), timeout }), true, 'message ids are scoped to session');
     await assert.rejects(recordCompletion({ database, value: row('session-c', 'message-c'), run: async () => { throw new Error('private'); } }), /ledger write failed/);
     assert.equal(await recordCompletion({ database, value: row('session-c', 'message-c'), timeout }), true, 'failed transaction did not claim identity');
-    assert.equal(readCompletionLedger({ database }).length, 3, 'the ledger retains every unique completion');
+    assert.equal(readCompletionLedger({ database, timeout }).length, 3, 'the ledger retains every unique completion');
   } finally { rmSync(directory, { recursive: true, force: true }); }
 });
 
@@ -56,11 +57,11 @@ for (const existing of [false, true]) test(`a writer waits for a locked ${existi
     const pending = recordCompletion({ database, value: row('waited', 'm'), timeout });
     await lock.release();
     assert.equal(await pending, true);
-    assert.deepEqual(readCompletionLedger({ database }).map(r => r.session_id), existing ? ['first', 'waited'] : ['waited'], 'the refused write left no row');
+    assert.deepEqual(readCompletionLedger({ database, timeout }).map(r => r.session_id), existing ? ['first', 'waited'] : ['waited'], 'the refused write left no row');
   } finally { await lock?.release(); rmSync(directory, { recursive: true, force: true }); }
 });
 
-test('the write budget always ends before the kill timer', async () => {
+test('the write budget ends before the kill timer, down to a 1 ms floor', async () => {
   const budgetFor = async timeout => {
     let budget;
     const launch = (_python, args) => { budget = Number(args[3]); throw new Error('not launched'); };
@@ -70,11 +71,55 @@ test('the write budget always ends before the kill timer', async () => {
   assert.equal(await budgetFor(undefined), 6, 'default 8 s');
   assert.equal(await budgetFor(8000), 6);
   assert.equal(await budgetFor(1500), 0.75);
+  assert.equal(await budgetFor('8000'), 6, 'numeric string');
+  assert.equal(await budgetFor('1500'), 0.75, 'numeric string');
   for (const timeout of [500, 20]) {
     const budget = await budgetFor(timeout);
     assert.ok(budget > 0 && budget < timeout / 1000, `${timeout} ms`);
   }
+  // At the floor the kill timer is 1 ms too, so the two are equal rather than ordered.
   for (const timeout of [0, -5, NaN, Infinity, 1]) assert.equal(await budgetFor(timeout), 0.001, `${timeout} ms: never below 1 ms`);
+});
+
+test('the kill timer uses the same normalized timeout as the budget', async t => {
+  let delay;
+  t.mock.method(globalThis, 'setTimeout', (_callback, ms) => { delay = ms; });
+  for (const [timeout, expected] of [['8000', 8000], [NaN, 1], [2 ** 40, 2 ** 31 - 1]]) {
+    delay = undefined;
+    const child = Object.assign(new EventEmitter(), { stdout: new EventEmitter(), stderr: new EventEmitter(),
+      stdin: Object.assign(new EventEmitter(), { end() {} }), kill() {} });
+    const pending = runPython({ python: 'python3', database: 'unused', input: '{}', timeout, launch: () => child });
+    child.emit('close', 0);
+    await pending;
+    assert.equal(delay, expected, `${typeof timeout} ${timeout}`);
+  }
+});
+
+test('a full default page of large rows is read back', () => {
+  const directory = mkdtempSync(path.join(os.tmpdir(), 'completion-large-'));
+  try {
+    const database = path.join(directory, 'completions.sqlite3');
+    const inserted = spawnSync('python3', ['-c', `
+import json, sqlite3, sys
+connection = sqlite3.connect(sys.argv[1])
+connection.execute('CREATE TABLE completions (session_id TEXT NOT NULL, message_id TEXT NOT NULL, record_json TEXT NOT NULL, PRIMARY KEY (session_id, message_id))')
+connection.executemany('INSERT INTO completions VALUES (?, ?, ?)', [('large', str(n), json.dumps({'session_id': 'large', 'message_id': str(n), 'padding': 'x' * 1100})) for n in range(1000)])
+connection.commit()
+connection.close()
+`, database], { encoding: 'utf8', timeout });
+    assert.equal(inserted.status, 0, inserted.stderr);
+    const records = readCompletionLedger({ database, timeout });
+    assert.ok(JSON.stringify(records).length > 1024 * 1024, 'the page is over 1 MiB');
+    assert.deepEqual(records.map(r => r.message_id), Array.from({ length: 1000 }, (_, n) => String(n)));
+  } finally { rmSync(directory, { recursive: true, force: true }); }
+});
+
+test('the ledger reader forwards its timeout, 8 s by default', () => {
+  const seen = [];
+  const fake = (_python, _args, options) => { seen.push(options.timeout); return { status: 0, stdout: '[]' }; };
+  assert.deepEqual(readCompletionLedger({ database: 'unused', spawn: fake }), []);
+  assert.deepEqual(readCompletionLedger({ database: 'unused', spawn: fake, timeout }), []);
+  assert.deepEqual(seen, [8000, timeout]);
 });
 
 test('historical completion reporting counts each session/message tuple once', () => {
@@ -92,7 +137,7 @@ test('report merges raw and paginated ledger rows once, totals valid tokens, and
     writeFileSync(raw, `${JSON.stringify(duplicate)}\ntruncated`);
     await recordCompletion({ database, value: { ...row('s1', 'm1'), tokens: { input: 5, output: 6, reasoning: 7, cache: { read: 8, write: 9 } } }, timeout });
     await Promise.all(Array.from({ length: 3 }, (_, index) => recordCompletion({ database, value: row('bulk', String(index)), timeout })));
-    assert.equal(readCompletionLedger({ database, pageSize: 2 }).length, 4, 'small pages exercise cursor pagination');
+    assert.equal(readCompletionLedger({ database, pageSize: 2, timeout }).length, 4, 'small pages exercise cursor pagination');
     const run = target => JSON.parse(spawnSync(process.execPath, ['bin/completion-telemetry-report.mjs', target, database], { cwd: path.resolve(import.meta.dirname, '..'), encoding: 'utf8' }).stdout);
     const report = run(raw);
     assert.equal(report.unique, 4);

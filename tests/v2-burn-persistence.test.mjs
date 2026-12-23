@@ -177,9 +177,13 @@ test('two processes saving the same file leave one valid file and no temporary f
   const store = new URL('../plugins/v2/burn-sample-store.mjs', import.meta.url).href;
   const markers = fs.mkdtempSync(path.join(os.tmpdir(), 'burn-writers-'));
   try {
-    const statuses = await Promise.all([['a', 'b'], ['b', 'a']].map(([key, peer]) => new Promise((resolve, reject) => {
+    // A failed spawn stops the other writer and resolves, so both are over before the markers are removed.
+    const children = [];
+    const statuses = await Promise.all([['a', 'b'], ['b', 'a']].map(([key, peer]) => new Promise(resolve => {
       const child = spawn(process.execPath, ['--input-type=module', '-e', code, store, file, key, peer, markers], { stdio: ['ignore', 'ignore', 'inherit'] });
-      child.once('error', reject); child.once('close', resolve);
+      children.push(child);
+      child.once('error', error => { for (const each of children) each.kill(); resolve(error.message); });
+      child.once('close', resolve);
     })));
     assert.deepEqual(statuses, [0, 0]);
   } finally { fs.rmSync(markers, { recursive: true, force: true }); }
