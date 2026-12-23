@@ -1266,6 +1266,7 @@ class Classifier {
     let workTree = this.gitVariable('GIT_WORK_TREE', call);
     let gitDir = this.gitVariable('GIT_DIR', call);
     let bare = false;
+    let assumed = false; // gitDir comes from --bare alone
     // `unset` fails for a readonly variable, so what discards work still asks.
     const stale = name => (call.assigns.has(name) || call.unset?.has(name) ? undefined : call.record.env.vars.get(name)?.value);
     const maybe = { workTree: stale('GIT_WORK_TREE'), gitDir: stale('GIT_DIR') };
@@ -1283,8 +1284,8 @@ class Classifier {
         else if (key) this.gitConfig(key, afterLead(setting, /^[^=]+=/) ?? Lit(''), call);
         else if (!isExact(setting)) this.ask('git -c has a setting it could not resolve', 'O1');
       } else if (option === '--work-tree') workTree = attached ?? args[i += 1] ?? Unknown();
-      else if (option === '--bare') { bare = true; gitDir ??= cwd; } // the current directory, unless GIT_DIR says otherwise
-      else if (option === '--git-dir') gitDir = attached ?? args[i += 1] ?? Unknown();
+      else if (option === '--bare') { bare = true; if (!gitDir) { gitDir = cwd; assumed = true; } } // the current directory, unless GIT_DIR says otherwise
+      else if (option === '--git-dir') { gitDir = attached ?? args[i += 1] ?? Unknown(); assumed = false; }
       else if (option === '--config-env' || option === '--exec-path') { if (attached || option === '--config-env') this.ask(`git ${option} changes what git runs`, 'O1'); if (!attached && option === '--config-env') i += 1; } else if (option === '--namespace' && !attached) i += 1;
     }
     const verb = args[i];
@@ -1301,11 +1302,12 @@ class Classifier {
         // git hands --work-tree and --git-dir on to the alias in the environment.
         const assigns = new Map(call.assigns);
         if (workTree) assigns.set('GIT_WORK_TREE', workTree);
-        if (gitDir) assigns.set('GIT_DIR', gitDir);
+        // --bare does not replace a GIT_DIR that `unset` may have left.
+        if (gitDir) assigns.set('GIT_DIR', assumed && maybe.gitDir ? Unknown() : gitDir);
         this.gitAlias(body, args.slice(i + 1), { ...inRepo, assigns });
       }
       // git ignores an alias with the name of a built-in command.
-      if (body === undefined || GIT_VERBS.has(name) || GIT_JUDGED.has(name)) this.gitVerb(name, args.slice(i + 1), inRepo, { workTree, gitDir, bare, maybe });
+      if (body === undefined || GIT_VERBS.has(name) || GIT_JUDGED.has(name)) this.gitVerb(name, args.slice(i + 1), inRepo, { workTree, gitDir, bare, assumed, maybe });
     }
   }
   gitVerb(verb, args, call, where) {
@@ -1500,12 +1502,13 @@ class Classifier {
     const real = target => resolvePhysical(target, { links: this.links });
     const [from, top] = [real(cwd), real(toplevel)];
     if (from === top) return false;
-    if (!isExact(ceilings) && !knownValues(ceilings).length) return true;
+    // One that is not fully known may be such a directory.
+    if (!isExact(ceilings)) return true;
     return knownValues(ceilings).flatMap(text => text.split(':')).filter(text => text.startsWith('/')).map(real).some(dir => strictlyInside(dir, from) && contains(top, dir));
   }
   /**
    * `GIT_WORK_TREE=. git -C docs diff -- ops`: with another work tree than its own, git takes the tracked files for deleted
-   * and prints them. The operands name them from the top of that work tree.
+   * and prints them. The operands name them from the top of that work tree, and are relative to it when `cwd` is outside it.
    */
   misplaced(parsed, call, { workTree, gitDir }) {
     if (!workTree || gitDir || call.remote || call.container || !isExact(call.cwd) || !isExact(workTree)) return [];
@@ -1514,7 +1517,7 @@ class Classifier {
       if (!top) return [];
       const real = target => resolvePhysical(target, { links: this.links });
       return knownValues(workTree).map(text => real(joinPath(cwd, text))).filter(tree => tree !== real(top)).flatMap(tree => parsed.operands.flatMap(knownValues)
-        .map(text => real(joinPath(cwd, text))).filter(target => contains(tree, target)).map(target => Lit(path.posix.join(top, path.posix.relative(tree, target)))));
+        .map(text => real(joinPath(contains(tree, real(cwd)) ? cwd : tree, text))).filter(target => contains(tree, target)).map(target => Lit(path.posix.join(top, path.posix.relative(tree, target)))));
     });
   }
   /**
@@ -1534,11 +1537,13 @@ class Classifier {
     return !formats.has('check') && (formats.has('names') || (formats.size > 0 && !formats.has('patch')));
   }
   /** X2: destructive git must run in a repository inside the project. */
-  repository(call, { workTree, gitDir, maybe }, what) {
+  repository(call, { workTree, gitDir, assumed, maybe }, what) {
     if (call.container || call.remote) return;
+    // --bare takes the current directory only when there is no GIT_DIR, so one that may be left is judged as well.
+    const left = assumed ? maybe.gitDir : null;
     const dirs = [];
-    for (const value of [workTree ?? maybe.workTree, gitDir ?? maybe.gitDir, workTree ? null : call.cwd].filter(Boolean)) {
-      if (!isExact(value)) { this.ask(`${what} runs in a directory it could not resolve`, 'X2'); if (!value.placeholder) return; }
+    for (const value of [workTree ?? maybe.workTree, gitDir ?? maybe.gitDir, workTree ? null : call.cwd, left].filter(Boolean)) {
+      if (!isExact(value)) { this.ask(`${what} runs in a directory it could not resolve`, 'X2'); if (!value.placeholder && value !== left) return; }
       dirs.push(...knownValues(value).flatMap(text => this.paths(text, call)));
     }
     for (const dir of dirs) {

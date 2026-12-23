@@ -886,6 +886,35 @@ test('W11: git diff and the repository git finds', () => {
   expect('ALLOW', 'alone/bare.git', ['git --work-tree=.. diff ../ops ../docs']);
 });
 
+test('W11 review M1: --bare does not replace a GIT_DIR that unset may have left', () => {
+  const { base, repo, expect } = gitCases('w11-review-bare');
+  const left = 'readonly GIT_DIR=/home/box/other-proj/.git; export GIT_DIR; unset GIT_DIR; ';
+  const verbs = ['reset --hard', 'checkout -f', 'checkout -- .', 'clean -fdx'];
+  expect('ASK', 'repo', [...verbs.flatMap(verb => [`${left}git --bare --work-tree=. ${verb}`, `${left}git --work-tree=. --bare ${verb}`, `${left}git --work-tree=. ${verb}`]),
+    `${left}git -c alias.x='reset --hard' --bare --work-tree=. x`]);
+  // Another reason to deny still counts.
+  expect('DENY', 'repo', [`${left}git --bare --work-tree=/home/box/other-proj reset --hard`, `${left}cd /home/box/other-proj; git --bare reset --hard`, 'export GIT_DIR=/home/box/other-proj/.git; git --bare --work-tree=. reset --hard']);
+  // The repository is known: --git-dir, GIT_DIR for this command, or no GIT_DIR at all.
+  expect('ALLOW', 'repo', verbs.flatMap(verb => [`git --bare --work-tree=. ${verb}`, `${left}git --bare --git-dir=${repo}/.git --work-tree=. ${verb}`, `${left}git --git-dir=${repo}/.git --bare --work-tree=. ${verb}`,
+    `${left}GIT_DIR=${repo}/.git git --bare --work-tree=${base}/repo ${verb}`, `${left}env -u GIT_DIR git --bare --work-tree=. ${verb}`]));
+});
+
+test('W11 review L1: outside the work tree, git diff takes operands from its top', () => {
+  const { repo, expect } = gitCases('w11-review-tree');
+  expect('DENY', 'repo', ['git --work-tree=docs diff -- ops', 'GIT_WORK_TREE=docs git diff -- ops', 'GIT_WORK_TREE=../docs git -C dest diff -- ops', `git --work-tree=docs diff -- ${repo}/docs/ops`,
+    // Inside it, they are relative to the current directory.
+    'GIT_WORK_TREE=. git -C docs diff -- ops', 'cd docs; git --work-tree=. diff -- ops']);
+  expect('ALLOW', 'repo', ['git --work-tree=docs diff -- docs', 'git --work-tree=docs diff -- docs/ops', 'git --work-tree=docs diff --stat -- ops', 'git --work-tree=. diff -- ops', 'cd docs; git --work-tree=.. diff -- ../ops']);
+});
+
+test('W11 review L2: a GIT_CEILING_DIRECTORIES that is not fully known may hide the repository', () => {
+  const { repo, expect } = gitCases('w11-review-ceiling');
+  const partly = `c=/nope; [ -d docs ] && c=$(echo ${repo}); `;
+  expect('DENY', 'repo', [`${partly}cd docs; GIT_CEILING_DIRECTORIES=$c git diff ../ops .`, 'cd docs; GIT_CEILING_DIRECTORIES=/nope:$x git diff ../ops .', 'cd docs; GIT_CEILING_DIRECTORIES=$x git diff ../ops .']);
+  // It does not hide a repository whose top is the current directory.
+  expect('ALLOW', 'repo', [`${partly}GIT_CEILING_DIRECTORIES=$c git diff ops docs`, 'c=/nope; [ -d docs ] && c=/none; cd docs; GIT_CEILING_DIRECTORIES=$c git diff ../ops .', `${partly}cd docs; GIT_CEILING_DIRECTORIES=$c git diff ../dest .`]);
+});
+
 test('W10 review L1: many rsync includes with many sources stay within the time budget', () => {
   // This took 2.4 s and 1 GB; the budget is 250 ms, with room for a busy machine.
   const command = `rsync -a ${Array.from({ length: 1300 }, (_, i) => `--include='${i}/***'`).join(' ')} --exclude='*' ${'./ '.repeat(6000)}/tmp/x/`;
