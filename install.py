@@ -1404,24 +1404,37 @@ def run_configure(context: DeployContext, release: Path, runner) -> int:
     return code
 
 
-def configure_preflight(context: DeployContext, release: Path, runner) -> tuple[bool, str]:
+def printable_line(line: str) -> str:
+    """One line of a child's output without colour sequences or control characters, whitespace collapsed."""
+    line = re.sub(r"\x1b\[[0-?]*[ -/]*[@-~]", "", line)
+    return " ".join("".join(ch if ch.isprintable() else " " for ch in line).split())
+
+
+def configure_preflight(context: DeployContext, release: Path, runner, skip: bool = False,
+                        execute: bool = True) -> tuple[bool, str]:
     """(ok, message).  Runs the target release's `configure.py --check`, which validates models, routing policy,
     persisted choices and the Claude auth plugin and writes nothing, so a configuration that run_configure would
-    reject is found before the switch.  A release whose configure.py has no --check is not checked."""
+    reject is found before the switch.  A release whose configure.py has no --check is not checked, nor is any
+    with `skip` (--skip-configure-check).  `execute=False` never runs the release's code."""
+    if skip:
+        return True, "configuration not checked (--skip-configure-check)"
     script = release / "configure.py"
     try:
-        supported = "'--check'" in script.read_text(encoding="utf-8")
+        supported = re.search(r"""['"]--check['"]""", script.read_text(encoding="utf-8")) is not None
     except (OSError, ValueError):
         supported = False  # run_configure reports it
     if not supported:
         return True, "configuration not checked: configure.py of %s has no --check" % release.name
+    if not execute:
+        return True, ("configuration not checked: --dry-run with --skip-validate does not run an unverified release's "
+                      "configure.py")
     # default_runner returns stdout only and argparse reports on stderr.  -B: no bytecode in a release.
     code, out = runner(context.wrapped(["sh", "-c", 'exec "$@" 2>&1', "configure-check", "python3", "-B", str(script),
                                         "--models", str(context.models), "--state-dir", str(context.state_dir),
                                         "--replace", "--check"]), cwd=str(context.root), timeout=180)
     if code == 0:
         return True, "configuration checked (configure.py --check of %s)" % release.name
-    lines = [line.strip() for line in out.splitlines() if line.strip()]
+    lines = [line for line in map(printable_line, out.splitlines()) if line]
     reason = lines[-1][:1000].removesuffix("; nothing was changed").rstrip(".") if lines else "no output"
     return False, "deploy refused: configure.py would fail (exit %d): %s. Nothing was changed." % (code, reason)
 
@@ -1828,7 +1841,10 @@ def deploy(prefix: Path, args, probe=None, runner=default_runner, sleep=time.sle
         return DEPLOY_PREFLIGHT_EXIT
     if not model_preflight(context, runner, sleep=sleep, warn_only=bool(getattr(args, "allow_missing_models", False))):
         return DEPLOY_PREFLIGHT_EXIT
-    configure_ok, configure_message = configure_preflight(context, release, runner)
+    # A real --skip-validate deploy runs this configure.py after the switch anyway; a dry run must not.
+    configure_ok, configure_message = configure_preflight(
+        context, release, runner, skip=bool(getattr(args, "skip_configure_check", False)),
+        execute=not (args.dry_run and args.skip_validate))
     if not configure_ok:
         print(configure_message, file=sys.stderr)
         return DEPLOY_PREFLIGHT_EXIT
@@ -2194,6 +2210,9 @@ def add_deploy_options(command: argparse.ArgumentParser) -> None:
     command.add_argument("--allow-missing-models", action="store_true",
                          help="only warn when the running service's /api/model lacks a tier of models.json (deploy default: "
                               "refuse with exit %d; rollback always only warns)" % DEPLOY_PREFLIGHT_EXIT)
+    command.add_argument("--skip-configure-check", action="store_true",
+                         help="do not run the target release's configure.py --check before the switch; a configuration it "
+                              "rejects then fails after the switch, which is restored (exit 5)")
     command.add_argument("--wait", type=float, default=0, metavar="SECONDS", help="poll until idle for up to SECONDS")
     command.add_argument("--restart", action="store_true", help="stop gateway, restart opencode service, start gateway")
     command.add_argument("--dry-run", action="store_true", help="print the plan only")

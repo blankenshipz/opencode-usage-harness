@@ -102,7 +102,9 @@ class DeploySafetyTests(unittest.TestCase):
         for function, kw in ((None, {}), (None, {"dry_run": True}), (INSTALL.rollback, {}), (INSTALL.rollback, {"dry_run": True})):
             with self.subTest(function=function, **kw):
                 runner = self.runner(check_reply=reply)
-                code, out, err = self.deploy(runner, function, restart=True, **kw)
+                # A dry run checks a verified release only; these fixtures have no manifest.
+                with mock.patch.object(INSTALL, "validate_release"):
+                    code, out, err = self.deploy(runner, function, restart=True, skip_validate=not kw, **kw)
                 self.assertEqual(code, INSTALL.DEPLOY_PREFLIGHT_EXIT)
                 self.assertIn("deploy refused: configure.py would fail (exit 2): configure.py: error: bad tier. "
                               "Nothing was changed.", err)
@@ -137,6 +139,56 @@ class DeploySafetyTests(unittest.TestCase):
         self.assertEqual(code, 0, err)
         self.assertIn("configuration not checked: configure.py of 0.4.0 has no --check", out)
         self.assertEqual(self.links(), ("0.4.0", "0.3.9"))
+
+    def test_skip_configure_check_deploys_and_rolls_back_without_the_check(self):
+        self.supports_check("0.4.0", "0.3.8")
+        for function, target in ((INSTALL.rollback, "0.3.8"), (None, "0.4.0")):
+            with self.subTest(target=target):
+                runner = self.runner(check_reply=(2, "bad tier"))
+                code, out, err = self.deploy(runner, function, skip_configure_check=True)
+                self.assertEqual(code, 0, err)
+                self.assertIn("preflight: configuration not checked (--skip-configure-check)", out)
+                self.assertEqual([call[-1] for call in runner.calls if "configure.py" in " ".join(call)], ["--replace"])
+                self.assertEqual(self.links()[0], target)
+
+    def test_skip_configure_check_failure_after_the_switch_is_restored(self):
+        self.supports_check("0.4.0")
+        code, out, err = self.deploy(self.runner(configure_code=2), skip_configure_check=True)
+        self.assertEqual(code, 5, err)
+        self.assert_pre_deploy_state()
+
+    def test_skip_configure_check_is_an_option_of_deploy_and_rollback(self):
+        for command in (["deploy", "0.4.0"], ["rollback"]):
+            with self.subTest(command=command):
+                self.assertFalse(INSTALL.parser().parse_args(command).skip_configure_check)
+                self.assertTrue(INSTALL.parser().parse_args([*command, "--skip-configure-check"]).skip_configure_check)
+
+    def test_dry_run_with_skip_validate_does_not_run_the_release(self):
+        self.supports_check("0.4.0", "0.3.8")
+        for function in (None, INSTALL.rollback):
+            with self.subTest(function=function):
+                runner = self.runner(check_reply=(2, "bad tier"))
+                code, out, err = self.deploy(runner, function, dry_run=True, skip_validate=True)
+                self.assertEqual(code, 0, err)
+                self.assertIn("0. preflight: configuration not checked: --dry-run with --skip-validate does not run an "
+                              "unverified release's configure.py", out)
+                self.assertFalse([call for call in runner.calls if "configure.py" in " ".join(call)])
+                self.assert_pre_deploy_state()
+
+    def test_configure_check_is_found_with_double_quotes(self):
+        (self.prefix / "releases/0.4.0/configure.py").write_text('p.add_argument("--check")\n')
+        code, out, err = self.deploy(self.runner(check_reply=(2, "bad tier")))
+        self.assertEqual(code, INSTALL.DEPLOY_PREFLIGHT_EXIT)
+        self.assertIn("(exit 2): bad tier.", err)
+
+    def test_configure_check_reason_has_no_control_characters(self):
+        self.supports_check("0.4.0")
+        for reply in ("\x1b[31mbad\x07 models\r\n", "first\nbad\tmodels\n\x1b[0m\n\x07\n"):
+            with self.subTest(reply=reply):
+                code, out, err = self.deploy(self.runner(check_reply=(2, reply)))
+                self.assertEqual(code, INSTALL.DEPLOY_PREFLIGHT_EXIT)
+                self.assertIn("deploy refused: configure.py would fail (exit 2): bad models. Nothing was changed.\n", err)
+                self.assertTrue(err.replace("\n", "").isprintable(), repr(err))
 
     def test_failed_second_pointer_switch_keeps_previous(self):
         real = INSTALL.atomic_link

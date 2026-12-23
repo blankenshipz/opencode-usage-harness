@@ -115,6 +115,11 @@ harness-manage deploy 0.4.0 --dry-run --restart     # verify, print the plan, ch
    release whose `configure.py` has no `--check` is not checked, and the output says so.
    To run it by hand: `python3 -B <prefix>/releases/<release>/configure.py --models <models>
    --state-dir <state> --replace --check` (exit 0 valid, 2 not).
+   `--skip-configure-check` (`deploy` and `rollback`) skips this check, for when it refuses
+   a configuration you know the release accepts. If `configure.py` then fails in step 4, the
+   switch is restored (exit 5). `--dry-run --skip-validate` does not run the check either,
+   because the release's `configure.py` has not been verified; the output says so. A real
+   `--skip-validate` deploy still runs it.
 
 1. Idle check: no pending permission asks (`opencode api GET /api/permission/request`
    per project, JSON parsed; since 0.4.5 only after `opencode service status`
