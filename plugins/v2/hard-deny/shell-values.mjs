@@ -132,13 +132,13 @@ export function isSecretName(name) {
 // Copy-on-write: clone() is cheap, and every command record keeps a snapshot.
 export class Env {
   constructor(opts = {}) {
-    this.vars = new Map();       // name -> { value, items, array, nameref, opaque, readonly, unset }
+    this.vars = new Map(opts.vars);  // name -> { value, items, array, nameref, opaque, readonly, unset }
     this.shared = false;
     this.functions = new Map();  // name -> [body]
     this.aliases = new Map();
-    this.options = new Set();    // set -o / shopt names that are on ('?' = an unknown option changed)
+    this.options = new Set(opts.options);  // set -o / shopt names that are on ('?' = an unknown option changed)
     this.traps = new Map();      // signal -> [handler value]
-    this.cwd = Lit(opts.cwd ?? '/');
+    this.cwd = opts.cwdValue ?? Lit(opts.cwd ?? '/');
     this.dirs = [];              // pushd stack below the current directory; null = unknown
     this.branch = null;          // branch name set by an earlier git command of this script
   }
@@ -181,7 +181,7 @@ class Evaluator {
     this.called = new Set();
     this.defined = new Map();
     this.context = NO_CONTEXT;
-    this.stdin = { kind: 'stdin', secret: false };
+    this.stdin = opts.stdin ?? { kind: 'stdin', secret: false };
     this.frame = { exits: [], returns: null, loops: [], locals: null };
     this.callDepth = 0;
     this.callStack = [];
@@ -306,7 +306,9 @@ class Evaluator {
     if (a.vars !== b.vars) {
       this.tick(1 + (a.vars.size + b.vars.size >> 3));
       for (const name of new Set([...a.vars.keys(), ...b.vars.keys()])) {
-        const [left, right] = [a, b].map(env => env.vars.get(name) ?? scalar(this.inherited(env, name)));
+        let [left, right] = [a, b].map(env => env.vars.get(name) ?? scalar(this.inherited(env, name)));
+        // A reference on one path only: keep what it can read (and its taint), and stay open.
+        if (left.nameref !== right.nameref) [left, right] = [a, b].map(env => scalar(this.lookup(env, name), { opaque: true }));
         if (left !== right) out.setBinding(name, this.joinBindings(left, right));
       }
     }
@@ -787,6 +789,8 @@ class Evaluator {
       }, node));
     }
     if (pattern === null) return unknown();
+    // Trimming a literal suffix keeps the directory, so a `for f in *.txt` value keeps its origin.
+    if (op[0] === '%' && value.hint?.glob && !isExact(value) && !pattern.includes('/')) return atom({ ...value, suffix: undefined, trimmed: true });
     return atom(this.fold(value, op[0] === '#'
       ? text => (text.startsWith(pattern) ? text.slice(pattern.length) : text)
       : text => (text.endsWith(pattern) ? text.slice(0, text.length - pattern.length) : text), node));
@@ -1007,7 +1011,8 @@ class Evaluator {
   subshell(node, env, context) {
     const start = this.commands.length;
     const child = env.clone();
-    child.traps = new Map();
+    // DEBUG still fires for a simple command sent to the background or into a pipe.
+    child.traps = new Map([...child.traps].filter(([signal]) => signal === 'DEBUG'));
     const { returns, loops, locals } = this.frame;
     const exits = []; // `return` and `break` inherited from outside also end only the child
     const frame = { exits, returns: returns && exits, loops: loops.length ? [{ breaks: exits, continues: exits }] : [], locals: locals && new Map(locals) };
@@ -1246,6 +1251,8 @@ class Evaluator {
       return this.both(env);
     }
     const name = first.value;
+    if (name === 'true' || name === ':') return { ok: env, fail: null };
+    if (name === 'false') return { ok: null, fail: env };
     const handler = STATE_BUILTINS.has(name) ? BUILTINS[name] : name === 'git' ? BUILTINS.git : null;
     if (!handler) return this.both(env);
     return handler.call(this, rest.slice(1), env, { name, local, assigns, record }) ?? this.both(env);
@@ -1719,7 +1726,8 @@ export function readGitInfo(cwd) {
 
 /**
  * Evaluate a command string (or a parseShell() result).
- * opts: cwd, home, user, tmpdir, isSecretName(name), isSecretPath(text, absolute),
+ * opts: cwd (or cwdValue, an abstract value), vars/options/stdin (initial state of a child shell),
+ *       home, user, tmpdir, isSecretName(name), isSecretPath(text, absolute),
  *       gitInfo(cwd) -> { toplevel, branch }, disk (false: no file system access), limits, parse
  * Returns { commands, opaque, env, uncalledFunctions, truncated }.
  *   commands  in evaluation order; a loop body can be reported more than once. Each record:
