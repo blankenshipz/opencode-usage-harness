@@ -131,6 +131,7 @@ class DeploySafetyTests(unittest.TestCase):
         self.assertEqual(code, 0, err)
         self.assertIn("preflight: configuration checked", out)
         self.assertEqual([call[-1] for call in runner.calls if "configure.py" in " ".join(call)], ["--check", "--replace"])
+        self.assertEqual((self.prefix / ".install.lock").read_text(), "", "the holder line is cleared on release")
 
     def test_release_without_configure_check_is_skipped_with_a_note(self):
         (self.prefix / "releases/0.4.0/configure.py").write_text("# older release: check-receipts, no such option\n")

@@ -20,11 +20,12 @@
 - **Configuration check override.** `--skip-configure-check` skips the configuration check for `deploy` and `rollback`. A configuration that `configure.py` rejects then fails after the switch and is restored (exit 5).
 - **Dry run of an unverified release.** `--dry-run --skip-validate` does not run the release's `configure.py`, and says so.
 - **Configuration check detection and message.** `--check` support is detected with either quote style, and the refusal message is printed without control characters.
-- **Installer lock.** A `harness-manage` command that finds the prefix lock held prints the holder's PID and command and gives up after 300 seconds (`HARNESS_INSTALL_LOCK_WAIT`), instead of waiting silently without limit.
+- **Installer lock.** A `harness-manage` command that finds the prefix lock held prints the holder's PID and command and gives up after 300 seconds (`HARNESS_INSTALL_LOCK_WAIT`), instead of waiting silently without limit. The holder line is cleared on release.
 
 ### Tests
 
 - Burn persistence: an implausible jump after a restart, a plausible rise, the allowance growing with the downtime, and no jump rule without a restart. Also directory mode and leftover temporary files, equal-label windows across a restart, and two processes saving at once.
+- Installer lock: a second process really holds the lock, is named in the message, and the lock is taken once it exits.
 - `test_codex_quota.py` no longer depends on process start-up time: concurrent readers are released by a gate instead of a 0.2 s sleep, the lock timeout uses a fake clock, and RPC deadlines leave room for a slow interpreter start.
 
 ## 0.4.16 - 2026-12-22

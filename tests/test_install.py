@@ -195,7 +195,49 @@ class InstallerTests(unittest.TestCase):
             self.assertEqual((self.prefix / ".install.lock").read_text(), "%d %s\n" % (os.getpid(), command))
             self.assertEqual(err.getvalue(), "")
         self.assertEqual(self.invoke("install", "--source", str(self.source())).returncode, 0)
-        self.assertRegex((self.prefix / ".install.lock").read_text(), r"\A[0-9]+ install\n\Z")
+        self.assertEqual((self.prefix / ".install.lock").read_text(), "", "cleared on release")
+
+    def test_unlock_clears_the_holder_line_and_releases(self):
+        lock = INSTALL.lock_prefix(self.prefix, wait=0)
+        self.assertNotEqual((self.prefix / ".install.lock").read_text(), "")
+        INSTALL.unlock_prefix(lock)
+        self.assertTrue(lock.closed)
+        self.assertEqual((self.prefix / ".install.lock").read_text(), "")
+        lock = INSTALL.lock_prefix(self.prefix, wait=0)
+        with mock.patch.object(INSTALL.os, "ftruncate", side_effect=OSError("disk")):
+            INSTALL.unlock_prefix(lock)  # the line stays, the lock does not
+        INSTALL.unlock_prefix(INSTALL.lock_prefix(self.prefix, wait=0))
+
+    def test_lock_held_by_a_second_process_is_named_and_taken_when_it_exits(self):
+        self.prefix.mkdir()
+        child = subprocess.Popen([sys.executable, "-c", """if True:
+            import fcntl, os, sys
+            handle = open(sys.argv[1], "a+")
+            fcntl.flock(handle, fcntl.LOCK_EX)
+            handle.write("%d deploy 9.9.9\\n" % os.getpid())
+            handle.flush()
+            print("ready", flush=True)
+            sys.stdin.read()
+            """, str(self.prefix / ".install.lock")], stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True)
+        sleeps = []
+
+        def release_child(seconds):
+            sleeps.append(seconds)
+            child.stdin.close()
+            child.wait(timeout=60)
+        try:
+            self.assertEqual(child.stdout.readline(), "ready\n")
+            with contextlib.redirect_stderr(io.StringIO()) as err:
+                lock = INSTALL.lock_prefix(self.prefix, wait=30, sleep=release_child)
+            self.assertEqual((self.prefix / ".install.lock").read_text(), "%d install.py\n" % os.getpid())
+            INSTALL.unlock_prefix(lock)
+        finally:
+            child.kill()
+            child.wait()
+            child.stdin.close()
+            child.stdout.close()
+        self.assertEqual(len(sleeps), 1)
+        self.assertIn("(pid %d: deploy 9.9.9)" % child.pid, err.getvalue())
 
     def test_lock_released_while_waiting_is_taken(self):
         self.prefix.mkdir()

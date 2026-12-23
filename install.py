@@ -411,6 +411,15 @@ def lock_prefix(prefix: Path, wait: float | None = None, sleep=time.sleep, clock
     return handle
 
 
+def unlock_prefix(handle) -> None:
+    """Release the prefix lock.  The holder line is cleared while the lock is still held, so it can never erase
+    the next holder's; only a crash leaves one behind.  Closing releases the lock whatever failed before."""
+    with contextlib.suppress(OSError), handle:
+        with contextlib.suppress(OSError):
+            os.ftruncate(handle.fileno(), 0)
+        fcntl.flock(handle.fileno(), fcntl.LOCK_UN)
+
+
 def wrappers(prefix: Path, directory: str = "bin") -> None:
     bin_dir = prefix / directory
     if bin_dir.exists() and (bin_dir.is_symlink() or not bin_dir.is_dir()):
@@ -524,8 +533,7 @@ def install(prefix: Path, source: Path, stage_only: bool = False, vendor: dict[s
         atomic_link(prefix / "current", destination)
         return version
     finally:
-        fcntl.flock(lock.fileno(), fcntl.LOCK_UN)
-        lock.close()
+        unlock_prefix(lock)
 
 
 def activate(prefix: Path, version: str, provenance: Path) -> str:
@@ -571,8 +579,7 @@ def activate(prefix: Path, version: str, provenance: Path) -> str:
     except (OSError, ValueError, KeyError, TypeError, RuntimeError) as error:
         fail("staged activation rejected: " + str(error))
     finally:
-        fcntl.flock(lock.fileno(), fcntl.LOCK_UN)
-        lock.close()
+        unlock_prefix(lock)
 
 
 def status(prefix: Path, state: Path) -> dict[str, object]:
@@ -597,8 +604,7 @@ def swap_pointers(prefix: Path, validate: bool = True) -> str:
             raise
         return previous.name
     finally:
-        fcntl.flock(lock.fileno(), fcntl.LOCK_UN)
-        lock.close()
+        unlock_prefix(lock)
 
 
 # --- restart-safe deploy (parity 4.13) --------------------------------------
@@ -2001,8 +2007,7 @@ def deploy(prefix: Path, args, probe=None, runner=default_runner, sleep=time.sle
                         # A signal or Ctrl-C keeps its own exit (128+signal, 130).
                 raise
     finally:
-        fcntl.flock(lock.fileno(), fcntl.LOCK_UN)
-        lock.close()
+        unlock_prefix(lock)
     loaded, guard_problems = warm_and_verify(context, release, runner, sleep=sleep, clock=clock, check_status=not args.restart)
     if not context.projects:
         print("deploy: warm check skipped: no projects (--force); plugin loading was not verified", file=sys.stderr)

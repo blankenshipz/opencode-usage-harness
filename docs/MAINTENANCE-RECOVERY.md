@@ -285,8 +285,10 @@ permissions (step 0).
 command prints that process's PID and command, waits up to 300 seconds and then exits 1
 without changing a release, link or config. `HARNESS_INSTALL_LOCK_WAIT=SECONDS` changes
 the limit (`0` fails at once); the `scripts/*-live.sh` wrappers run in a clean
-environment and use the default. "pid unknown" means the holder is an older installer.
-Do not delete the file: the kernel releases the lock when its holder exits.
+environment and use the default. "pid unknown" means the holder is an older installer, or
+is just taking or releasing the lock. The holder line is cleared on release; one left by a
+crash is harmless. Do not delete the file: the kernel releases the lock when its holder
+exits.
 
 ### Live rollback
 
