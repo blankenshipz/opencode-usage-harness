@@ -28,6 +28,13 @@ const ABANDONED_PENDING_AGE_MS = 60 * 60 * 1000;
 const MAX_PENDING_REMOVALS = 8;
 // A lock without a readable PID may be mid-write; treat it as abandoned after this.
 const UNREADABLE_LOCK_AGE_MS = 60 * 1000;
+// A lock that names a live PID but no process identity (written by 0.4.16, or without /proc)
+// may belong to a reused PID; no write takes this long.
+const LEGACY_LOCK_AGE_MS = 15 * 60 * 1000;
+const MAX_LOCK_BYTES = 128;
+// "<pid>" or "<pid> <identity>". Harness 0.4.16 cannot parse the second form and removes such
+// a lock once it is 60 seconds old. That is acceptable: a write takes far less.
+const LOCK_CONTENT = /^([1-9]\d{0,9})(?: ([\w:-]{1,80}))?$/;
 // Read caps for stored files; src/compression_metrics.py uses the same metadata cap. Inputs
 // are at most 1 MiB, and JSON escaping makes chunks.jsonl at most about six times larger.
 const MAX_METADATA_BYTES = 4096;
@@ -35,6 +42,9 @@ const MAX_ORIGINAL_BYTES = 1024 * 1024;
 const MAX_CHUNKS_BYTES = 8 * 1024 * 1024;
 // Writers of one store in this process, running and waiting.
 const MAX_QUEUED_WRITERS = 32;
+// How long a write waits for earlier ones before the result is left uncompressed.
+const MAX_QUEUE_WAIT_MS = 2000;
+const TIMED_OUT = Symbol('queue wait timed out');
 const SCAN_WORKERS = 8;
 // Outputs that must reach the model verbatim: source text that edits anchor on
 // (read) and dispatch, intent, outcome and check-receipt control records.
@@ -142,17 +152,47 @@ async function removeAbandonedPending(io, directory, entries, now) {
   }
 }
 
+// Distinguishes a process from a later one with the same PID: its start time, and the boot
+// that start time is relative to. Undefined when it cannot be determined.
+async function readProcessIdentity(io, pid) {
+  try {
+    // procfs reports size 0, so readRegularFile() does not work here. The command name is in
+    // parentheses and may itself contain spaces and parentheses.
+    const stat = await io.readFile(`/proc/${pid}/stat`, 'utf8');
+    const started = stat.slice(stat.lastIndexOf(')') + 1).trim().split(' ')[19];
+    if (!/^\d+$/.test(started)) return undefined;
+    // Only an absent boot ID is left out. After a transient failure the identity is unknown:
+    // a shorter one would not match, and a live lock would look stale.
+    const boot = await io.readFile('/proc/sys/kernel/random/boot_id', 'utf8')
+      .catch(error => { if (error.code === 'ENOENT') return ''; throw error; });
+    return boot.trim() ? `${boot.trim()}:${started}` : started;
+  } catch { return undefined; }
+}
+
+function processAlive(pid) {
+  try { process.kill(pid, 0); return true; }
+  catch (error) { return error.code !== 'ESRCH'; } // EPERM: alive, owned by another user.
+}
+
 // True when the lock's owner is gone. The lock is re-checked just before removal so
 // a lock another process has replaced in the meantime is left alone.
-async function removeStaleLock(io, lockPath) {
+async function removeStaleLock(io, lockPath, identityOf) {
   try {
     const before = await io.lstat(lockPath);
     if (!before.isFile()) return false;
-    const pid = (await io.readFile(lockPath, 'utf8')).trim();
-    if (/^[1-9]\d{0,9}$/.test(pid)) {
-      try { process.kill(Number(pid), 0); return false; }
-      catch (error) { if (error.code !== 'ESRCH') return false; }
-    } else if (Date.now() - before.mtimeMs <= UNREADABLE_LOCK_AGE_MS) return false;
+    const age = Date.now() - before.mtimeMs;
+    // An oversized lock is unparseable. Any unsafe-file error from the read itself means the
+    // lock was replaced since lstat, so it counts as busy.
+    const owner = before.size > MAX_LOCK_BYTES ? null
+      : LOCK_CONTENT.exec((await readRegularFile(io, lockPath, MAX_LOCK_BYTES)).trim());
+    if (!owner) {
+      if (age <= UNREADABLE_LOCK_AGE_MS) return false;
+    } else if (processAlive(Number(owner[1]))) {
+      if (owner[2]) {
+        const identity = await identityOf(Number(owner[1]));
+        if (!identity || identity === owner[2]) return false; // Unknown counts as live.
+      } else if (age <= LEGACY_LOCK_AGE_MS) return false;
+    }
     const after = await io.lstat(lockPath);
     if (after.ino !== before.ino || after.mtimeMs !== before.mtimeMs) return false;
     await io.unlink(lockPath);
@@ -160,20 +200,50 @@ async function removeStaleLock(io, lockPath) {
   } catch (error) { return error.code === 'ENOENT'; } // Released meanwhile: retry the open.
 }
 
+// Closes and removes this writer's own lock. If it was taken over as stale, the lock now at
+// that path belongs to another writer and stays.
+async function releaseLock(io, lockPath, lock, mine) {
+  try { await lock.close(); }
+  finally {
+    try {
+      // Without `mine` the write failed right after creating the lock, too early for a takeover.
+      const current = mine && await io.lstat(lockPath);
+      if (!mine || (current.dev === mine.dev && current.ino === mine.ino)) await io.unlink(lockPath);
+    } catch { /* Already gone, or recovered later as stale. */ }
+  }
+}
+
 // Writers in this process take turns, so they do not reject each other on the file lock.
 // Module-level because one process can hold several stores on the same directory.
 const writerQueues = new Map();
-// The result of run() once earlier writers of this directory finish, or undefined when
-// too many are already queued. A failing writer rejects only its own caller.
-function enqueueWriter(directory, run) {
-  const name = path.resolve(directory);
-  const queue = writerQueues.get(name) ?? { tail: Promise.resolve(), waiting: 0 };
+// The result of run() once earlier writers under this name finish, or TIMED_OUT when its turn
+// does not come within waitMs; run() is then never called. Undefined, without waiting, when too
+// many are queued or the current writer has already run for longer than waitMs. A writer that
+// has started is never timed out, and a failing one rejects only its own caller.
+function enqueueWriter(name, run, { waitMs }) {
+  const queue = writerQueues.get(name) ?? { tail: Promise.resolve(), waiting: 0, runningSince: undefined };
   if (queue.waiting >= MAX_QUEUED_WRITERS) return undefined;
+  if (queue.runningSince !== undefined && performance.now() - queue.runningSince > waitMs) return undefined;
   writerQueues.set(name, queue);
   queue.waiting++;
-  const result = queue.tail.then(run).finally(() => { if (--queue.waiting === 0) writerQueues.delete(name); });
+  // Called once per job: when it is abandoned, or when it has finished running.
+  const leave = () => { if (--queue.waiting === 0 && writerQueues.get(name) === queue) writerQueues.delete(name); };
+  let state = 'waiting', timer;
+  const timedOut = new Promise(resolve => {
+    timer = setTimeout(() => {
+      if (state !== 'waiting') return;
+      state = 'abandoned'; leave(); resolve(TIMED_OUT);
+    }, waitMs);
+    timer.unref?.();
+  });
+  const result = queue.tail.then(async () => {
+    if (state === 'abandoned') return TIMED_OUT;
+    state = 'running'; clearTimeout(timer);
+    queue.runningSince = performance.now();
+    try { return await run(); } finally { queue.runningSince = undefined; leave(); }
+  });
   queue.tail = result.then(() => {}, () => {});
-  return result;
+  return Promise.race([result, timedOut]);
 }
 
 export function createOutputStore(directory = statePath('tool-output-store'), options = {}) {
@@ -183,6 +253,13 @@ export function createOutputStore(directory = statePath('tool-output-store'), op
   const reserveBytes = options.reserveBytes ?? 256 * 1024 * 1024;
   const now = options.now ?? Date.now;
   const minRetentionMs = options.minRetentionMs ?? MIN_RETENTION_MS;
+  const queueWaitMs = options.queueWaitMs ?? MAX_QUEUE_WAIT_MS;
+  const processIdentity = options.processIdentity ?? (pid => readProcessIdentity(io, pid));
+  let ownIdentity; // Cannot change while this process runs; a failed read is tried again.
+  const identityOf = async pid => {
+    if (pid !== process.pid) return processIdentity(pid);
+    return ownIdentity ??= await processIdentity(pid);
+  };
   // Records are published by atomic rename and never modified, so each is read once per
   // process: by warm() before this store's first write, or by scan() under the writer lock,
   // which also drops records that have since been removed. If another process evicts and
@@ -222,28 +299,31 @@ export function createOutputStore(directory = statePath('tool-output-store'), op
   const publish = async ({ event, original, compacted, projected, hash, reference, destination, chunksPath, skip }) => {
     // Nonblocking between processes: optional compression never waits for another one.
     const lockPath = path.join(directory, '.writer.lock');
+    const identity = await identityOf(process.pid);
     let lock;
     for (let attempt = 0; !lock; attempt++) {
       try { lock = await io.open(lockPath, 'wx', 0o600); }
       catch (error) {
         if (error.code !== 'EEXIST') throw error;
-        if (attempt > 0 || !await removeStaleLock(io, lockPath)) return skip('store_busy');
+        if (attempt > 0 || !await removeStaleLock(io, lockPath, identityOf)) return skip('store_busy');
       }
     }
-    let temporary;
+    let mine, temporary;
     try {
-      await lock.writeFile(String(process.pid));
+      mine = await lock.stat();
+      await lock.writeFile(identity ? `${process.pid} ${identity}` : String(process.pid));
       try {
         for (const file of [destination, path.join(destination, 'metadata.json'), path.join(destination, 'original.txt'), chunksPath]) {
           if ((await io.lstat(file)).isSymbolicLink()) throw new Error('unsafe cached artifact');
         }
         const saved = JSON.parse(await readRegularFile(io, path.join(destination, 'metadata.json'), MAX_METADATA_BYTES));
-        if (saved.digest === hash && saved.projected_chars === projected.length &&
+        if (saved?.digest === hash && saved.projected_chars === projected.length &&
             digest(await readRegularFile(io, path.join(destination, 'original.txt'), MAX_ORIGINAL_BYTES)) === hash &&
             digest(await readRegularFile(io, chunksPath, MAX_CHUNKS_BYTES)) === saved.chunks_digest) return projected;
         return skip('snapshot_conflict');
       } catch (error) {
         if (isUnsafeFileError(error)) throw new Error('unsafe cached artifact');
+        if (error instanceof SyntaxError) return skip('snapshot_conflict');
         if (error.code !== 'ENOENT') throw error;
       }
       const entries = await io.readdir(directory, { withFileTypes: true });
@@ -265,6 +345,8 @@ export function createOutputStore(directory = statePath('tool-output-store'), op
       const metadata = JSON.stringify({ version: 1, reference, session_id: event.sessionID, created_ms: created,
         strategy: compacted.strategy, digest: hash, chunks_digest: digest(chunkText), original_chars: original.length, projected_chars: projected.length,
         projected_digest: digest(projected) }); // Binds the record to the exact model-facing text.
+      // Readers refuse larger metadata, so such a record could never be used or verified.
+      if (Buffer.byteLength(metadata) > MAX_METADATA_BYTES) return skip('metadata_over_budget');
       const bytes = Buffer.byteLength(original) + Buffer.byteLength(chunkText) + Buffer.byteLength(metadata);
       if (records.size >= maxRecords || used + bytes > maxBytes) {
         const candidates = evictionCandidates(records, created, minRetentionMs).filter(x => x.name !== reference);
@@ -300,7 +382,13 @@ export function createOutputStore(directory = statePath('tool-output-store'), op
       }
       const pendingDirectory = await io.open(temporary, 'r');
       try { await pendingDirectory.sync(); } finally { await pendingDirectory.close(); }
-      await io.rename(temporary, destination); temporary = undefined;
+      try { await io.rename(temporary, destination); }
+      catch (error) {
+        // A partly removed record is still in the way, left by an eviction that failed.
+        if (error.code === 'ENOTEMPTY' || error.code === 'EEXIST') return skip('snapshot_conflict');
+        throw error;
+      }
+      temporary = undefined;
       known.set(reference, { size: bytes, created });
       const parent = await io.open(directory, 'r');
       try { await parent.sync(); } finally { await parent.close(); }
@@ -308,7 +396,7 @@ export function createOutputStore(directory = statePath('tool-output-store'), op
       return projected;
     } finally {
       if (temporary) await io.rm(temporary, { recursive: true, force: true }).catch(() => {});
-      await lock.close(); await io.unlink(lockPath).catch(() => {});
+      await releaseLock(io, lockPath, lock, mine);
     }
   };
   return async (event, index, original, compacted, onSkip = () => {}) => {
@@ -330,7 +418,14 @@ export function createOutputStore(directory = statePath('tool-output-store'), op
     await io.chmod(directory, 0o700);
     await (warming ??= warm());
     const job = { event, original, compacted, projected, hash, reference, destination, chunksPath, skip };
-    return enqueueWriter(directory, () => publish(job)) ?? skip('store_busy');
+    // One queue per real directory, however the caller spells it. Only the key is resolved:
+    // stored paths and markers keep the caller's spelling, which readers compare as a string.
+    const queueKey = await (io.realpath ?? fs.realpath)(directory).catch(() => path.resolve(directory));
+    const queued = enqueueWriter(queueKey, () => publish(job), { waitMs: queueWaitMs });
+    if (!queued) return skip('store_busy');
+    // publish() reports its own skip reason and returns undefined, so only a timeout is busy.
+    const result = await queued;
+    return result === TIMED_OUT ? skip('store_busy') : result;
   };
 }
 
