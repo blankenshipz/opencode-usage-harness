@@ -1,5 +1,13 @@
 # Changelog
 
+## [Unreleased]
+
+### Quota pacing
+
+- **Burn guard under heavy dispatch (T1-A).** Weekly burn samples are stored at most every 2 minutes (up to 96), so frequent calls no longer shrink the history below 30 minutes and switch the guard off.
+- **Burn sample store (L-a, L-b).** Entries without a sample in the last 3 hours expire, and a full store evicts expired entries first, then the least recently sampled one, instead of the first inserted. Equal-label windows in one poll stay separate when their usage differs by less than one point.
+- **No false "ahead" right after a reset (T1-B).** In the first 5% of a window, `quotaPace` no longer projects from the window-to-date average unless the provider reports a burn rate. It uses the older rule there: more than ten points ahead of pace.
+
 ## 0.4.15 - 2026-12-22
 
 Fixes from the Fable pre-deploy review of 0.4.14 (one Medium, five Lows and a nit). No hard-deny or permission decision changes: `plugins/v2/full-auto.mjs` and `plugins/v2/shell-guard.mjs` are byte-identical to 0.4.14, and no file pinned by the workrelay bridge changed. Combined suites: Node 883 tests, Python 351 tests, all passing.

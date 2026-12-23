@@ -4,7 +4,11 @@
 // to the reset ((100 - used) / hours left). quotaPace folds this into its existing "ahead"
 // pace, which drives the existing pace demotion. Observer only: it never blocks a dispatch.
 const WEEK_MINUTES = 10080;
-const TRAIL_MS = 3 * 3600_000, MIN_SPAN_MS = 30 * 60_000, MAX_WINDOWS = 64, MAX_SAMPLES = 64;
+const TRAIL_MS = 3 * 3600_000, MIN_SPAN_MS = 30 * 60_000, MAX_WINDOWS = 64, MAX_SAMPLES = 96;
+// Calls can come seconds apart (every routed dispatch reads the pace). Samples are stored at most every
+// MIN_GAP_MS, so MAX_SAMPLES always covers the whole trail (3 h / 2 min = 90) and a busy period cannot
+// shrink the list below MIN_SPAN_MS. The rate always uses the current used_percent.
+const MIN_GAP_MS = 2 * 60_000;
 // dec10 (a3 H1): the provider's resets_at jitters by up to a second per fetch, so the key is the
 // window identity (provider + scope + duration), not the exact reset. The list remembers the
 // reset it belongs to; a reset that moves by more than RESET_TOLERANCE_MS is a new window and
@@ -28,7 +32,9 @@ export function windowKey(provider, window) {
 }
 
 // The sample list of this window among those sharing its key. Two windows of one poll (same `now`) with
-// different usage are never the same window, even when their resets are close.
+// different usage are never the same window, even when their resets are close. Two equal-label windows
+// with exactly equal usage (both at 0% after a reset) share a list until they diverge; one of them then
+// starts a new list and is unknown for MIN_SPAN_MS.
 function findEntry(store, key, { used, resets, duration, now }) {
   let best, distance = Infinity;
   for (const [id, entry] of store) {
@@ -36,10 +42,23 @@ function findEntry(store, key, { used, resets, duration, now }) {
     // Over, or a full window older than this one, so the two cannot be open at the same time.
     if (entry.resets <= now || resets - entry.resets >= duration * 60_000 - RESET_TOLERANCE_MS) { store.delete(id); continue; }
     const last = entry.list.at(-1), apart = Math.abs(last.used - used);
-    if (Math.abs(resets - entry.resets) > RESET_TOLERANCE_MS || (last.at === now && apart > 1)) continue;
+    // Every sample is outside the trail: nothing left to use (e.g. orphaned by a shifted reset).
+    if (last.at < now - TRAIL_MS) { store.delete(id); continue; }
+    if (Math.abs(resets - entry.resets) > RESET_TOLERANCE_MS || (last.at === now && apart > 1e-9)) continue;
     if (apart < distance) { best = entry; distance = apart; }
   }
   return best;
+}
+
+// Makes room for one entry: drops all expired entries, else the least recently sampled one.
+function evict(store, now) {
+  let oldest, oldestAt = Infinity;
+  for (const [id, entry] of store) {
+    const { at } = entry.list.at(-1);
+    if (at < now - TRAIL_MS) store.delete(id);
+    else if (at < oldestAt) { oldest = id; oldestAt = at; }
+  }
+  if (store.size >= MAX_WINDOWS) store.delete(oldest);
 }
 
 export function windowBurn(provider, window, now = Date.now(), store = samples) {
@@ -48,7 +67,7 @@ export function windowBurn(provider, window, now = Date.now(), store = samples) 
   const key = windowKey(provider, window);
   let entry = findEntry(store, key, { used, resets, duration, now });
   if (!entry) {
-    if (store.size >= MAX_WINDOWS) store.delete(store.keys().next().value);
+    if (store.size >= MAX_WINDOWS) evict(store, now);
     let n = 0;
     while (store.has(`${key}\0${n}`)) n++;
     entry = { key, resets, list: [] }; store.set(`${key}\0${n}`, entry);
@@ -57,7 +76,7 @@ export function windowBurn(provider, window, now = Date.now(), store = samples) 
   const list = entry.list;
   // A sample that goes backwards (used dropped by more than rounding) means a reset happened.
   if (list.length && used < list.at(-1).used - 1) list.length = 0;
-  if (!list.length || list.at(-1).at < now) list.push({ at: now, used });
+  if (!list.length || now - list.at(-1).at >= MIN_GAP_MS) list.push({ at: now, used });
   while (list.length && (list[0].at < now - TRAIL_MS || list.length > MAX_SAMPLES)) list.shift();
   const first = list[0], span = now - first.at;
   if (list.length < 2 || span < MIN_SPAN_MS) return undefined;

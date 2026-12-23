@@ -148,3 +148,76 @@ test('0.4.15 L4: reordered limits and a toggling seven_day neither reset nor mix
     assert.ok(Math.abs(rates.slow.ratePerHour - 0.3) < 0.01 && !rates.slow.ahead);
   }
 });
+
+const MIN = 60_000;
+test('dense sampling keeps the full trail: 541 calls at 20 s still report ahead', () => {
+  const store = new Map();
+  let now, burn;
+  for (let i = 0; i <= 540; i++) {
+    now = t0 + i * 20_000;
+    burn = windowBurn('anthropic', weekly(40 + 5 * (now - t0) / H), now, store);
+    if (now - t0 < 30 * MIN) assert.equal(burn, undefined, `call ${i}: span under 30 min`);
+    else assert.ok(burn?.ahead && Math.abs(burn.ratePerHour - 5) < 0.01, `call ${i}: rate ${burn?.ratePerHour}`);
+  }
+  assert.equal(store.size, 1);
+  const { list } = [...store.values()][0];
+  assert.ok(list.length <= 96, `${list.length} samples`);
+  assert.ok(now - list[0].at >= 2.5 * H, `span ${(now - list[0].at) / H} h`);
+});
+
+test('a burst of 70 calls in 23 minutes does not blind a healthy sample list', () => {
+  const store = new Map();
+  const call = now => windowBurn('anthropic', weekly(40 + 5 * (now - t0) / H), now, store);
+  for (let i = 0; i <= 6; i++) call(t0 + i * 10 * MIN);
+  for (let i = 1; i <= 70; i++) assert.equal(call(t0 + H + i * 23 * MIN / 70)?.ahead, true, `burst call ${i}`);
+});
+
+test('L-a: entries orphaned by a rolling reset expire with the trail', () => {
+  const store = new Map();
+  for (let i = 0; i < 200; i++) {
+    const now = t0 + i * 90 * MIN;
+    windowBurn('anthropic', { ...weekly(40), resets_at: new Date(now + 99 * H).toISOString() }, now, store);
+    assert.ok(store.size <= 3, `poll ${i}: ${store.size} entries`);
+  }
+});
+
+test('L-a: a clock that goes backwards does not expire an entry', () => {
+  const store = new Map();
+  windowBurn('anthropic', weekly(40), t0 + 10 * H, store);
+  windowBurn('anthropic', weekly(40), t0, store);
+  assert.equal(store.size, 1);
+  assert.deepEqual([...store.values()][0].list, [{ at: t0 + 10 * H, used: 40 }]);
+});
+
+test('L-a: a full store evicts expired entries first, else the least recently sampled one', () => {
+  const named = i => ({ ...weekly(40), name: `w${i}` });
+  const fill = () => {
+    const store = new Map();
+    for (let i = 0; i < 64; i++) windowBurn('openai', named(i), t0 + i * MIN, store);
+    windowBurn('openai', named(0), t0 + 64 * MIN, store); // the first inserted is now the most recently sampled
+    assert.equal(store.size, 64);
+    return store;
+  };
+  const has = (store, i) => [...store.values()].some(entry => entry.key === windowKey('openai', named(i)));
+  const store = fill();
+  windowBurn('openai', named(64), t0 + 65 * MIN, store);
+  assert.equal(store.size, 64);
+  assert.deepEqual([0, 1, 2, 63, 64].map(i => has(store, i)), [true, false, true, true, true]);
+  // 3 h after w10: w1..w9 have expired and go together; nothing live is evicted.
+  const later = fill();
+  windowBurn('openai', named(64), t0 + 10 * MIN + 3 * H, later);
+  assert.equal(later.size, 56);
+  assert.deepEqual([0, 9, 10, 64].map(i => has(later, i)), [true, false, true, true]);
+});
+
+test('L-b: equal-label windows under one point apart in one poll keep separate entries', () => {
+  const store = new Map();
+  windowBurn('anthropic', weekly(40.0), t0, store);
+  windowBurn('anthropic', weekly(40.5), t0, store);
+  assert.deepEqual([...store.values()].map(entry => entry.list), [[{ at: t0, used: 40 }], [{ at: t0, used: 40.5 }]]);
+  // The same window read twice at the same `now` is one entry with one sample.
+  const same = new Map();
+  windowBurn('anthropic', weekly(40.0), t0, same);
+  windowBurn('anthropic', weekly(40.0), t0, same);
+  assert.deepEqual([...same.values()].map(entry => entry.list), [[{ at: t0, used: 40 }]]);
+});

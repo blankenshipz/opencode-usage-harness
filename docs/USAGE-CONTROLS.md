@@ -22,7 +22,7 @@ is the evidence for actual inference.
 
 Include `routing: {complexity: 'routine'|'standard'|'complex', risk: 'normal'|'high'}`
 at meaningful handoffs. A cached quota read is used only at those boundaries.
-When a reported window is over ten percentage points ahead of pace or has at most
+When a reported window is ahead of pace (defined below) or a short window has at most
 10% remaining, explicitly routine/normal-risk builder or deep-debugger work may use
 the quick-builder's configured model, within the same provider. Role permissions
 and ownership stay unchanged. Missing/stale telemetry retains the configured
@@ -30,6 +30,13 @@ selection; the separate financial guard still denies inference when admission
 cannot be established. High-risk work and explicit overrides are not demoted.
 Behind-pace capacity does not automatically create work or reviews: the parent
 can choose stronger reasoning where the expected improvement warrants it.
+
+A window counts as ahead of pace when its usage is projected over 100% at the reset.
+In the first 5% of a window (15 minutes of a 5-hour window, 8.4 hours of a week) that
+average is too noisy to project, so usage must instead be more than ten percentage
+points ahead of elapsed time, unless the provider reports a burn rate. Weekly windows
+also count as ahead when the burn over the last 3 hours (at least 30 minutes of
+samples, stored at most every 2 minutes) exceeds the sustainable rate to the reset.
 
 ## Background completion and review
 

@@ -157,6 +157,9 @@ export function projectedAtReset(w, now=Date.now()) {
   if (!(elapsed>0)) return used>0 ? Infinity : used;
   return used*100/elapsed;
 }
+// Below this elapsed share of a window the window-to-date average is noise (1% used 2 minutes into a
+// 5-hour window projects to 150%), so quotaPace falls back to pace_delta > 10.
+export const MIN_ELAPSED_PERCENT_FOR_PROJECTION=5;
 export function quotaPace(quota, now=Date.now(), provider='openai') {
   const checked=Date.parse(quota?.pools ? quota.pools[provider]?.checked_at : quota?.checked_at);
   if (!Number.isFinite(checked) || now-checked>120000 || checked>now+5000) return 'unknown';
@@ -165,7 +168,13 @@ export function quotaPace(quota, now=Date.now(), provider='openai') {
   // r20 item 4: a trailing weekly burn above the sustainable rate to reset also counts as ahead.
   if (burnAhead(provider,windows,now)) return 'ahead';
   // parity 4.11: "ahead" means a window is projected over 100% at its reset, not pace_delta > 10.
-  const over=w=>{ const p=projectedAtReset(w,now); return p===undefined ? w.pace_delta>10 : p>100; };
+  // Early in a window without a provider burn rate the projection is skipped (see the constant above).
+  const over=w=>{
+    const used=Number.isFinite(w.used_percent) ? w.used_percent : 100-w.remaining_percent;
+    const early=!Number.isFinite(w.burn_rate_per_hour) && used-w.pace_delta<MIN_ELAPSED_PERCENT_FOR_PROJECTION;
+    const p=early ? undefined : projectedAtReset(w,now);
+    return p===undefined ? w.pace_delta>10 : p>100;
+  };
   if (windows.some(w=>over(w)
     || (w.remaining_percent<=10 && (!Number.isFinite(w.duration_minutes) || w.duration_minutes<10080)))) return 'ahead';
   if (windows.every(w=>w.pace_delta < -10)) return 'behind';

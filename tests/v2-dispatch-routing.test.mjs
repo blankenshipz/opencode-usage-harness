@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import {selectDispatchModel,quotaPace,modelReference,validateTaskFitPolicy,taskTypeFor,readRoutingPolicy,readRoutingQuota} from '../plugins/v2/dispatch-routing.mjs';
+import {selectDispatchModel,quotaPace,MIN_ELAPSED_PERCENT_FOR_PROJECTION,modelReference,validateTaskFitPolicy,taskTypeFor,readRoutingPolicy,readRoutingQuota} from '../plugins/v2/dispatch-routing.mjs';
 import { normalizeClaudeQuota } from '../plugins/v2/provider-quota.mjs';
 const agent={id:'builder',model:{providerID:'openai',id:'balanced',variant:'medium'}};
 const agents=[agent,{id:'quick-builder',model:{providerID:'openai',id:'fast',variant:'low'}}];
@@ -442,4 +442,34 @@ test('parity 4.9-4.11: projection-based ahead, senior-builder escalation, re-rev
   assert.equal(m.reviewRoundTier({agent:'reviewer',round:2,risk:'high'}).tier,'STRONG');
   const r2=m.reviewRoundTier({agent:'verifier',round:2,lastReviewedTree:'abc123',openFindings:['race in lock']});
   assert.equal(r2.tier,'BALANCED'); assert.match(r2.briefScope,/abc123/); assert.match(r2.briefScope,/race in lock/);
+});
+test('quotaPace does not project from the first 5% of a window', async () => {
+  const { resetBurnSamples } = await import('../plugins/v2/burn-pacing.mjs');
+  resetBurnSamples();
+  const now=Date.now(), FIVE_HOURS=300, WEEK=10080;
+  const pace=(duration,elapsedMinutes,used,extra={})=>quotaPace({checked_at:new Date(now).toISOString(),buckets:[{windows:[{
+    used_percent:used,remaining_percent:100-used,duration_minutes:duration,pace_delta:used-elapsedMinutes*100/duration,
+    resets_at:new Date(now+(duration-elapsedMinutes)*60_000).toISOString(),...extra}]}]},now);
+  assert.equal(MIN_ELAPSED_PERCENT_FOR_PROJECTION,5);
+  // Each of these projects over 100% from the window-to-date average.
+  assert.equal(pace(WEEK,60,1),'normal');
+  assert.equal(pace(FIVE_HOURS,10,4),'normal');
+  assert.equal(pace(FIVE_HOURS,2,1),'normal');
+  // A real early burst is still caught by pace_delta > 10.
+  assert.equal(pace(FIVE_HOURS,10,15),'ahead');
+  assert.equal(pace(FIVE_HOURS,12,15),'ahead');
+  // The projection applies from exactly 5% elapsed.
+  assert.equal(pace(FIVE_HOURS,15,6),'ahead');
+  assert.equal(pace(FIVE_HOURS,15,4),'normal');
+  assert.equal(pace(FIVE_HOURS,150,60),'ahead');
+  assert.equal(pace(FIVE_HOURS,150,40),'normal');
+  // Clock skew (elapsed <= 0) uses pace_delta instead of an infinite projection.
+  assert.equal(pace(FIVE_HOURS,-1,1),'normal');
+  // A provider burn rate is trusted at any elapsed share: 1 + 25 * 4.95 h.
+  assert.equal(pace(FIVE_HOURS,3,1,{burn_rate_per_hour:25}),'ahead');
+  // Without used_percent, usage comes from remaining_percent.
+  assert.equal(pace(FIVE_HOURS,10,4,{used_percent:undefined}),'normal');
+  // The low-remaining clause for short windows is unchanged.
+  assert.equal(pace(FIVE_HOURS,10,4,{remaining_percent:10}),'ahead');
+  resetBurnSamples();
 });
