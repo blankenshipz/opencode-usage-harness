@@ -557,7 +557,7 @@ test('delta4 M1: an exclude or glob with several values leaves nothing out for s
   deltaCases('w8-delta4-exclude', {
     // `'!key.pem' '*.md'`: the glob that narrows the search is in force in one iteration only.
     DENY: [...loop('key.pem zzz', excludes), ...loop("'!key.pem' '!zzz'", globs), ...loop("'!key.pem' '*.md'", globs), ...loop("'*.pem' '!zzz'", globs), 'x=zzz; if t; then x=key.pem; fi; tar cf - --exclude=$x ops'],
-    ALLOW: [...loop('key.pem', excludes.filter(command => !command.startsWith('zip'))), ...loop('a b', excludes.map(command => command.replace(/\bops\b/g, 'docs'))), ...loop("'*.md' '*.ts'", [...globs, 'grep -rv zzzz --include=$x .']), ...loop('key.pem zzz', ["tar cf - --exclude=$x --exclude='*.pem' ops"]),
+    ALLOW: [...loop('key.pem', excludes.filter(command => !command.startsWith('zip') && !command.startsWith('tar cf - ops'))), ...loop('a b', excludes.map(command => command.replace(/\bops\b/g, 'docs'))), ...loop("'*.md' '*.ts'", [...globs, 'grep -rv zzzz --include=$x .']), ...loop('key.pem zzz', ["tar cf - --exclude=$x --exclude='*.pem' ops"]),
       ...loop("'!key.pem' '!zzz'", ['rg -uu "" -g "*.md" -g $x ops', 'rg foo -g $x']), 'tar cf - --exclude={key.pem,zzz} ops', 'tar cf - --exclude=*.pem ops', "rg -uu '' -g '!{key.pem,zzz}' ops"],
   });
 });
@@ -571,5 +571,39 @@ test('delta4 M2: a read in a directory named by an unresolved placeholder asks',
     DENY: ['for d in ~/.ssh docs; do ls -A $d | parallel env -C$d/{} cat x; done', 'for d in docs ~; do ls -A $d | xargs -I{} env -C$d/{} git reset --hard; done'],
     ALLOW: ['for d in docs dest; do parallel env -C$d/{} grep -r "" . ::: a; done', 'for d in docs dest; do ls $d | parallel env -C$d/{} npm test; done', 'ls docs | xargs -I{} env -C docs/{} cat a.txt', 'ls docs | xargs -I{} env -C docs/{} grep -r foo .',
       "ls docs | xargs -I{} env -C docs/{} grep -r --include='*.md' x .", "ls docs | xargs -I{} env -C docs/{} sh -c 'git log | rg \"\"'", 'for d in docs dest; do ls $d | xargs -I{} git -C $d/{} pull; done'],
+  });
+});
+
+test('delta5 M1: a tar or rsync exclude counts only where the tool applies it', () => deltaCases('w8-delta5-tar', {
+  DENY: ['tar cf - ops --exclude=key.pem', "tar cf - ops --exclude='*.pem'", 'x=key.pem; tar cf - ops --exclude="$x"', 'tar -c ops --exclude key.pem -f -', 'tar cf - -C ops . --exclude=key.pem', 'tar cf - ops --exclude=key.pem docs', 'tar cf - . --exclude=ops',
+    'tar cf - --anchored --exclude=key.pem ops', 'tar cf - --anch --exclude=key.pem ops', "tar cf - --no-wildcards --exclude='*.pem' ops", 'tar cf - --exclude=./key.pem ops',
+    // The value of another option is no exclude, and --add-file names an operand.
+    'tar cf - --label --exclude=key.pem ops', 'tar cf - --exclude-tag --exclude=key.pem ops', 'tar cf - --add-file=ops', 'tar cf - --add-file=ops --exclude=key.pem',
+    "rsync -a --include='k*' --exclude='*.pem' ops/ /tmp/x/", "rsync -a --filter='+ k*' --exclude='*.pem' ops/ /tmp/x/", 'rsync -a --exclude=./key.pem ops/ /tmp/x/'],
+  ALLOW: ['tar cf - --exclude=key.pem ops', 'tar cf - a.txt --exclude=key.pem ops', 'tar cf - --exclude=key.pem --anchored ops', 'tar cf - --anchored --no-anchored --exclude=key.pem ops', 'tar cf - --no-wildcards --exclude=key.pem ops', "tar cf - --no-wildcards --wildcards --exclude='*.pem' ops",
+    'tar cf - --exclude=./key.pem -C ops .', 'tar cf - --exclude=key.pem --add-file=ops', 'tar cf - docs --exclude=key.pem', 'rsync -a ops/ /tmp/x/ --exclude=key.pem', "rsync -a --include='*/' --include='*.md' --exclude='*' ops/ /tmp/x/"],
+}));
+
+test('delta5 M2: an exclude filled from several known items leaves nothing out for sure', () => {
+  const two = "printf 'key.pem\\nzzz\\n' | ";
+  const commands = ['tar cf - --exclude={} W', 'tar cf - --exclude {} W', 'grep -r "" --exclude={} W', 'grep -r "" --exclude {} W', 'diff -rN -x {} W nope', "rg -uu '' -g '!{}' W", "rg -uu '' --glob='!{}' W", 'rsync -a --exclude={} W/ /tmp/x/', 'env tar cf - --exclude={} W'];
+  const runs = where => commands.map(command => command.replace('W', where)).flatMap(command => [`${two}xargs -I{} ${command}`, `${two}parallel ${command}`, `parallel ${command} ::: key.pem zzz`]);
+  deltaCases('w8-delta5-items', {
+    DENY: [...runs('ops'), ...['-n1', '-n 1', '-L1', '-l'].map(option => `${two}xargs ${option} diff -rN ops nope -x`), 'parallel grep -r . ops --exclude ::: key.pem zzz', `${two}xargs -I{} sh -c 'tar cf - --exclude={} ops'`,
+      'echo {1..40} key.pem | xargs -I{} tar cf - --exclude={} ops', 'echo key.pem {1..40} | xargs -I{} diff -rN -x {} ops nope',
+      // Items that belong together still count together.
+      'echo ops dest | xargs -n2 diff -rN', 'parallel diff -rN ::: ops ::: dest'],
+    ALLOW: [...runs('docs').filter(command => !command.includes('nope')), 'echo key.pem | xargs -I{} tar cf - --exclude={} ops', 'parallel tar cf - --exclude={} ops ::: key.pem', `${two}xargs diff -rN ops nope -x`, `${two}xargs -I{} tar cf - --exclude={} --exclude='*.pem' ops`,
+      "printf 'status\\nlog\\n' | xargs -I{} git {}", "printf 'a\\nb\\n' | xargs -I{} grep -rn {} docs"],
+  });
+});
+
+test('delta5 M3: mounts and scripts in a directory named by a placeholder', () => {
+  const runs = ['parallel env -C$d/{}', 'parallel env -C $d/{}', 'xargs -I{} env -C$d/{}', 'parallel env -C$d env -C {}', 'xargs -I{} env -C$d env -C ./{}', 'parallel env -C$d/{} env -C.', 'parallel env -C$d/{} env -C sub env -C ..', 'parallel sudo --chdir=$d/{}'];
+  const loop = (dirs, commands) => runs.flatMap(run => commands.map(command => `for d in ${dirs}; do ls -A $d | ${run} ${command}; done`));
+  deltaCases('w8-delta5-chdir', {
+    ASK: loop('docs ~', ['docker run -v .:/x alpine tar c /x', 'docker run --volume=./:/x alpine true', 'docker run --mount type=bind,src=.,dst=/x alpine true', 'bash -v config', 'grep -r "" .', "sh -c 'cat *'"]),
+    DENY: [...loop('docs dest', ['bash -v .env', 'nice bash -x .env', 'bash -v id_ed25519']), 'ls -A .. | parallel env -C ../{} bash -v .env', 'ls -A .. | xargs -I{} env -C ../{} bash -v .env'],
+    ALLOW: [...loop('docs dest', ['docker run -v vol:/x alpine true', 'docker run -v /srv/data:/x alpine true', 'bash build.sh', 'python3 x.py', 'npm test', 'git status']), 'ls docs | xargs -I{} env -C docs/{} docker run -v .:/x alpine true', 'for d in docs dest; do parallel env -C$d/{} docker run -v .:/x alpine true ::: a; done'],
   });
 });

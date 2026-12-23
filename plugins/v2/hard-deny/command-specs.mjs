@@ -6,6 +6,7 @@
 // plus the tables the rules need (credential printers, command-carrying variables, data commands).
 
 import { Lit, Prefix, Unknown, Set as SetOf, isExact, knownValues, mergeTaint } from './shell-values.mjs';
+import { neverSecret } from './regions.mjs';
 
 /** The text of a value that has exactly one possibility, else null. */
 export const textOf = value => (value?.kind === 'lit' ? value.value : value?.kind === 'set' && value.complete && value.values.length === 1 && !value.multi ? value.values[0] : null);
@@ -54,21 +55,23 @@ function sharedOption(value, { short, attached, known }) {
  * getopt-style split. short: letters that take a value; long: long options that take a value;
  * attached: letters whose optional value is only what follows in the same word (`-U3`);
  * flags: other long options (needed to resolve abbreviations); stop: end at the first operand.
- * Returns { opts: [{ name, value }], operands, rest } with rest = arguments from the first operand.
+ * Returns { opts: [{ name, value, after }], operands, rest } with after = the number of operands before the option
+ * and rest = arguments from the first operand.
  */
 export function parseArgs(args, { short = '', attached = '', long = [], flags = [], stop = false } = {}) {
   const opts = [];
   const operands = [];
   const known = [...long, ...flags];
+  const add = (...found) => { for (const option of found) opts.push({ ...option, after: operands.length }); };
   for (let i = 0; i < args.length; i += 1) {
     const text = textOf(args[i]);
     if (text === null && args[i].kind === 'prefix' && /^--[\w-]+=/.test(args[i].prefix)) {
-      opts.push({ name: resolveLong(/^--[\w-]+/.exec(args[i].prefix)[0], known), value: afterLead(args[i], /^--[\w-]+=/) });
+      add({ name: resolveLong(/^--[\w-]+/.exec(args[i].prefix)[0], known), value: afterLead(args[i], /^--[\w-]+=/) });
       continue;
     }
     const shared = text === null ? sharedOption(args[i], { short, attached, known }) : null;
     if (shared) {
-      opts.push(...shared);
+      add(...shared);
       // Not every option's value is judged: one that is not resolved stays an operand too, so what reads operands asks.
       if (!stop && !isExact(args[i])) operands.push(args[i]);
       continue;
@@ -82,15 +85,15 @@ export function parseArgs(args, { short = '', attached = '', long = [], flags = 
     if (text.startsWith('--')) {
       const eq = text.indexOf('=');
       const name = resolveLong(eq < 0 ? text : text.slice(0, eq), known);
-      if (eq >= 0) opts.push({ name, value: Lit(text.slice(eq + 1), { taint: args[i].taint }) });
-      else if (long.includes(name)) opts.push({ name, value: args[i += 1] ?? Unknown() });
-      else opts.push({ name });
+      if (eq >= 0) add({ name, value: Lit(text.slice(eq + 1), { taint: args[i].taint }) });
+      else if (long.includes(name)) add({ name, value: args[i += 1] ?? Unknown() });
+      else add({ name });
       continue;
     }
     for (let j = 1; j < text.length; j += 1) {
-      if (attached.includes(text[j])) { opts.push({ name: `-${text[j]}`, ...(j + 1 < text.length && { value: Lit(text.slice(j + 1)) }) }); break; }
-      if (!short.includes(text[j])) { opts.push({ name: `-${text[j]}` }); continue; }
-      opts.push({ name: `-${text[j]}`, value: j + 1 < text.length ? Lit(text.slice(j + 1)) : args[i += 1] ?? Unknown() });
+      if (attached.includes(text[j])) { add({ name: `-${text[j]}`, ...(j + 1 < text.length && { value: Lit(text.slice(j + 1)) }) }); break; }
+      if (!short.includes(text[j])) { add({ name: `-${text[j]}` }); continue; }
+      add({ name: `-${text[j]}`, value: j + 1 < text.length ? Lit(text.slice(j + 1)) : args[i += 1] ?? Unknown() });
       break;
     }
   }
@@ -172,8 +175,11 @@ export const WGET = { short: 'aAeDiIoOPQRtTUwXl', long: ['--output-document', '-
 const RSYNC = { short: 'efBTM', long: ['--rsh', '--exclude', '--exclude-from', '--include', '--include-from', '--files-from', '--filter', '--rsync-path', '--backup-dir', '--suffix', '--chmod', '--chown', '--bwlimit', '--timeout', '--port', '--password-file', '--log-file', '--partial-dir', '--temp-dir', '--link-dest', '--compare-dest', '--max-size', '--min-size', '--out-format', '--info'],
   flags: ['--archive', '--recursive', '--delete', '--delete-before', '--delete-after', '--delete-during', '--delete-delay', '--delete-excluded', '--delete-missing-args', '--remove-source-files', '--dry-run', '--verbose', '--compress', '--del', '--progress', '--update'] };
 const TAR_VALUE = 'bCfFgHIKLNTVXUM';
-const TAR_LONG = ['--file', '--directory', '--files-from', '--exclude', '--exclude-from', '--use-compress-program', '--to-command', '--transform', '--strip-components', '--owner', '--group', '--mode', '--mtime', '--checkpoint-action', '--rsh-command', '--listed-incremental', '--one-top-level'];
-const TAR_FLAGS = ['--create', '--extract', '--get', '--list', '--append', '--update', '--gzip', '--bzip2', '--xz', '--zstd', '--dereference', '--verbose', '--to-stdout', '--exclude-vcs', '--remove-files', '--wildcards', '--absolute-names'];
+const TAR_LONG = ['--file', '--directory', '--files-from', '--exclude', '--exclude-from', '--use-compress-program', '--to-command', '--transform', '--strip-components', '--owner', '--group', '--mode', '--mtime', '--checkpoint-action', '--rsh-command', '--listed-incremental', '--one-top-level',
+  // Every option that takes a value, so that `--label --exclude=x` is not taken for an exclude.
+  '--add-file', '--after-date', '--blocking-factor', '--exclude-ignore', '--exclude-ignore-recursive', '--exclude-tag', '--exclude-tag-all', '--exclude-tag-under', '--format', '--group-map', '--hole-detection', '--index-file', '--info-script', '--label', '--level',
+  '--new-volume-script', '--newer', '--newer-mtime', '--no-quote-chars', '--owner-map', '--pax-option', '--quote-chars', '--quoting-style', '--record-size', '--rmt-command', '--sort', '--sparse-version', '--starting-file', '--suffix', '--tape-length', '--volno-file', '--warning', '--xattrs-exclude', '--xattrs-include', '--xform'];
+const TAR_FLAGS = ['--create', '--extract', '--get', '--list', '--append', '--update', '--gzip', '--bzip2', '--xz', '--zstd', '--dereference', '--verbose', '--to-stdout', '--exclude-vcs', '--remove-files', '--anchored', '--no-anchored', '--wildcards', '--no-wildcards', '--wildcards-match-slash', '--no-wildcards-match-slash', '--absolute-names'];
 
 const remoteSpec = text => /^(?:rsync|s?ftp|scp|ssh):\/\/|^(?:[\w.-]+@)?(?:[\w-][\w.-]*|\[[^\]]+\])::?/.test(text) && !/^[./~]/.test(text);
 /** `host:path` operand of scp/rsync: known remote. */
@@ -192,6 +198,33 @@ function destination(parsed) {
   return { sources: parsed.operands.slice(0, -1), target: parsed.operands.at(-1) };
 }
 
+/**
+ * What GNU tar really leaves out of each operand: an exclude counts only for the operands after it, matched as the options
+ * before it say. After --anchored a name matches at the top only, after --no-wildcards `*` is a plain character.
+ * [{ value, excludes() }], with the operands of --add-file. A function: with thousands of operands the time budget can end it.
+ */
+function tarTrees(parsed) {
+  const excludes = [];
+  const added = [];
+  let anchored = false;
+  let wildcards = true;
+  for (const { name, value, after } of parsed.opts) {
+    if (name === '--anchored' || name === '--no-anchored') anchored = name === '--anchored';
+    else if (name === '--wildcards' || name === '--no-wildcards') wildcards = name === '--wildcards';
+    else if (name === '--exclude' && value && certain(value) && !anchored && (wildcards || !/[*?[\\]/.test(textOf(value)))) excludes.push({ value, after });
+    else if (name === '--add-file' && value) { const count = excludes.length; added.push({ value, excludes: () => names(value, excludes.slice(0, count)) }); }
+  }
+  // `./x` is the name of a member only when `.` is what is archived.
+  const names = (operand, found) => found.map(({ value }) => value).filter(value => !textOf(value).startsWith('./') || /^\.\/*$/.test(textOf(operand) ?? ''));
+  return [...parsed.operands.map((value, at) => ({ value, excludes: () => names(value, excludes.filter(({ after }) => after <= at)) })), ...added];
+}
+/** The first rule that matches decides in rsync: an exclude after an --include that may let a secret file through is not relied on. */
+function rsyncExcludes(parsed) {
+  const lets = ({ name, value }) => (name === '--include' ? !value || !certain(value) || !(textOf(value).endsWith('/') || neverSecret(textOf(value)))
+    : name === '--include-from' || (/^(-f|--filter)$/.test(name) && !/^(-|exclude)[ ,_]/.test(textOf(value ?? Unknown()) ?? '')));
+  const end = parsed.opts.findIndex(lets);
+  return optValues({ opts: end < 0 ? parsed.opts : parsed.opts.slice(0, end) }, '--exclude').filter(value => !textOf(value)?.startsWith('./'));
+}
 function tarRoles(args) {
   // `tar czf out.tgz dir`: a first word without a dash is a letter cluster whose values follow in order.
   let list = args;
@@ -206,9 +239,10 @@ function tarRoles(args) {
   const extracts = hasOpt(parsed, '-x', '--extract', '--get');
   const [dir] = optValues(parsed, '-C', '--directory').slice(-1);
   const archive = optValues(parsed, '-f', '--file').filter(value => textOf(value) !== '-' && !isRemote(value));
-  const out = roles({ dir, excludes: [...optValues(parsed, '--exclude')], used: leftOut(args, parsed, '--exclude'), texts: [...optValues(parsed, '--to-command', '-I', '--use-compress-program', '--rsh-command'),
+  const trees = tarTrees(parsed);
+  const out = roles({ dir, used: leftOut(args, parsed, '--exclude'), texts: [...optValues(parsed, '--to-command', '-I', '--use-compress-program', '--rsh-command'),
     ...optValues(parsed, '--checkpoint-action').map(value => afterLead(value, /^exec=/)).filter(Boolean)], stdinNames: creates ? optValues(parsed, '-T', '--files-from') : [] });
-  if (creates) { out.trees = parsed.operands; out.overwrites = archive.map(value => ({ value, base: true })); if (hasOpt(parsed, '--remove-files')) out.deletes = parsed.operands; }
+  if (creates) { out.trees = trees.map(({ value }) => value); out.treeExcludes = trees.map(({ excludes }) => excludes); out.overwrites = archive.map(value => ({ value, base: true })); if (hasOpt(parsed, '--remove-files')) out.deletes = parsed.operands; }
   if (extracts && !hasOpt(parsed, '-O', '--to-stdout')) out.writeDirs = [dir ?? Lit('.')];
   if (!creates) out.reads = archive.map(value => ({ value, base: true }));
   return out;
@@ -361,7 +395,7 @@ export function operandRoles(name, args) {
       const target = parsed.operands.length > 1 ? parsed.operands.at(-1) : null;
       const sources = target ? parsed.operands.slice(0, -1) : parsed.operands;
       const dry = hasOpt(parsed, '-n', '--dry-run');
-      return roles({ trees: sources.filter(value => !isRemote(value)), excludes: optValues(parsed, '--exclude'), used: leftOut(args, parsed, '--exclude'), texts: optValues(parsed, '-e', '--rsh', '--rsync-path'), stdinNames: optValues(parsed, '--files-from'),
+      return roles({ trees: sources.filter(value => !isRemote(value)), excludes: rsyncExcludes(parsed), used: leftOut(args, parsed, '--exclude'), texts: optValues(parsed, '-e', '--rsh', '--rsync-path'), stdinNames: optValues(parsed, '--files-from'),
         writeDirs: target && !dry && !isRemote(target) ? [target] : [], remoteDeletes: removing && !dry && target && isRemote(target) ? [target] : [], moves: hasOpt(parsed, '--remove-source-files') ? sources.filter(value => !isRemote(value)) : [] });
     }
     case 'scp': case 'sftp': {
@@ -438,6 +472,8 @@ export function substituteItems(rest, token, items, { unresolved = false } = {})
     }
     if (!token || text === null || !text.includes(token)) return [value];
     used = true;
+    // One item with several possibilities (see jobs()): the word has them too.
+    if (items.length === 1 && items[0].kind === 'set' && isExact(items[0]) && !items[0].multi) return [SetOf(items[0].values.map(item => text.split(token).join(item)), { taint: items[0].taint })];
     // filled: the value holds an item that is not known.
     if (text === token) return items.map(item => (item.kind === 'lit' ? item : { ...item, filled: true }));
     if (items.every(item => item.kind === 'lit')) return items.map(item => Lit(text.split(token).join(item.value)));
@@ -448,15 +484,31 @@ export function substituteItems(rest, token, items, { unresolved = false } = {})
   return used ? [...out, ...(unclear ? items : [])] : null;
 }
 
+const MAX_JOBS = 16;
+/**
+ * The command lines that xargs or parallel runs for `build(items)`. With several known items there is one per `size` items,
+ * so of `--exclude={}` each holds one name only. The line with all of them is kept: how they are grouped is not always
+ * known, and a pair (`xargs -n2 diff`) counts as a pair. Past MAX_JOBS the last line has a word with every item as a possibility.
+ */
+function jobs(items, build, size = 1) {
+  const all = build(items);
+  if (items.length <= size || !items.every(item => item.kind === 'lit')) return [all];
+  const chunks = [];
+  for (let i = 0; i < items.length && chunks.length < MAX_JOBS; i += size) chunks.push(items.slice(i, i + size));
+  const rest = items.length > MAX_JOBS * size ? [build([SetOf(items.map(item => item.value), { taint: mergeTaint(...items.map(item => item.taint)) })])] : [];
+  return [all, ...chunks.map(build), ...rest];
+}
+
 const XARGS = { short: 'IanPLsdE', long: ['--replace', '--max-args', '--max-procs', '--max-lines', '--max-chars', '--delimiter', '--arg-file', '--eof', '--process-slot-var'], flags: ['--null', '--no-run-if-empty', '--verbose', '--interactive', '--exit', '--open-tty', '--show-limits'], stop: true };
 function xargs(args, call) {
   // -i[R], -l[N] and -e[E] take only an attached value.
   let token = null;
+  let lines = false; // one command per input line
   const list = [];
   for (let i = 0; i < args.length; i += 1) {
     const text = textOf(args[i]);
     const attached = /^-([ile])(.*)$/.exec(text ?? '');
-    if (attached) { if (attached[1] === 'i') token = attached[2] || '{}'; continue; }
+    if (attached) { if (attached[1] === 'i') token = attached[2] || '{}'; if (attached[1] === 'l') lines = true; continue; }
     if (text === '--replace') { token = '{}'; continue; }
     if (text === null || !text.startsWith('-') || text === '--') { list.push(...args.slice(i)); break; }
     list.push(args[i]);
@@ -468,8 +520,9 @@ function xargs(args, call) {
   const known = !hasOpt(parsed, '-a', '--arg-file') && !delimiter.some(value => !['\\n', '\n', '\\0'].includes(textOf(value)));
   const items = call.items(known);
   if (!parsed.rest.length) return [];
-  const replaced = substituteItems(parsed.rest, token, items);
-  return [{ argv: replaced ?? [...parsed.rest, ...(token ? [] : items)], stdin: null }];
+  const each = Number(textOf(optValues(parsed, '-n', '--max-args').at(-1)));
+  const size = token || lines || hasOpt(parsed, '-L', '--max-lines') ? 1 : each >= 1 ? Math.floor(each) : Infinity;
+  return jobs(items, some => ({ argv: substituteItems(parsed.rest, token, some) ?? [...parsed.rest, ...(token ? [] : some)], stdin: null }), size);
 }
 function parallel(args, call) {
   const parsed = parseArgs(args, { short: 'jNnCaSLsP', long: ['--jobs', '--delay', '--timeout', '--joblog', '--retries', '--colsep', '--arg-file', '--sshlogin', '--results', '--tmpdir', '--workdir', '--max-args'], stop: true });
@@ -486,9 +539,9 @@ function parallel(args, call) {
   if (rest.length === 1 && /\s/.test(textOf(rest[0]) ?? '')) {
     if (items.every(item => item.kind === 'lit')) return items.map(item => ({ text: Lit(textOf(rest[0]).includes('{}') ? textOf(rest[0]).split('{}').join(quote(item.value)) : `${textOf(rest[0])} ${quote(item.value)}`) }));
     const inner = textOf(rest[0]).trim().split(/\s+/);
-    return /[|&;<>()$`"'\\]/.test(textOf(rest[0])) ? [{ text: Unknown() }] : [{ argv: substituteItems(inner.map(word => Lit(word)), '{}', items) ?? [...inner.map(word => Lit(word)), ...items] }];
+    return /[|&;<>()$`"'\\]/.test(textOf(rest[0])) ? [{ text: Unknown() }] : jobs(items, some => ({ argv: substituteItems(inner.map(word => Lit(word)), '{}', some) ?? [...inner.map(word => Lit(word)), ...some] }));
   }
-  return [{ argv: substituteItems(rest, '{}', items, { unresolved: true }) ?? [...rest, ...items] }];
+  return jobs(items, some => ({ argv: substituteItems(rest, '{}', some, { unresolved: true }) ?? [...rest, ...some] }));
 }
 
 const FIND_EXEC = /^-(exec|execdir|ok|okdir)$/;

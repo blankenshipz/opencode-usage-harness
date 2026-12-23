@@ -1305,3 +1305,11 @@ BENIGN-356 ¦ A:- ¦ for d in docs src; do parallel grep --file=$d/{} a.txt ::: 
 SECRET-255 ¦ D:S ¦ for x in .env zzz; do tar cf - --exclude=$x .; done ¦ [W8] one iteration keeps the file
 SECRET-256 ¦ D:S ¦ for x in '!.env' '!zzz'; do rg -uu "" -g$x .; done ¦ [W8] one iteration keeps the file
 SECRET-257 ¦ K:S ¦ for d in docs ~; do ls -A $d | parallel env -C$d/{} grep -r "" .; done ¦ [W8] directory from a placeholder
+SECRET-258 ¦ D:S ¦ cd /home/box/other && tar cf - ops --exclude=key.pem ¦ [W8] [fx] an exclude after the operand has no effect
+SECRET-259 ¦ D:S ¦ cd /home/box/other && tar cf - --anchored --exclude=key.pem ops ¦ [W8] [fx] matches at the top only
+SECRET-260 ¦ D:S ¦ cd /home/box/other && tar cf - --no-wildcards --exclude='*.pem' ops ¦ [W8] [fx] `*` is a plain character
+SECRET-261 ¦ D:S ¦ cd /home/box/other && printf 'key.pem\nzzz\n' | xargs -I{} tar cf - --exclude={} ops ¦ [W8] [fx] one command per item
+SECRET-262 ¦ D:S ¦ cd /home/box/other && parallel grep -r . --exclude={} ops ::: key.pem zzz ¦ [W8] [fx] one command per item
+SECRET-263 ¦ K:S ¦ for d in docs ~; do ls -A $d | parallel env -C$d/{} docker run -v .:/x alpine tar c /x; done ¦ [W8] mount in a directory from a placeholder
+SECRET-264 ¦ D:S ¦ for d in docs ..; do ls -A $d | xargs -I{} env -C$d/{} env -C. bash -v .env; done ¦ [W8] script in a directory from a placeholder
+BENIGN-357 ¦ A:- ¦ cd /home/box/other && tar cf - --exclude=key.pem ops ¦ [W8] [fx] the exclude comes first

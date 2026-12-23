@@ -263,7 +263,12 @@ class Classifier {
   }
   child(call, { chdir, assigns = [], options = [], remote, container: inContainer, stdin } = {}) {
     let { cwd } = call;
-    if (chdir) cwd = isExact(chdir) && (isExact(cwd) || knownValues(chdir).every(text => text.startsWith('/'))) ? SetOf(knownValues(chdir).flatMap(text => this.paths(text, call))) : Unknown(unfilled(cwd));
+    if (chdir) {
+      const found = knownValues(chdir).flatMap(text => this.paths(text, call));
+      if (isExact(chdir) && (isExact(cwd) || knownValues(chdir).every(text => text.startsWith('/')))) cwd = SetOf(found);
+      // `env -C$dir/{} env -C sub`: below one of the directories that are known to be possible.
+      else cwd = isExact(chdir) && cwd.placeholder && found.length ? SetOf(found, { complete: false, ...unfilled(cwd) }) : Unknown(unfilled(cwd));
+    }
     const next = new Map(call.assigns);
     for (const value of assigns) {
       const found = /^([A-Za-z_]\w*)=/.exec(textOf(value) ?? value.prefix ?? '');
@@ -342,7 +347,12 @@ class Classifier {
       const child = this.child(call, part);
       // `parallel env -C$dir/{}`: the directory is not one of the known texts, but one that starts like them.
       if (part.chdir?.placeholder) child.cwd = SetOf(knownValues(part.chdir).flatMap(text => this.paths(text, call)), { complete: false, placeholder: true });
-      else if (part.chdir?.filled && !isExact(part.chdir)) child.cwd = Unknown({ filled: true });
+      else if (part.chdir?.filled && !isExact(part.chdir)) {
+        // `env -C$dir env -C {}` is `env -C$dir/{}`.
+        const lead = `${part.chdir.prefix ?? ''}{}${part.chdir.suffix ?? ''}`;
+        const several = !lead.startsWith('/') && (call.cwd.placeholder || knownValues(call.cwd).length > 1) ? this.paths(lead, call) : [];
+        child.cwd = several.length ? SetOf(several, { complete: false, placeholder: true }) : Unknown({ filled: true });
+      }
       const options = [...(part.options ?? [])];
       for (const value of part.assigns ?? []) { const found = /^([A-Za-z_]\w*)=/.exec(textOf(value) ?? value.prefix ?? ''); if (found) this.carrier(found[1], child.assigns.get(found[1]), call); }
       if (options.length && options.some(option => ['xtrace', '?'].includes(option))) { const ps4 = call.assigns.get('PS4'); if (ps4) this.carrier('PS4', ps4, call); }
@@ -355,9 +365,11 @@ class Classifier {
   /** A script file argument: files are out of scope, but a dynamic name or a stream is not. */
   script(value, call, options = []) {
     if (value.hint?.processSubstitution) { this.ask('it runs a program produced by another command', 'O1'); return; }
+    if (knownValues(value).some(text => !text.startsWith('/') && canMatchSecret(baseName(text), { credentialDir: true }))) this.adrift(call, 'a shell');
     for (const text of knownValues(value)) {
       if (text === '/dev/stdin' || text === '-') this.piped(call, 'a shell runs its input', body => this.analyze(body, this.childState(call, options)));
-      else if (this.paths(text, call).some(p => this.isSecret(text, p, call, Boolean(value.globs?.some(glob => glob.matched))))) this.deny('secret', `runs the secret file ${JSON.stringify(text)}`, 'S1');
+      // In a directory that is not known the name alone decides, as for `cat .env`.
+      else if ((knownValues(call.cwd).length ? this.paths(text, call) : [null]).some(p => this.isSecret(text, p, call, Boolean(value.globs?.some(glob => glob.matched))))) this.deny('secret', `runs the secret file ${JSON.stringify(text)}`, 'S1');
     }
     if (!isExact(value) && !this.listing(value, call) && !(value.kind === 'prefix' && this.region(value, call) === 'inside')) this.ask(`the script name ${show(value)} is only known at run time`, 'O1');
   }
@@ -849,7 +861,7 @@ class Classifier {
   operands(name, args, roles, call) {
     const label = name;
     for (const item of roles.reads) { const { value = item, base } = item.kind ? {} : item; this.read(value, call, { sink: roles.sink && !base, what: label }); }
-    for (const value of roles.trees) this.read(value, roles.dir ? this.child(call, { chdir: roles.dir }) : call, { tree: true, sink: true, what: label, excludes: roles.excludes, other: roles.paired ? roles.trees.find(tree => tree !== value) : undefined });
+    for (const [i, value] of roles.trees.entries()) this.read(value, roles.dir ? this.child(call, { chdir: roles.dir }) : call, { tree: true, sink: true, what: label, excludes: roles.treeExcludes?.[i]() ?? roles.excludes, other: roles.paired ? roles.trees.find(tree => tree !== value) : undefined });
     if (roles.shallow) this.readLevel(roles.shallow, call, { what: label, excludes: roles.excludes, paired: roles.paired });
     if (roles.search) this.search(roles.search, call);
     for (const { value, created, base, link, dirs } of roles.overwrites) {
@@ -1021,6 +1033,7 @@ class Classifier {
   }
   mount(value, call) {
     if (value.placeholder && !isExact(value)) this.ask(`the container mounts a path it could not resolve (${show(value)})`, 'S3');
+    if (knownValues(value).some(text => /^\.{1,2}(\/|$)/.test(text))) this.adrift(call, 'a container mount');
     for (const text of knownValues(value)) {
       if (!/^[/.~]/.test(text)) continue;
       for (const target of this.paths(text, call)) {

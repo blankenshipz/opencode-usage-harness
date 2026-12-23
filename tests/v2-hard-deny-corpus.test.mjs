@@ -28,7 +28,7 @@ after(() => {
 });
 
 const corpus = loadCorpus();
-test('the corpus is complete', () => assert.equal(corpus.length, 1307));
+test('the corpus is complete', () => assert.equal(corpus.length, 1315));
 
 for (const entry of corpus) {
   test(`${entry.id} ${entry.expected}:${entry.rule} ${JSON.stringify(entry.command)}`, () => {
