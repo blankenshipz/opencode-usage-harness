@@ -412,7 +412,7 @@ ceiling or a promised percentage saving.
 | **Parent cancellation of own children** | A router or coordinator can call `task_dispatch_cancel {taskId, workKey|sessionID, reason}` to stop a child it dispatched itself (for example after the operator changes the rules). It interrupts the child and its active descendants, rejects their pending permission asks, records `cancelled` with reason, time and caller, and releases the child's ownership and writer leases so a new lane can be admitted. Other sessions' children are refused. See [task cancellation](docs/TASK-CANCELLATION.md). |
 | **Root progress reminders** | Managed root routers receive a concise progress reminder on an existing request after ten minutes without visible text during the current native execution. No timer creates work, changes models, interrupts a tool, or forces a handoff; unavailable timestamps remain unknown. |
 
-Compression only considers results from 4,096 characters up to 1 MiB and requires
+Compression only considers results from 2,048 characters (4,096 for projections that omit values) up to 1 MiB and requires
 at least 512 characters and 15% savings, including retrieval instructions. The
 private original store is bounded (1024 records or 128 MiB); once full, it evicts the oldest
 originals, but never one less than an hour old, and new results pass through when nothing can go. These are character reductions, not measured subscription-token

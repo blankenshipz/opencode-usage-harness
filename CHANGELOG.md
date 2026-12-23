@@ -4,8 +4,10 @@
 
 ### Token savings
 
-- **Compression store keeps accepting results (M1).** A full store now also evicts records older than one hour, oldest first, after unverifiable and week-old ones. Records under an hour old are never evicted; if the rest cannot make room, nothing is deleted. The limit is 1024 records (was 256) or 128 MiB. One record that cannot be deleted no longer blocks the write.
-- **Shorter writer lock.** Record sizes and ages are cached per process, so a write lists the store once instead of reading every record.
+- **Compression store keeps accepting results (M1).** A full store now also evicts records older than one hour, oldest first, after unverifiable and week-old ones. Records under an hour old are never evicted; if the rest cannot make room, nothing is deleted, unless a removal fails partway: records already evicted stay evicted. The limit is 1024 records (was 256) or 128 MiB. One record that cannot be deleted no longer blocks the write.
+- **Shorter writer lock.** Record sizes and ages are cached per process, so a write lists the store once instead of reading every record. The first-write scan runs before the lock, 8 records at a time.
+- **Concurrent results are compressed.** Concurrent results in one process no longer skip compression with `store_busy`; they queue (at most 32).
+- **Projection digest.** Record metadata has a new `projected_digest`, the SHA-256 of the exact text given to the model.
 - **Leftover `.pending-*` directories** older than an hour are removed, at most 8 per write.
 - **Masks keep their originals (L-a).** When masking clears an already-compressed result, it copies the verified original into the mask store instead of pointing at the compression record. Evicting that record no longer changes the masked prefix after a restart. If the record is missing, fails verification or covers only one block of the result, the replaced text is saved instead. Masks made by earlier versions may still be dropped once.
 - **Abandoned mask-state temp files** older than an hour are pruned.
@@ -18,6 +20,14 @@
 ### Tests
 
 - **Symlinks (L-c).** Tests cover symlinked compression records and files, and a symlinked mask store for both writing and pruning.
+
+### Hardening
+
+- **Bounded store reads.** `metadata.json` and duplicate-snapshot reads refuse symlinks, FIFOs and oversize files. Records with such metadata are evicted first; a FIFO there used to block the writer while it held the lock.
+
+### Documentation
+
+- Compression candidates start at 2,048 characters (4,096 for projections that omit values), not 4,096 as the README and compression guide said.
 
 ## 0.4.16 - 2026-12-22
 

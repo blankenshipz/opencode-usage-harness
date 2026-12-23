@@ -387,7 +387,7 @@ test('known records are not read again; records added or removed by another proc
   await fs.writeFile(path.join(directory,name,'metadata.json'),JSON.stringify({created_ms:now}));
  }
  const counted=method=>async(file,...rest)=>{if(/^0{60}/.test(path.relative(directory,String(file))))reads.push(file);return fs[method](file,...rest);};
- const io={...fs,lstat:counted('lstat'),readFile:counted('readFile'),readdir:counted('readdir')};
+ const io={...fs,lstat:counted('lstat'),readFile:counted('readFile'),open:counted('open'),readdir:counted('readdir')};
  const save=reuse(directory,{io,maxRecords:52,now:()=>now});
  assert.equal(await save('one'),'published');assert.equal(reads.length,150);
  reads.length=0;assert.equal(await save('two'),'published');assert.deepEqual(reads,[]);
@@ -398,7 +398,7 @@ test('known records are not read again; records added or removed by another proc
  assert.deepEqual(reads,[]);
 });
 test('a transient read error protects the record for that write only',async t=>{
- for(const method of ['readFile','lstat']){
+ for(const method of ['open','lstat']){
   const {directory}=await fixture(t),now=Date.now(),old=await seedRecord(directory,'a',{created_ms:now-9*DAY});
   let failing=true;
   const io={...fs,[method]:async(file,...rest)=>{if(failing&&String(file).startsWith(path.join(directory,old)))throw Object.assign(new Error('too many open files'),{code:'EMFILE'});return fs[method](file,...rest);}};

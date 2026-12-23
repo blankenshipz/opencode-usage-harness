@@ -7,6 +7,7 @@ import { statePath } from './paths.mjs';
 import { compactToolText, MIN_CANDIDATE_CHARS } from './result-compactor.mjs';
 import { createCompressionDiagnostics } from './compression-diagnostics.mjs';
 import { isNativeAgent } from './agent-mode.mjs';
+import { isUnsafeFileError, readRegularFile } from './bounded-read.mjs';
 
 const digest = text => crypto.createHash('sha256').update(text).digest('hex');
 const key = e => JSON.stringify([e.sessionID, e.messageID, e.id]);
@@ -27,6 +28,14 @@ const ABANDONED_PENDING_AGE_MS = 60 * 60 * 1000;
 const MAX_PENDING_REMOVALS = 8;
 // A lock without a readable PID may be mid-write; treat it as abandoned after this.
 const UNREADABLE_LOCK_AGE_MS = 60 * 1000;
+// Read caps for stored files; src/compression_metrics.py uses the same metadata cap. Inputs
+// are at most 1 MiB, and JSON escaping makes chunks.jsonl at most about six times larger.
+const MAX_METADATA_BYTES = 4096;
+const MAX_ORIGINAL_BYTES = 1024 * 1024;
+const MAX_CHUNKS_BYTES = 8 * 1024 * 1024;
+// Writers of one store in this process, running and waiting.
+const MAX_QUEUED_WRITERS = 32;
+const SCAN_WORKERS = 8;
 // Outputs that must reach the model verbatim: source text that edits anchor on
 // (read) and dispatch, intent, outcome and check-receipt control records.
 // Edit/write/patch confirmations are simply too small to compress.
@@ -82,18 +91,20 @@ export function compressionKind(event) {
 }
 
 // Size and creation time of one published record. `created` is null when the metadata is
-// definitively missing or corrupt. Any other failure (EMFILE, EACCES) is transient: the
-// record still takes a slot, but it is not evictable and is read again on the next write.
+// definitively missing, corrupt or not a small regular file. Any other failure (EMFILE,
+// EACCES) is transient: the record still takes a slot, but it is not evictable and is read
+// again on the next write.
 async function readRecord(io, record) {
   let size = 0;
   try {
     for (const file of await io.readdir(record)) size += (await io.lstat(path.join(record, file))).size;
   } catch (error) { return error.code === 'ENOENT' ? undefined : { size, transient: true }; }
   try {
-    const value = JSON.parse(await io.readFile(path.join(record, 'metadata.json'), 'utf8'))?.created_ms;
+    const value = JSON.parse(await readRegularFile(io, path.join(record, 'metadata.json'), MAX_METADATA_BYTES))?.created_ms;
     return { size, created: Number.isFinite(value) ? value : null };
   } catch (error) {
-    return error.code === 'ENOENT' || error instanceof SyntaxError ? { size, created: null } : { size, transient: true };
+    const unverifiable = error.code === 'ENOENT' || error instanceof SyntaxError || isUnsafeFileError(error);
+    return unverifiable ? { size, created: null } : { size, transient: true };
   }
 }
 
@@ -149,6 +160,22 @@ async function removeStaleLock(io, lockPath) {
   } catch (error) { return error.code === 'ENOENT'; } // Released meanwhile: retry the open.
 }
 
+// Writers in this process take turns, so they do not reject each other on the file lock.
+// Module-level because one process can hold several stores on the same directory.
+const writerQueues = new Map();
+// The result of run() once earlier writers of this directory finish, or undefined when
+// too many are already queued. A failing writer rejects only its own caller.
+function enqueueWriter(directory, run) {
+  const name = path.resolve(directory);
+  const queue = writerQueues.get(name) ?? { tail: Promise.resolve(), waiting: 0 };
+  if (queue.waiting >= MAX_QUEUED_WRITERS) return undefined;
+  writerQueues.set(name, queue);
+  queue.waiting++;
+  const result = queue.tail.then(run).finally(() => { if (--queue.waiting === 0) writerQueues.delete(name); });
+  queue.tail = result.then(() => {}, () => {});
+  return result;
+}
+
 export function createOutputStore(directory = statePath('tool-output-store'), options = {}) {
   const io = options.io ?? fs;
   const maxRecords = options.maxRecords ?? MAX_RECORDS;
@@ -157,10 +184,26 @@ export function createOutputStore(directory = statePath('tool-output-store'), op
   const now = options.now ?? Date.now;
   const minRetentionMs = options.minRetentionMs ?? MIN_RETENTION_MS;
   // Records are published by atomic rename and never modified, so each is read once per
-  // process. Used only under the writer lock. If another process evicts and republishes
-  // the same reference between two writes here, the cached age is too old and the record
-  // may be evicted early; that is rare, bounded to that record and otherwise harmless.
+  // process: by warm() before this store's first write, or by scan() under the writer lock,
+  // which also drops records that have since been removed. If another process evicts and
+  // republishes the same reference between two writes here, the cached age is too old and the
+  // record may be evicted early; that is rare, bounded to that record and otherwise harmless.
   const known = new Map();
+  // Reads the existing records before the first write takes the lock, so a cold scan does not
+  // keep other processes out. Best effort: scan() reads whatever is missing here.
+  const warm = async () => {
+    try {
+      const names = (await io.readdir(directory, { withFileTypes: true }))
+        .filter(entry => entry.isDirectory() && RECORD_NAME.test(entry.name)).map(entry => entry.name);
+      await Promise.all(Array.from({ length: SCAN_WORKERS }, async () => {
+        for (let name; (name = names.pop()) !== undefined;) {
+          const record = await readRecord(io, path.join(directory, name));
+          if (record && !record.transient) known.set(name, record);
+        }
+      }));
+    } catch { /* scan() reports a real failure. */ }
+  };
+  let warming;
   // Every published record, including those that could not be read this time.
   const scan = async entries => {
     const records = new Map();
@@ -175,24 +218,9 @@ export function createOutputStore(directory = statePath('tool-output-store'), op
     for (const name of known.keys()) if (!records.has(name)) known.delete(name);
     return records;
   };
-  return async (event, index, original, compacted, onSkip = () => {}) => {
-    const skip = reason => { try { onSkip(reason); } catch {} return undefined; };
-    const hash = digest(original);
-    const reference = digest(JSON.stringify([event.sessionID, event.messageID, event.id, index, hash]));
-    const destination = path.join(directory, reference);
-    const chunksPath = path.join(destination, 'chunks.jsonl');
-    const preservation = compacted.preservation ?? (compacted.lossless === false
-      ? 'unchanged context omitted; every file, hunk, and changed line retained; this preview is not an applyable patch.'
-      : 'all values/entries retained.');
-    // Keep the marker short: it is paid on every projection.
-    const projected = `${compacted.text}\n${marker} ${compacted.strategy}; ${preservation} Original: native read ${chunksPath} offset=1 limit=3; strip "N: " prefixes, JSON-decode each line, concatenate. Snapshot, not current source.]`;
-    // Include the retrieval instructions in the saving; compression must pay for itself.
-    if (Buffer.byteLength(projected) > 24 * 1024 || projected.split('\n').length > 1500) return skip('projection_over_budget');
-    if (original.length - projected.length < 512 || projected.length > original.length * 0.85) return skip('no_net_saving');
-    await io.mkdir(directory, { recursive: true, mode: 0o700 });
-    if ((await io.lstat(directory)).isSymbolicLink()) throw new Error('unsafe output store');
-    await io.chmod(directory, 0o700);
-    // Nonblocking writer lock: optional compression never waits behind another call.
+  // Runs in this process's writer queue, one call at a time per directory.
+  const publish = async ({ event, original, compacted, projected, hash, reference, destination, chunksPath, skip }) => {
+    // Nonblocking between processes: optional compression never waits for another one.
     const lockPath = path.join(directory, '.writer.lock');
     let lock;
     for (let attempt = 0; !lock; attempt++) {
@@ -209,12 +237,15 @@ export function createOutputStore(directory = statePath('tool-output-store'), op
         for (const file of [destination, path.join(destination, 'metadata.json'), path.join(destination, 'original.txt'), chunksPath]) {
           if ((await io.lstat(file)).isSymbolicLink()) throw new Error('unsafe cached artifact');
         }
-        const saved = JSON.parse(await io.readFile(path.join(destination, 'metadata.json'), 'utf8'));
+        const saved = JSON.parse(await readRegularFile(io, path.join(destination, 'metadata.json'), MAX_METADATA_BYTES));
         if (saved.digest === hash && saved.projected_chars === projected.length &&
-            digest(await io.readFile(path.join(destination, 'original.txt'), 'utf8')) === hash &&
-            digest(await io.readFile(chunksPath, 'utf8')) === saved.chunks_digest) return projected;
+            digest(await readRegularFile(io, path.join(destination, 'original.txt'), MAX_ORIGINAL_BYTES)) === hash &&
+            digest(await readRegularFile(io, chunksPath, MAX_CHUNKS_BYTES)) === saved.chunks_digest) return projected;
         return skip('snapshot_conflict');
-      } catch (error) { if (error.code !== 'ENOENT') throw error; }
+      } catch (error) {
+        if (isUnsafeFileError(error)) throw new Error('unsafe cached artifact');
+        if (error.code !== 'ENOENT') throw error;
+      }
       const entries = await io.readdir(directory, { withFileTypes: true });
       await removeAbandonedPending(io, directory, entries, now());
       const records = await scan(entries);
@@ -232,7 +263,8 @@ export function createOutputStore(directory = statePath('tool-output-store'), op
       const chunkText = chunks.join('\n') + '\n';
       const created = now();
       const metadata = JSON.stringify({ version: 1, reference, session_id: event.sessionID, created_ms: created,
-        strategy: compacted.strategy, digest: hash, chunks_digest: digest(chunkText), original_chars: original.length, projected_chars: projected.length });
+        strategy: compacted.strategy, digest: hash, chunks_digest: digest(chunkText), original_chars: original.length, projected_chars: projected.length,
+        projected_digest: digest(projected) }); // Binds the record to the exact model-facing text.
       const bytes = Buffer.byteLength(original) + Buffer.byteLength(chunkText) + Buffer.byteLength(metadata);
       if (records.size >= maxRecords || used + bytes > maxBytes) {
         const candidates = evictionCandidates(records, created, minRetentionMs).filter(x => x.name !== reference);
@@ -242,7 +274,8 @@ export function createOutputStore(directory = statePath('tool-output-store'), op
         let blocked;
         while (records.size >= maxRecords || used + bytes > maxBytes) {
           // Before each deletion, check that the remaining candidates can make room:
-          // nothing is lost when they cannot. A failed removal moves on to the next one.
+          // nothing is deleted when they cannot. A failed removal moves on to the next one, and
+          // if the rest then cannot make room, records already evicted stay evicted.
           if (records.size - reclaimableRecords >= maxRecords) { blocked = 'store_record_limit'; break; }
           if (used - reclaimableBytes + bytes > maxBytes) { blocked = 'store_byte_limit'; break; }
           const { name, tier, size } = candidates.shift();
@@ -277,6 +310,27 @@ export function createOutputStore(directory = statePath('tool-output-store'), op
       if (temporary) await io.rm(temporary, { recursive: true, force: true }).catch(() => {});
       await lock.close(); await io.unlink(lockPath).catch(() => {});
     }
+  };
+  return async (event, index, original, compacted, onSkip = () => {}) => {
+    const skip = reason => { try { onSkip(reason); } catch {} return undefined; };
+    const hash = digest(original);
+    const reference = digest(JSON.stringify([event.sessionID, event.messageID, event.id, index, hash]));
+    const destination = path.join(directory, reference);
+    const chunksPath = path.join(destination, 'chunks.jsonl');
+    const preservation = compacted.preservation ?? (compacted.lossless === false
+      ? 'unchanged context omitted; every file, hunk, and changed line retained; this preview is not an applyable patch.'
+      : 'all values/entries retained.');
+    // Keep the marker short: it is paid on every projection.
+    const projected = `${compacted.text}\n${marker} ${compacted.strategy}; ${preservation} Original: native read ${chunksPath} offset=1 limit=3; strip "N: " prefixes, JSON-decode each line, concatenate. Snapshot, not current source.]`;
+    // Include the retrieval instructions in the saving; compression must pay for itself.
+    if (Buffer.byteLength(projected) > 24 * 1024 || projected.split('\n').length > 1500) return skip('projection_over_budget');
+    if (original.length - projected.length < 512 || projected.length > original.length * 0.85) return skip('no_net_saving');
+    await io.mkdir(directory, { recursive: true, mode: 0o700 });
+    if ((await io.lstat(directory)).isSymbolicLink()) throw new Error('unsafe output store');
+    await io.chmod(directory, 0o700);
+    await (warming ??= warm());
+    const job = { event, original, compacted, projected, hash, reference, destination, chunksPath, skip };
+    return enqueueWriter(directory, () => publish(job)) ?? skip('store_busy');
   };
 }
 
