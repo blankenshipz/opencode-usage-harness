@@ -51,6 +51,18 @@ function sharedOption(value, { short, attached, known }) {
   }
   return null;
 }
+/** The options in a word such as `-F"$x"` or `-rA$n`, of which only the value at the end is not known, or null. */
+function attachedOption(value, { short, attached }) {
+  if (value.kind !== 'prefix' || !/^-[A-Za-z]/.test(value.prefix)) return null;
+  const { kind: _kind, prefix, ...rest } = value;
+  const opts = [];
+  for (let j = 1; j < prefix.length && /\w/.test(prefix[j]); j += 1) {
+    const name = `-${prefix[j]}`;
+    if (short.includes(prefix[j]) || attached.includes(prefix[j])) return [...opts, { name, value: Prefix(prefix.slice(j + 1), rest) }];
+    opts.push({ name });
+  }
+  return null;
+}
 /**
  * getopt-style split. short: letters that take a value; long: long options that take a value;
  * attached: letters whose optional value is only what follows in the same word (`-U3`);
@@ -69,6 +81,8 @@ export function parseArgs(args, { short = '', attached = '', long = [], flags = 
       add({ name: resolveLong(/^--[\w-]+/.exec(args[i].prefix)[0], known), value: afterLead(args[i], /^--[\w-]+=/) });
       continue;
     }
+    const unknown = text === null ? attachedOption(args[i], { short, attached }) : null;
+    if (unknown) { add(...unknown); continue; }
     const shared = text === null ? sharedOption(args[i], { short, attached, known }) : null;
     if (shared) {
       add(...shared);
@@ -163,7 +177,7 @@ const AG = { short: 'ABCGgmpW', long: ['--after', '--before', '--context', '--de
 const ACK = { short: 'ABCgmtT', long: ['--after-context', '--before-context', '--context', '--match', '--max-count', '--output', '--pager', '--type', '--type-add', '--type-set', '--type-del', '--ignore-dir', '--ignore-directory', '--ignore-file', '--files-from', '--ackrc'],
   flags: ['--count', '--follow', '--invert-match', '--files-with-matches', '--files-without-matches', '--literal', '--ignore-case'] };
 // yq v4, with -L of the jq wrapper of the same name. -s is not listed: there it is --slurp, in v4 --split-exp.
-const YQ = { short: 'fLopI', long: ['--from-file', '--front-matter', '--output-format', '--input-format', '--indent', '--split-exp', '--split-exp-file', '--expression', '--csv-separator', '--tsv-separator', '--xml-attribute-prefix', '--xml-content-name', '--xml-directive-name', '--xml-proc-inst-prefix', '--lua-prefix', '--lua-suffix', '--properties-separator'],
+const YQ = { short: 'fLopI', long: ['--from-file', '--front-matter', '--output-format', '--input-format', '--indent', '--split-exp', '--split-exp-file', '--expression', '--csv-separator', '--tsv-separator', '--xml-attribute-prefix', '--xml-content-name', '--xml-directive-name', '--xml-proc-inst-prefix', '--lua-prefix', '--lua-suffix', '--properties-separator', '--shell-key-separator'],
   flags: ['--null-input', '--inplace', '--exit-status', '--no-colors', '--colors', '--no-doc', '--prettyPrint', '--unwrapScalar', '--verbose', '--nul-output', '--string-interpolation'] };
 const CP = { short: 'St', long: ['--suffix', '--target-directory', '--mode', '--owner', '--group'], flags: ['--recursive', '--archive', '--symbolic-link', '--link', '--force', '--no-target-directory', '--reflink', '--remove-destination', '--backup', '--preserve', '--parents', '--dereference', '--no-clobber', '--update', '--verbose', '--interactive'] };
 export const CURL = { short: 'AbcCdDeEFHKmoPQrTuUwxXyYz', long: ['--data', '--data-binary', '--data-ascii', '--data-raw', '--data-urlencode', '--json', '--form', '--form-string', '--upload-file', '--output', '--output-dir', '--url', '--url-query', '--header',
@@ -231,6 +245,26 @@ function rsyncExcludes(parsed) {
     : name === '--include-from' || (/^(-f|--filter)$/.test(name) && !/^(-|exclude)[ ,_]/.test(textOf(value ?? Unknown()) ?? '')));
   const end = parsed.opts.findIndex(lets);
   return optValues({ opts: end < 0 ? parsed.opts : parsed.opts.slice(0, end) }, '--exclude').filter(value => !textOf(value)?.startsWith('./'));
+}
+/**
+ * `--include='src/***' --exclude='*'` copies src only: the entries of a source that such rules let through, each with everything
+ * below it, or null when the rules are not of that form. What is not let through at the top is not entered, so a deeper
+ * include (`a/b/***`) adds nothing by itself. A plain name (`a`, `a/`) may be a directory that a later include reaches into.
+ */
+function rsyncOnly(parsed) {
+  const rules = parsed.opts.filter(({ name }) => /^(--(include|exclude|filter|files-from)|--(include|exclude)-from|--cvs-exclude|--rel.*|-[fFCR])$/.test(name));
+  if (!rules.every(({ name, value }) => /^--(include|exclude)$/.test(name) && value && certain(value) && textOf(value) !== '!')) return null;
+  const end = rules.findIndex(({ name, value }) => name === '--exclude' && textOf(value) === '*');
+  const before = rules.slice(0, Math.max(end, 0));
+  if (!before.every(({ name }) => name === '--include')) return null;
+  const entries = new Set();
+  let whole = false;
+  for (const { value } of before) {
+    const [, first, more, below] = /^\/?([\w.+-]+)((?:\/[\w.+-]+)*)(\/|\/\*{2,3})?$/.exec(textOf(value)) ?? [];
+    if (first && !`${first}${more}`.split('/').some(part => /^\.{1,2}$/.test(part))) { whole ||= Boolean(below?.includes('*')); if (!more) entries.add(first); }
+    else if (first || textOf(value).endsWith('/') || !neverSecret(textOf(value))) return null; // `*/`: every directory is entered
+  }
+  return whole ? [...entries] : null;
 }
 /** lead: the options that TAR_OPTIONS puts before the arguments. */
 function tarRoles(args, lead = []) {
@@ -432,7 +466,11 @@ export function operandRoles(name, args) {
       const target = parsed.operands.length > 1 ? parsed.operands.at(-1) : null;
       const sources = target ? parsed.operands.slice(0, -1) : parsed.operands;
       const dry = hasOpt(parsed, '-n', '--dry-run');
-      return roles({ trees: sources.filter(value => !isRemote(value)), excludes: rsyncExcludes(parsed), used: leftOut(args, parsed, '--exclude'), texts: optValues(parsed, '-e', '--rsh', '--rsync-path'), stdinNames: optValues(parsed, '--files-from'),
+      const local = sources.filter(value => !isRemote(value));
+      // The rules are relative to a source only when its content is what is copied: `dir/`, `.`.
+      const only = local.every(value => /(^|\/)\.?$/.test(textOf(value) ?? '-')) ? rsyncOnly(parsed) : null;
+      const trees = only ? local.flatMap(value => only.map(entry => Lit(`${textOf(value).replace(/\/$/, '')}/${entry}`))) : local;
+      return roles({ trees, excludes: only ? [] : rsyncExcludes(parsed), used: leftOut(args, parsed, '--exclude'), texts: optValues(parsed, '-e', '--rsh', '--rsync-path'), stdinNames: optValues(parsed, '--files-from'),
         writeDirs: target && !dry && !isRemote(target) ? [target] : [], remoteDeletes: removing && !dry && target && isRemote(target) ? [target] : [], moves: hasOpt(parsed, '--remove-source-files') ? sources.filter(value => !isRemote(value)) : [] });
     }
     case 'scp': case 'sftp': {
@@ -552,6 +590,7 @@ function xargs(args, call) {
     if (/^-[0rtpxo]*[IanPLsdE]$/.test(text) || (XARGS.long.includes(resolveLong(text, [...XARGS.long, ...XARGS.flags])))) { i += 1; if (args[i]) list.push(args[i]); }
   }
   const parsed = parseArgs(list, XARGS);
+  if (!optValues(parsed, '-I', '--replace').every(certain)) return [{ text: Unknown() }]; // which words are replaced is not known
   token = textOf(optValues(parsed, '-I', '--replace')[0]) ?? token;
   const delimiter = optValues(parsed, '-d', '--delimiter');
   const known = !hasOpt(parsed, '-a', '--arg-file') && !delimiter.some(value => !['\\n', '\n', '\\0'].includes(textOf(value)));
@@ -561,7 +600,9 @@ function xargs(args, call) {
   const size = token || lines || hasOpt(parsed, '-L', '--max-lines') ? 1 : each >= 1 ? Math.floor(each) : Infinity;
   const build = some => ({ argv: substituteItems(parsed.rest, token, some) ?? [...parsed.rest, ...(token ? [] : some)], stdin: null });
   // -I and -d '\n' take a whole line as one item. The words are judged as well.
-  const whole = token || delimiter.length ? wholeLines(call, known) : [];
+  // With -0 the whole input is one item, unless it has a NUL: then it is not a known one.
+  const zero = hasOpt(parsed, '-0', '--null') || delimiter.some(value => textOf(value) === '\\0');
+  const whole = [...(token || delimiter.length ? wholeLines(call, known) : []), ...(zero && known ? call.whole?.() ?? [] : [])];
   // -s: a command line that is longer is split between any two items, so each item is judged alone too.
   const limits = optValues(parsed, '-s', '--max-chars');
   const limited = list => limits.length > 0 && size > 1 && !(parsed.rest.every(certain)
@@ -654,6 +695,16 @@ export function parseFind(args) {
 const DOCKER_VALUE = ['--volume', '--workdir', '--env', '--env-file', '--name', '--publish', '--network', '--net', '--user', '--mount', '--entrypoint', '--platform', '--label', '--memory', '--cpus', '--gpus', '--ulimit', '--add-host', '--device', '--shm-size', '--restart',
   '--log-driver', '--log-opt', '--cap-add', '--cap-drop', '--security-opt', '--tmpfs', '--hostname', '--ipc', '--pid', '--dns', '--link', '--volumes-from', '--cidfile', '--pull', '--runtime', '--stop-signal', '--expose', '--group-add', '--userns', '--cgroupns', '--index'];
 const DOCKER_GLOBAL = { short: 'HlfpcnT', long: ['--host', '--context', '--config', '--log-level', '--file', '--project-name', '--project-directory', '--env-file', '--profile', '--namespace', '--kubeconfig', '--cluster'] };
+/** The host directory of a --mount value, with what is not known of it (`src=~/{}`); as docker, the last `src=` counts. */
+function mountSource(value) {
+  const key = /^(?:[\s\S]*,)?(?:source|src)=/i;
+  const cut = text => Lit(text.replace(key, '').split(',')[0]);
+  // `type=$t,src=dir`: after the part that is not known.
+  if (/,(?:source|src)=/i.test(value.suffix ?? '')) return [cut(value.suffix)];
+  if (value.kind === 'prefix' && /(?:^|,)(?:source|src)=[^,]*,/i.test(value.prefix)) return [cut(value.prefix)];
+  const found = afterLead(value, key);
+  return found ? [cutAt(found, /,/)] : [];
+}
 function container(name, args) {
   let parsed = strip(args, DOCKER_GLOBAL);
   let [verb, ...rest] = parsed.rest;
@@ -668,7 +719,7 @@ function container(name, args) {
   const [entry] = optValues(run, '--entrypoint');
   const inner = run.rest.slice(1);
   const mounts = [...optValues(run, '-v', '--volume').map(value => cutAt(value.kind === 'prefix' && value.prefix.includes(':') ? Lit(value.prefix) : value, /:/)),
-    ...optValues(run, '--mount').flatMap(value => knownValues(value).flatMap(text => { const found = /(?:^|,)(?:source|src)=([^,]*)/.exec(text); return found ? [Lit(found[1])] : []; }))];
+    ...optValues(run, '--mount').flatMap(mountSource)];
   return [{ mounts }, ...argv(entry ? [entry, ...inner] : inner, { container: true })];
 }
 

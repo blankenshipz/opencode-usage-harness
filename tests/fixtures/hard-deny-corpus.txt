@@ -1320,3 +1320,12 @@ SECRET-268 ¦ D:S ¦ cd /home/box/other && tar cf - --exclude=key.pem -C ops . -
 SECRET-269 ¦ D:S ¦ cd /home/box/other && printf 'key.pem\nzzz\n' | xargs -s 32 diff -rN ops nope -x ¦ [W10] [fx] -s splits the items
 SECRET-270 ¦ D:S ¦ cd /home/box/other && echo 'cat ops/key.pem' | xargs -I{} sh -c '{}' ¦ [W10] [fx] an item is a whole line
 BENIGN-358 ¦ A:- ¦ cd /home/box/other && TAR_OPTIONS=-v tar cf - --exclude=key.pem ops ¦ [W10] [fx] an option that changes nothing
+SECRET-271 ¦ D:S ¦ cd /home/box/other && awk -F"$sep" 'BEGIN{while((getline l < "ops/key.pem")>0) print l}' ¦ [W10] [fx] an attached value that is not known
+SECRET-272 ¦ D:S ¦ cd /home/box/other && grep -rA$N "" . ¦ [W10] [fx] an attached value that is not known
+SECRET-273 ¦ D:S ¦ cd /home/box/other && git diff ops ../hd/linked ¦ [W10] [fx] a path outside the repository: as --no-index
+SECRET-274 ¦ D:S ¦ cd /home/box/other && git grep -O'cat ops/key.pem' x ¦ [W10] [fx] the pager is a command
+SECRET-275 ¦ D:S ¦ yq --shell-key-separator _ -n env ¦ [W10] an option that takes a value
+SECRET-276 ¦ D:S ¦ yq -n 'eval("env")' ¦ [W10] an expression in a string
+SECRET-277 ¦ K:S ¦ ls -A ~ | xargs -I{} docker run -v /home/box/{}:/x alpine true ¦ [W10] an entry of the home directory
+BENIGN-359 ¦ A:- ¦ rsync -a --include='src/***' --exclude='*' ./ /tmp/x/ ¦ [W10] only src is copied
+BENIGN-360 ¦ A:- ¦ printf '%s\n' {1..20} | xargs -I{} python3 -c 'print({})' ¦ [W10] every program text is known

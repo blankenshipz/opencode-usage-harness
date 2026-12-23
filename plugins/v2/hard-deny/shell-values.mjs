@@ -65,9 +65,9 @@ export function mergeTaint(...taints) {
 export function knownValues(value) {
   return value.kind === 'lit' ? [value.value] : value.kind === 'set' ? value.values : [];
 }
-/** True when knownValues() is the full list. */
 /** What says that a directory came from an item of parallel or xargs that is not known; one reached from it is not known either. */
 export const unfilled = ({ placeholder, filled }) => ({ ...(placeholder && { placeholder }), ...(filled && { filled }) });
+/** True when knownValues() is the full list. */
 export const isExact = value => value.kind === 'lit' || (value.kind === 'set' && value.complete);
 
 function commonPrefix(texts) {

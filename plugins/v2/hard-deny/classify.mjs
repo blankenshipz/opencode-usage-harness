@@ -299,10 +299,12 @@ class Classifier {
     if (alias && this.aliases++ < 20) this.text(args.every(arg => arg.kind === 'lit') ? Lit([alias, ...args.map(arg => quote(arg.value))].join(' ')) : Lit(alias), { ...this.childState(call), stdin: call.stdin });
     this.leaks(name, args, call);
     if (name === 'git') { this.git(args, call); return; }
-    const inner = peelWrapper(name, args, { items: known => this.items(call, known), lines: known => this.lines(call, known), program: this.hasProgram(call) });
+    const inner = peelWrapper(name, args, { items: known => this.items(call, known), lines: known => this.lines(call, known), whole: () => this.whole(call), program: this.hasProgram(call) });
     if (inner) { this.wrapped(name, args, inner, call); return; }
     switch (name) {
       case 'source': case '.': this.source(args, call); return;
+      // The evaluator follows a plain `eval`; here it is what `parallel` runs.
+      case 'eval': if (call.peeled && args.length) this.text(joinWords(args), this.childState(call)); return;
       case 'alias':
         for (const value of args) for (const text of knownValues(value)) { const found = /^[^=]+=([\s\S]*)$/.exec(text); if (found) this.provenOnly(() => this.text(Lit(found[1]), this.childState(call))); }
         return;
@@ -451,6 +453,11 @@ class Classifier {
   lines(call, known) {
     const text = known ? this.stdinText(call) : null;
     return text === null || /['"\\]/.test(text) ? [] : text.split('\n').map(line => line.trimStart()).filter(Boolean).map(line => Lit(line));
+  }
+  /** A known stdin of several words as one item, as xargs -0 takes it. */
+  whole(call) {
+    const text = this.stdinText(call);
+    return text !== null && /\s/.test(text.trim()) ? [Lit(text)] : [];
   }
 
   // --- listings: what a feeder command prints ---
@@ -1055,6 +1062,9 @@ class Classifier {
   mount(value, call) {
     if (value.placeholder && !isExact(value)) this.ask(`the container mounts a path it could not resolve (${show(value)})`, 'S3');
     if (knownValues(value).some(text => /^\.{1,2}(\/|$)/.test(text))) this.adrift(call, 'a container mount');
+    // `-v ~/{}:/x`: one of the entries of a directory that holds credential directories.
+    const dir = value.filled && value.prefix?.slice(0, value.prefix.lastIndexOf('/') + 1);
+    if (dir && this.paths(dir, call).some(target => inCredentialDir(target, this.home, { links: this.links }) || aboveCredentials(target, this.home, { links: this.links }))) this.ask(`the container mounts a path it could not resolve (${show(value)})`, 'S3');
     for (const text of knownValues(value)) {
       if (!/^[/.~]/.test(text)) continue;
       for (const target of this.paths(text, call)) {
@@ -1090,11 +1100,20 @@ class Classifier {
     }
     if (JQ.test(name)) {
       const { data } = operandRoles(name === 'yq' ? name : 'jq', args);
-      for (const program of data.flatMap(knownValues)) {
+      const programs = data.flatMap(knownValues);
+      const stated = programs.length;
+      for (const program of programs) {
         const found = analyzeJq(program);
         if (found.environment) this.dump(`${name} prints the environment or a secret variable`, call);
         else if (found.computed) this.ask(`${name} prints a variable named at run time`, 'S4');
         if (name !== 'yq') continue;
+        // yq: eval("...") runs its text as an expression.
+        for (const [, literal] of program.matchAll(/\beval\s*\(\s*(?:"([^"\\]*)"\s*\))?/g)) {
+          if (literal === undefined || programs.length >= stated + 100) this.ask('yq evaluates an expression named at run time', 'S4');
+          else programs.push(literal);
+        }
+        // `"$GITHUB_" + "TOKEN" | envsubst`: the name is put together. `"$HOME" + "/x"` adds nothing to it.
+        if (/\benvsubst\b/.test(program) && (/\$\{?\w*(?:"\s*\+(?!\s*"[^\w"\\])|\\)/.test(program) || (/\bjoin\b/.test(program) && /\$\{?\w*"\s*,/.test(program)))) this.ask('yq prints a variable named at run time', 'S4');
         // yq: envsubst fills in "$NAME" from the environment, load(), load_str(), strload(), ... read a file.
         if (/\benvsubst\b/.test(program) && [...program.matchAll(/\$\{?([A-Za-z_]\w*)/g)].some(([, variable]) => isSecretName(variable))) this.dump('yq prints a secret variable', call);
         for (const [, literal] of program.matchAll(/\b(?:(?:str|xml|props?|base64)_?)?load(?:_?(?:str|xml|x|props?|base64))?\s*\(\s*(?:"([^"\\]*)"\s*\))?/g)) {
@@ -1388,6 +1407,10 @@ class Classifier {
         parsed.operands = parsed.operands.filter(value => afterDashes.has(value) || !/^[()]$/.test(textOf(value) ?? ''));
         const paths = hasOpt(parsed, '-e', '-f') ? parsed.operands : parsed.operands.slice(1);
         for (const value of paths) this.read(value, call, { what: 'git grep' });
+        const files = optValues(parsed, '-f');
+        const fromStdin = files.filter(value => textOf(value) === '-');
+        for (const value of files) if (!fromStdin.includes(value)) this.read(value, call, { sink: true, what: 'git grep -f' });
+        for (const value of optValues(parsed, '-O', '--open-files-in-pager')) this.runs(value, call);
         if (hasOpt(parsed, '--no-index', '--untracked')) {
           // `--not` inverts one pattern; which lines are left is not worked out. -O shows whole files, also with -l.
           const pager = hasOpt(parsed, '-O', '--open-files-in-pager');
@@ -1399,14 +1422,16 @@ class Classifier {
           const names = lastOf(parsed, ['-l', '--name-only', '--files-with-matches'], ['--no-name-only', '--no-files-with-matches']) || lastOf(parsed, ['-L', '--files-without-match'], ['--no-files-without-match']);
           if (names && !pager) opts.push({ name: '-l' });
           const quiet = !pager && (lastOf(parsed, ['-q', '--quiet'], ['--no-quiet']) || lastOf(parsed, ['-c', '--count'], ['--no-count']));
-          this.search({ name: 'git grep', parsed: { opts, operands: [] }, patterns: hasOpt(parsed, '-e') ? optValues(parsed, '-e') : parsed.operands.slice(0, 1), paths, recursive: true, quiet }, call);
+          const fed = fromStdin.length ? this.stdinText(call) : null;
+          const patterns = hasOpt(parsed, '-e', '-f') ? [...optValues(parsed, '-e'), ...(fed ? fed.replace(/\n$/, '').split('\n').map(line => Lit(line)) : [])] : parsed.operands.slice(0, 1);
+          this.search({ name: 'git grep', parsed: { opts, operands: [] }, patterns, paths, recursive: true, quiet }, call);
         }
         return;
       }
       case 'diff': {
         // Outside the index git compares two trees with everything below them, and prints files that only one of them has.
         const parsed = parseArgs(args, GIT_DIFF);
-        if (hasOpt(parsed, '--no-index') && !this.namesOnly(parsed)) for (const value of parsed.operands) this.read(value, call, { tree: true, sink: true, what: 'git diff --no-index' });
+        if ((hasOpt(parsed, '--no-index') || this.outsideRepository(parsed, call, where)) && !this.namesOnly(parsed)) for (const value of parsed.operands) this.read(value, call, { tree: true, sink: true, what: 'git diff --no-index' });
         this.secretArguments('git', args, call);
         return;
       }
@@ -1417,6 +1442,19 @@ class Classifier {
         this.secretArguments('git', args, call);
       }
     }
+  }
+  /** `git diff a ../b`: of two paths, one outside the repository (or no repository at all) makes git compare them as --no-index does. */
+  outsideRepository(parsed, call, { workTree, gitDir }) {
+    if (parsed.operands.length !== 2 || call.remote || call.container || !isExact(call.cwd) || (workTree && !isExact(workTree))) return false;
+    return knownValues(call.cwd).some(cwd => {
+      const tops = workTree ? knownValues(workTree).map(text => joinPath(cwd, text)) : [gitDir ? cwd : this.gitInfo(cwd)?.toplevel].filter(Boolean);
+      const real = target => resolvePhysical(target, { links: this.links });
+      // A path may be written by way of a symlink to the checkout, and a link in the checkout is a path in it.
+      const within = target => tops.some(top => contains(path.posix.normalize(top), path.posix.normalize(target)) || contains(real(top), real(target)));
+      // A revision (`git diff main ops`) is no path that exists.
+      const operands = parsed.operands.map(value => knownValues(value).map(text => joinPath(cwd, text)).filter(target => this.mayHold(target)));
+      return operands.every(targets => targets.length) && operands.flat().some(target => !within(target));
+    });
   }
   /**
    * `git diff` prints no file contents. In git, -s drops every format given before it and -p drops an earlier -s;
@@ -1524,10 +1562,11 @@ class Classifier {
     }
   }
   awk(name, args, call) {
-    const parsed = parseArgs(args, { short: `vFfei${name === 'mawk' ? 'W' : ''}`, long: ['--assign', '--field-separator', '--file', '--source', '--include', '--load'], stop: false });
+    const parsed = parseArgs(args, { short: `vFfeilE${name === 'mawk' ? 'W' : ''}`, long: ['--assign', '--field-separator', '--file', '--source', '--include', '--load', '--exec'], stop: false });
     // Options end at the program: `awk '{print}' -x` passes -x to the program.
     const programs = optValues(parsed, '-e', '--source');
-    const files = optValues(parsed, '-f', '--file');
+    const files = optValues(parsed, '-f', '--file', '-E', '--exec');
+    const libraries = optValues(parsed, '-i', '--include').filter(value => textOf(value) !== 'inplace');
     const operands = [...parsed.operands];
     if (!programs.length && !files.length && operands.length) programs.push(operands.shift());
     const inPlace = optValues(parsed, '-i', '--include').some(value => textOf(value) === 'inplace');
@@ -1544,6 +1583,7 @@ class Classifier {
       if (!isExact(value) && (value.kind === 'unknown' ? !value.suffix : /system|getline|ENVIRON|\|/.test(value.prefix ?? ''))) this.ask('the awk program is only known at run time', 'O1');
     }
     for (const value of files) { if (/^(-|\/dev\/stdin)$/.test(textOf(value) ?? '')) this.piped(call, 'awk runs its input', run); else this.read(value, call, { sink: true, what: 'awk' }); }
+    for (const value of libraries) this.read(value, call, { sink: true, what: 'awk --include' });
     for (const value of operands) {
       if (/^[A-Za-z_]\w*=/.test(textOf(value) ?? value.prefix ?? '')) continue;
       this.read(value, call, { sink: !inPlace, what: 'awk' });
@@ -1586,6 +1626,8 @@ class Classifier {
     if (codes.length) {
       const text = joinLines(codes);
       if (text !== null) run(text);
+      // `python3 -c "print($i)"` in a loop: every text is known. With a placeholder in them they are not what runs.
+      else if (codes.length === 1 && isExact(codes[0]) && !codes[0].multi && !codes[0].placeholder) for (const code of knownValues(codes[0])) run(code);
       else { this.provenOnly(() => { for (const value of codes) for (const code of knownValues(value)) run(code); }); this.ask(`${name} code is only known at run time`, 'O1'); }
     } else if (!script || /^(-|\/dev\/stdin)$/.test(textOf(script) ?? '')) {
       if (this.hasProgram(call)) this.piped(call, `${name} runs its input`, run);
