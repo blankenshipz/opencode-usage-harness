@@ -147,6 +147,23 @@ class InstallerTests(unittest.TestCase):
         self.assertEqual(INSTALL.swap_pointers(self.prefix), "1.0.0")
         self.assertEqual(names(), ("1.0.0", "1.1.0"))
 
+    def test_pointer_swap_honours_an_ignored_sighup(self):
+        for version in ("1.0.0", "1.1.0"):
+            self.assertEqual(self.invoke("install", "--source", str(self.source(version))).returncode, 0)
+        self.addCleanup(signal.signal, signal.SIGHUP, signal.signal(signal.SIGHUP, signal.SIG_IGN))  # as under nohup
+        real_link, calls = INSTALL.atomic_link, []
+
+        def link(path, target):
+            calls.append(path.name)
+            if len(calls) == 2:
+                os.kill(os.getpid(), signal.SIGHUP)
+            return real_link(path, target)
+        with mock.patch.object(INSTALL, "atomic_link", side_effect=link):
+            self.assertEqual(INSTALL.swap_pointers(self.prefix), "1.0.0")
+        self.assertEqual(calls, ["current", "previous"])
+        self.assertEqual(tuple((self.prefix / name).resolve().name for name in ("current", "previous")), ("1.0.0", "1.1.0"))
+        self.assertIs(signal.getsignal(signal.SIGHUP), signal.SIG_IGN)
+
     def test_failed_link_replace_leaves_no_temporary_link(self):
         self.prefix.mkdir()
         INSTALL.atomic_link(self.prefix / "current", self.root / "old")

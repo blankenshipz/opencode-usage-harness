@@ -1,6 +1,7 @@
 import tests  # noqa: F401  isolation guard: fresh temp HARNESS_STATE_DIR, refuses a live one
 """Fable dec8 a2 H1/H2/M1/M2/L1/L2/L4 and a5 M2: deploy partial failures restore the exact pre-deploy state."""
 import contextlib
+import errno
 import io
 import json
 import os
@@ -280,6 +281,19 @@ class DeploySafetyTests(unittest.TestCase):
                 contextlib.redirect_stderr(io.StringIO()):
             self.assertEqual(INSTALL.main(["--prefix", str(self.prefix), "deploy", "0.4.0"]), 128 + signal.SIGHUP)
 
+    def test_deploy_honours_an_ignored_sighup(self):
+        self.addCleanup(signal.signal, signal.SIGHUP, signal.signal(signal.SIGHUP, signal.SIG_IGN))  # as under nohup
+        sent = []
+
+        def hang_up():
+            sent.append(signal.SIGHUP)
+            os.kill(os.getpid(), signal.SIGHUP)
+        code, out, err = self.deploy(self.runner(on_configure=hang_up))
+        self.assertEqual(code, 0, err)
+        self.assertEqual(sent, [signal.SIGHUP])
+        self.assertEqual(self.links(), ("0.4.0", "0.3.9"))
+        self.assertIs(signal.getsignal(signal.SIGHUP), signal.SIG_IGN)
+
     # --- restore error handling (0.4.13, Fable 0.4.12 Low) ------------------------------------------------
     def test_restore_oserror_reports_restore_failed_with_exit_9_and_is_not_retried(self):
         calls = []
@@ -460,6 +474,44 @@ class DeploySafetyTests(unittest.TestCase):
         self.assertIn("pruned old deploy backup deploy-20261210-000000", out)
         self.assertNotIn("pruned old deploy backup deploy-20261210-000001", out)
 
+    def test_backup_marker_is_deleted_last(self):
+        self.assertEqual(self.deploy(self.runner(), release="0.4.0")[0], 0)
+        [old] = self.backups()
+        (old / "subdir").mkdir()
+        (old / "subdir/file").write_text("x")
+        outside = self.root / "outside"
+        outside.mkdir()
+        (outside / "keep").write_text("kept")
+        (old / "link").symlink_to(outside, target_is_directory=True)
+        real_rmtree, left = INSTALL.shutil.rmtree, []
+
+        def rmtree(path, *rest, **kw):
+            if Path(path) == old:
+                left.append(sorted(p.name for p in old.iterdir()))
+            return real_rmtree(path, *rest, **kw)
+        with mock.patch.object(INSTALL.shutil, "rmtree", side_effect=rmtree):
+            code, out, err = self.deploy(self.runner(), release="0.3.9", keep_backups=1)
+        self.assertEqual(code, 0, err)
+        self.assertEqual(left, [[INSTALL.BACKUP_MARKER]])
+        self.assertFalse(old.exists())
+        self.assertEqual((outside / "keep").read_text(), "kept", "a symlink is removed, not followed")
+
+    @unittest.skipIf(os.geteuid() == 0, "root ignores file modes")
+    def test_partly_deleted_backup_is_reported_again(self):
+        self.assertEqual(self.deploy(self.runner(), release="0.4.0")[0], 0)
+        [old] = self.backups()
+        locked = old / "locked"
+        locked.mkdir()
+        (locked / "file").write_text("x")
+        os.chmod(locked, 0o500)
+        self.addCleanup(lambda: locked.exists() and os.chmod(locked, 0o700))
+        for release in ("0.3.9", "0.4.0"):
+            with self.subTest(release=release):
+                code, out, err = self.deploy(self.runner(), release=release, keep_backups=1)
+                self.assertEqual(code, 0, err)
+                self.assertIn("deploy: could not prune old backup %s: [Errno 13]" % old.name, err)
+                self.assertTrue((old / INSTALL.BACKUP_MARKER).is_file())
+
     @contextlib.contextmanager
     def unreadable(self, path):
         """`path` at mode 0, as a backup left by another user looks; readable again afterwards for the cleanup."""
@@ -521,6 +573,33 @@ class DeploySafetyTests(unittest.TestCase):
         self.assertEqual(code, 0, err)
         self.assertEqual((self.links(), repo.head()), (("0.3.9", "0.4.0"), repo.v1))
 
+    def test_rollback_refuses_on_a_tied_or_unknown_backup_age(self):
+        repo = GitFixture(self.root)
+        self.assertEqual(self.deploy(self.runner(), workrelay_dir=str(repo.work), workrelay_ref="origin/main")[0], 0)
+        [match] = self.backups()
+        marker = json.loads((match / INSTALL.BACKUP_MARKER).read_text())
+        # A whole second, so that the filesystem's timestamp granularity cannot break the tie.
+        created = marker["created_ns"] = marker["created_ns"] // 10**9 * 10**9
+        (match / INSTALL.BACKUP_MARKER).write_text(json.dumps(marker))
+        other = self.root / "backups/deploy-other-user"
+        other.mkdir()
+        real_lstat = INSTALL.Path.lstat
+        denied, broken = PermissionError(errno.EACCES, "Permission denied"), OSError(errno.EIO, "Input/output error")
+        for name, mtime, failures in (
+                ("tie", created, {other / INSTALL.BACKUP_MARKER: denied}),
+                ("unknown age", created - 3600 * 10**9, {other: broken, other / INSTALL.BACKUP_MARKER: broken})):
+            def lstat(path):
+                if path in failures:
+                    raise failures[path]
+                return real_lstat(path)
+            os.utime(other, ns=(mtime, mtime))
+            with self.subTest(name), mock.patch.object(INSTALL.Path, "lstat", autospec=True, side_effect=lstat):
+                code, out, err = self.deploy(self.runner(), function=INSTALL.rollback, workrelay_dir=str(repo.work))
+                self.assertEqual(code, INSTALL.DEPLOY_PREFLIGHT_EXIT)
+                self.assertIn("could not be read: deploy-other-user (", err)
+                self.assertIn("pass --workrelay-ref", err)
+                self.assertEqual((self.links(), repo.head()), (("0.4.0", "0.3.9"), repo.v2))
+
     def test_same_second_backups_do_not_share_a_directory(self):
         with mock.patch.object(INSTALL.time, "strftime", return_value="20261210-000000"):
             for release in ("0.4.0", "0.3.9"):
@@ -528,9 +607,10 @@ class DeploySafetyTests(unittest.TestCase):
         self.assertEqual([p.name for p in self.backups()], ["deploy-20261210-000000", "deploy-20261210-000000-2"])
 
     # --- gateway pid identity (a2 L2) -----------------------------------------------------------------
-    def ready_child(self, *argv):
-        """A child whose interpreter is running: exec is over, so /proc/<pid>/cmdline is its own."""
-        child = subprocess.Popen([sys.executable, "-c", "import sys, time; sys.stdout.write('ready\\n'); "
+    def ready_child(self, *argv, setup="pass"):
+        """A child whose interpreter is running: exec is over, so /proc/<pid>/cmdline is its own.
+        `setup` is a statement it runs before it reports ready."""
+        child = subprocess.Popen([sys.executable, "-c", setup + "; import sys, time; sys.stdout.write('ready\\n'); "
                                   "sys.stdout.flush(); time.sleep(60)", *argv], stdout=subprocess.PIPE)
 
         def stop():
@@ -556,10 +636,40 @@ class DeploySafetyTests(unittest.TestCase):
         self.assertIsNone(other.poll(), "a stale pid naming another process is not killed")
         self.assertIn("not a running gateway", err.getvalue())
         (self.gateway / "gateway.pid").write_text("%d\n" % gateway.pid)
-        INSTALL.restart_services(context, self.runner(), sleep=lambda s: None)
+        err = io.StringIO()
+        with contextlib.redirect_stderr(err):  # the first sleep waits for the exit, however slow the machine is
+            INSTALL.restart_services(context, self.runner(), sleep=lambda s: gateway.wait(timeout=10))
+        self.assertNotIn("still running", err.getvalue())
         self.assertEqual(gateway.wait(timeout=10), -signal.SIGTERM)
         self.assertFalse(INSTALL.is_gateway_process(other.pid, self.gateway))
         self.assertFalse(INSTALL.is_gateway_process(1, self.gateway, cmdline=lambda pid: None))
+
+    @unittest.skipUnless(Path("/proc/self/cmdline").exists(), "needs /proc")
+    def test_gateway_that_ignores_sigterm_is_reported(self):
+        gateway = self.ready_child(str(self.gateway / "mcp.mjs"),
+                                   setup="import signal; signal.signal(signal.SIGTERM, signal.SIG_IGN)")
+        context = INSTALL.DeployContext(self.prefix, args(project=[self.project]))
+        (self.gateway / "gateway.pid").write_text("%d\n" % gateway.pid)
+        runner, sleeps = self.runner(), []
+        with contextlib.redirect_stderr(io.StringIO()) as err:
+            INSTALL.restart_services(context, runner, sleep=sleeps.append)
+        self.assertIn("deploy: gateway pid %d is still running 10 s after SIGTERM" % gateway.pid, err.getvalue())
+        self.assertEqual(sum(sleeps[:20]), 10)
+        self.assertIsNone(gateway.poll(), "only a warning: it is not killed")
+        self.assertEqual((runner.starts, runner.gateway_starts), (["0.3.9"], ["0.3.9"]))
+
+    def test_gateway_that_cannot_be_signalled_is_reported(self):
+        context = INSTALL.DeployContext(self.prefix, args(project=[self.project]))
+        pid_file = self.gateway / "gateway.pid"
+        pid_file.write_text("4242\n")
+        runner = self.runner()
+        with mock.patch.object(INSTALL.os, "kill", side_effect=PermissionError(errno.EPERM, "Operation not permitted")) as kill, \
+                contextlib.redirect_stderr(io.StringIO()) as err:
+            INSTALL.restart_services(context, runner, sleep=lambda s: None,
+                                     cmdline=lambda pid: ["node", str(self.gateway / "mcp.mjs")])
+        kill.assert_called_once_with(4242, signal.SIGTERM)
+        self.assertIn("deploy: could not stop the gateway named in %s: [Errno 1] Operation not permitted" % pid_file, err.getvalue())
+        self.assertEqual((runner.starts, runner.gateway_starts), (["0.3.9"], ["0.3.9"]))
 
 
 class SourceCommitTests(unittest.TestCase):

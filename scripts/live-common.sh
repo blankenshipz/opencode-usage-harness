@@ -1,4 +1,4 @@
-# Shared by deploy-live.sh and rollback-live.sh (sourced, not executed).
+# Shared by deploy-live.sh, rollback-live.sh and recover-live.sh (sourced, not executed).
 # Runs the installer from an empty environment: HOME/USER/LOGNAME/LANG plus a fixed PATH (with the
 # directory of the caller's `opencode`, if any). The installer itself sources <root>/env.sh only for the
 # commands that need it, so nothing from the calling shell (HARNESS_STATE_DIR, tokens, a sourced

@@ -1082,6 +1082,18 @@ def marked_backups(context: DeployContext) -> tuple[list[tuple[dict, Path]], lis
     return sorted(found, key=lambda item: item[0]["created_ns"], reverse=True), unreadable
 
 
+def remove_backup(directory: Path) -> None:
+    """Delete a marked backup, its marker last: a failure part-way leaves it marked, so the next deploy tries again."""
+    with os.scandir(directory) as entries:
+        others = [entry for entry in entries if entry.name != BACKUP_MARKER]
+    for entry in others:
+        if entry.is_dir(follow_symlinks=False):
+            shutil.rmtree(entry.path)
+        else:
+            os.unlink(entry.path)
+    shutil.rmtree(directory)
+
+
 def prune_backups(context: DeployContext, keep: int, protect: Path) -> list[Path]:
     """Keep the newest `keep` marked backups; never touch unmarked (older, hand-made) ones.  keep <= 0: keep all.
     One that cannot be read or deleted is reported and skipped: housekeeping never stops a deploy."""
@@ -1095,7 +1107,7 @@ def prune_backups(context: DeployContext, keep: int, protect: Path) -> list[Path
         if directory == protect or directory.parent != context.backups:
             continue
         try:
-            shutil.rmtree(directory)
+            remove_backup(directory)
         except OSError as error:
             print("deploy: could not prune old backup %s: %s" % (directory.name, error), file=sys.stderr)
             continue
@@ -1129,6 +1141,7 @@ class DeploySignal(BaseException):
 
 @contextlib.contextmanager
 def signals_raise():
+    """SIGTERM and SIGHUP raise DeploySignal.  One that is already ignored (SIGHUP under nohup) stays ignored."""
     if threading.current_thread() is not threading.main_thread():
         yield
         return
@@ -1137,6 +1150,8 @@ def signals_raise():
         raise DeploySignal(signum)
     saved = {}
     for signum in (signal.SIGTERM, signal.SIGHUP):
+        if signal.getsignal(signum) is signal.SIG_IGN:
+            continue
         saved[signum] = signal.signal(signum, handler)
     try:
         yield
@@ -1231,6 +1246,13 @@ def restart_services(context: DeployContext, runner, sleep=time.sleep, cmdline=r
                 except OSError:
                     break
                 sleep(0.5)
+            else:
+                # A zombie still answers kill(pid, 0), but its command line is empty.
+                if is_gateway_process(pid, context.gateway, cmdline):
+                    print("deploy: gateway pid %d is still running 10 s after SIGTERM; the new gateway may not start "
+                          "or may not be the one answering" % pid, file=sys.stderr)
+        except PermissionError as error:
+            print("deploy: could not stop the gateway named in %s: %s" % (pid_file, error), file=sys.stderr)
         except (ValueError, OSError):
             pass
     # 0.4.5: clean environment, cwd <root> (clean_wrapped), never the caller's environment.
