@@ -748,6 +748,8 @@ class Parser {
         if (c === open) depth += 1;
         if (c === close && depth) { depth -= 1; pushLit(parts, c); this.i += 1; continue; }
       }
+      // Inside ${...} bash pairs the parentheses of <( and >(, even in double quotes.
+      if (o.arg && (c === '<' || c === '>') && src[this.i + 1] === '(') this.fail('process-substitution-in-expansion');
       if (o.end?.includes(c) && !depth) break;
       if (c === "'" && (!o.dq || o.quotes)) { parts.push(this.singleQuoted()); continue; }
       if (c === '"' && (!o.dq || o.arg)) { this.i += 1; parts.push(this.doubleQuoted('DoubleQuoted')); continue; }

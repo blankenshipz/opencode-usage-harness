@@ -29,8 +29,9 @@ const ESCAPED_CODE = { x: /\{[^{}]*\}|[\da-fA-F]{1,2}/y, u: /\{[^{}]*\}|[\da-fA-
  * A search pattern that matches (nearly) every line: one of its alternatives has at most one literal
  * character that is not optional, besides classes, groups, anchors and quantifiers. Reads the grep (`\|`,
  * `\(`, `\{`) and the rg/`grep -E` spelling alike; one pass, linear in the length of the text.
+ * bre: a basic regular expression, where `\+`, `\?` and `\(...\)` are operators. pcre: `(*VERB)` and `(?(...)...)` exist.
  */
-function matchesEveryLine(text) {
+function matchesEveryLine(text, { bre = false, pcre = false } = {}) {
   if (MATCH_ALL.test(text)) return true;
   const take = (pattern, at) => { pattern.lastIndex = at; return pattern.exec(text)?.[0]; };
   let literals = 0; // of the alternative being read, in the innermost open group
@@ -50,11 +51,12 @@ function matchesEveryLine(text) {
       if (group.escaped !== escaped) continue; // `\(a|b\)`: one of the two is a plain character
       group.best = Math.min(group.best, literals); literals = 0; last = 0;
     } else if (c === '(') {
+      if (!escaped && pcre && (text[i + 1] === '*' || text.startsWith('(?(', i))) return true; // (*SKIP), (*atomic:...), (?(DEFINE)...): not read
       if (!escaped && text.startsWith('(?#', i)) { i = text.indexOf(')', i); if (i < 0) break; continue; } // a comment; looked for once
-      const lead = escaped ? undefined : take(/\(\?(?:[a-zA-Z-]*[:)]|[>|]|<?[=!]|P?<\w+>)/y, i);
-      if (/^\(\?\w*x/.test(lead ?? '')) return true; // (?x): blanks and comments are no literals
+      const lead = escaped ? undefined : take(/\(\?(?:[a-zA-Z^-]*[:)]|[>|]|<?[=!]|P?<\w+>|'\w+'|(?:C\d*|&\w+|P[>=]\w+|R|[+-]?\d+)\))/y, i);
+      if (/^\(\?\^?\w*x/.test(lead ?? '')) return true; // (?x): blanks and comments are no literals
       if (lead) i += lead.length - 1;
-      if (lead?.endsWith(')')) continue; // `(?i)` is no group
+      if (lead?.endsWith(')')) continue; // `(?i)`, `(?C1)` and `(?&name)` are no groups
       depth[escaped] += 1;
       open.push({ before: literals, best: Infinity, escaped, none: Boolean(lead?.endsWith('!')) });
       literals = 0; last = 0;
@@ -64,7 +66,7 @@ function matchesEveryLine(text) {
       depth[escaped] -= 1;
       const least = group.none ? 0 : Math.min(group.best, literals); // `(?!x)` matches no text
       literals = group.before; add(least);
-      if (escaped) last = 0; // `\)` may be a plain character
+      if (escaped && !bre) last = 0; // `\)` is a plain character
     } else if (c === '{') {
       const count = take(/\{(?:\d+(?:,\d*)?|,\d+)\\?\}/y, i);
       if (!count) { add(1); continue; }
@@ -73,8 +75,9 @@ function matchesEveryLine(text) {
       last = 0;
     } else if (escaped) {
       if (/[pP]/.test(c)) { i += (take(/\{[^{}]*\}|\w/y, i + 1) ?? '').length; add(0); }
-      else if (c === '+') add(0); // grep: `\+` repeats
-      else if (c === '?') { literals -= last; last = 0; } // grep: `\?` makes optional
+      else if (c === '+' && bre) add(0); // repeats
+      else if (c === '?' && bre) { literals -= last; last = 0; } // makes optional
+      else if (/[gk]/.test(c)) { i += (take(/\{[^{}]*\}|<[^<>]*>|'[^']*'|[+-]?\d+/y, i + 1) ?? '').length; add(0); } // \g<1>, \k{n}: what a group matched
       else if (/\d/.test(c)) { i += take(/\d{0,2}/y, i + 1).length; add(1); } // \145, \1
       else if (ESCAPED_CODE[c]) { const code = take(ESCAPED_CODE[c], i + 1) ?? ''; i += code.length; add(c === 'N' && !code ? 0 : 1); }
       else { if (/[bB]/.test(c)) i += (take(/\{[a-z-]*\}/y, i + 1) ?? '').length; add(ESCAPED_EMPTY.test(c) ? 0 : 1); } // \b{start}
@@ -351,6 +354,11 @@ class Classifier {
     }
     this.ask(`${what}, which another command produces`, 'O1');
   }
+  /** The text a command reads from a pipe, a here-document or a here-string, or null when it is not known. */
+  stdinText({ stdin }) {
+    if (stdin?.kind === 'pipe') return this.literalOutput(this.topLevel(stdin.commands ?? []));
+    return ['heredoc', 'herestring'].includes(stdin?.kind) ? textOf(stdin.value) : null;
+  }
   topLevel(commands) {
     const level = Math.min(...commands.map(c => c.context.substitution));
     return commands.filter(c => c.context.substitution === level && c.type === 'command');
@@ -378,7 +386,7 @@ class Classifier {
     const { stdin } = call;
     const unknown = listing => [Unknown({ multi: true, listing, taint: { secret: false, generated: true } })];
     if (!known || !stdin) return unknown(null);
-    const text = stdin.kind === 'pipe' ? this.literalOutput(this.topLevel(stdin.commands ?? [])) : ['heredoc', 'herestring'].includes(stdin.kind) ? textOf(stdin.value) : null;
+    const text = this.stdinText(call);
     if (text !== null) return /['"\\]/.test(text) ? unknown(null) : text.split(/\s+/).filter(Boolean).map(word => Lit(word));
     return unknown(stdin.kind === 'pipe' ? this.produce(stdin.commands) : null);
   }
@@ -681,10 +689,12 @@ class Classifier {
   }
   census(target, options = {}) {
     this.tick();
-    const key = options.accept || options.skip || options.ignore || options.follow || options.maxDepth ? null : `${target}\0${(options.exclude ?? []).join('\0')}`;
+    const dir = resolvePhysical(target, { links: this.links }); // an `ln -s` in the same command can change it
+    const { accept, skip, maxDepth, ignore, modules, ag, anyGit, follow, exclude = [] } = options;
+    const key = accept || skip || maxDepth ? null : [dir, ignore, modules, ag, anyGit, follow, ...exclude].join('\0');
     if (key && this.censusCache.has(key)) return this.censusCache.get(key);
     const maxMs = Math.max(1, Math.min(this.limits.censusMs ?? 50, this.deadline - performance.now()));
-    const found = census(resolvePhysical(target, { links: this.links }), { ...options, home: this.home, limits: { maxEntries: this.limits.censusEntries ?? 20_000, maxMs } });
+    const found = census(dir, { ...options, home: this.home, limits: { maxEntries: this.limits.censusEntries ?? 20_000, maxMs } });
     if (key) this.censusCache.set(key, found);
     return found;
   }
@@ -767,13 +777,18 @@ class Classifier {
     }
   }
   // ag is like rg; ack, ugrep and ug are like grep -r, but read a pipe when no path is given.
-  search({ name, parsed, patterns, paths, recursive, quiet }, call) {
+  search({ name, parsed, patterns: stated, paths, recursive, quiet }, call) {
     if (quiet) return;
     const what = name;
     const ag = name === 'ag';
     const greps = /grep/.test(name);
+    // `rg -f -` (also `-f=-`): the patterns are the lines of stdin, and the directory is searched. (In ag, -f follows links.)
+    const patternFiles = name === 'rg' ? optValues(parsed, '-f', '--file') : [];
+    const fromStdin = patternFiles.filter(value => /^=?-$/.test(textOf(value) ?? ''));
+    const fed = fromStdin.length ? this.stdinText(call) : null;
+    const patterns = fed === null ? stated : [...stated, ...fed.replace(/\n$/, '').split('\n').map(line => Lit(line))]; // an empty line matches every line
     const listed = [...paths];
-    if (recursive && !listed.length && (greps && name !== 'ugrep' || !this.hasProgram(call))) listed.push(Lit('.'));
+    if (recursive && !listed.length && (greps && name !== 'ugrep' || fromStdin.length || !this.hasProgram(call))) listed.push(Lit('.'));
     for (const value of paths) this.read(value, call, { sink: true, what });
     if (recursive && call.remote) for (const text of listed.flatMap(knownValues)) this.remoteTree(text, what);
     if (!recursive || call.remote || call.container) return;
@@ -807,11 +822,18 @@ class Classifier {
     // rg by itself leaves out hidden and ignored files; anything else that is there is printed by a pattern that matches every line.
     // -v prints the lines that do not match, --passthru all of them.
     const inverted = hasOpt(parsed, '-v', '--invert-match', '--passthru', '--passthrough');
+    // The last option that names a syntax decides. git grep can get PCRE from its configuration too.
+    const syntax = greps || name === 'ug' ? parsed.opts.findLast(option => /^(-[EGP]|--(basic|extended|perl)-regexp)$/.test(option.name))?.name : undefined;
+    const engine = {
+      bre: syntax ? /^(-G|--basic-regexp)$/.test(syntax) : /^(grep|rgrep|zgrep|git grep)$/.test(name),
+      pcre: ag || name === 'ack' || name === 'git grep' || hasOpt(parsed, '-P', '--pcre2', '--perl-regexp', '--auto-hybrid-regex', '--engine'),
+    };
     // rg reads `-e=e` as the pattern `e`.
-    const broad = text => matchesEveryLine(text) || (name === 'rg' && text.startsWith('=') && matchesEveryLine(text.slice(1)));
-    const open = inverted || patterns.some(value => isExact(value) && knownValues(value).some(broad));
-    // `rg -f file`, `rg "$x"`: the pattern is not known. (In ag, -f follows links.)
-    const unresolved = (name === 'rg' && hasOpt(parsed, '-f', '--file')) || patterns.some(value => !isExact(value));
+    const flagged = new Set(name === 'rg' ? optValues(parsed, '-e', '--regexp') : []);
+    const broad = (text, value) => matchesEveryLine(text, engine) || (text.startsWith('=') && flagged.has(value) && matchesEveryLine(text.slice(1), engine));
+    const open = inverted || patterns.some(value => isExact(value) && knownValues(value).some(text => broad(text, value)));
+    // `rg -f file`, `rg "$x"`: the pattern is not known.
+    const unresolved = patternFiles.length > (fed === null ? 0 : fromStdin.length) || patterns.some(value => !isExact(value));
     const plain = rg && !hidden && (open || unresolved);
     const typed = plain && types.length && !added.length && types.every(value => Object.hasOwn(RG_TYPES, textOf(value) ?? '-')) ? types.map(value => RG_TYPES[textOf(value)]) : null;
     const accept = wanted.length || negated.length && rg || typed ? (file, relative = file) => {
@@ -1167,10 +1189,23 @@ class Classifier {
       case 'difftool': case 'mergetool': for (const value of optValues(options({ short: 'xt', long: ['--extcmd', '--tool'] }), '-x', '--extcmd')) this.runs(value, call); this.secretArguments('git', args, call); return;
       case 'archive': for (const value of optValues(options({ short: 'o', long: ['--output', '--format', '--prefix', '--remote', '--exec'] }), '-o', '--output')) this.write(value, call, { mode: 'overwrite', what: 'git archive output' }); return;
       case 'grep': {
-        const parsed = parseArgs(args, { short: 'ABCefmO', long: ['--max-depth', '--threads'], flags: ['--no-index', '--invert-match', '--untracked', '--cached', '--recurse-submodules', '--name-only', '--line-number'] });
+        const parsed = parseArgs(args, { short: 'ABCefmO', long: ['--max-depth', '--threads'], flags: ['--no-index', '--invert-match', '--untracked', '--cached', '--recurse-submodules', '--name-only', '--line-number',
+          '--not', '--and', '--or', '--all-match', '--files-with-matches', '--files-without-match', '--count', '--quiet', '--basic-regexp', '--extended-regexp', '--perl-regexp', '--open-files-in-pager'] });
+        // Before `--`, parentheses group the patterns; after it they are paths.
+        const afterDashes = new Set(parsed.rest);
+        parsed.operands = parsed.operands.filter(value => afterDashes.has(value) || !/^[()]$/.test(textOf(value) ?? ''));
         const paths = hasOpt(parsed, '-e', '-f') ? parsed.operands : parsed.operands.slice(1);
         for (const value of paths) this.read(value, call, { what: 'git grep' });
-        if (hasOpt(parsed, '--no-index', '--untracked')) this.search({ name: 'git grep', parsed: { opts: parsed.opts.filter(option => /^(-v|--invert-match)$/.test(option.name)), operands: [] }, patterns: hasOpt(parsed, '-e') ? optValues(parsed, '-e') : parsed.operands.slice(0, 1), paths, recursive: true, quiet: hasOpt(parsed, '-q', '-c') }, call);
+        if (hasOpt(parsed, '--no-index', '--untracked')) {
+          // `--not` inverts one pattern; which lines are left is not worked out. -O shows whole files, also with -l.
+          const pager = hasOpt(parsed, '-O', '--open-files-in-pager');
+          const opts = parsed.opts.flatMap(({ name }) => {
+            if (/^(-v|--invert-match|--not)$/.test(name)) return [{ name: '-v' }];
+            if (/^(-l|-L|--name-only|--files-with-matches|--files-without-match)$/.test(name)) return pager ? [] : [{ name: '-l' }];
+            return /^(-[EGP]|--(basic|extended|perl)-regexp)$/.test(name) ? [{ name }] : [];
+          });
+          this.search({ name: 'git grep', parsed: { opts, operands: [] }, patterns: hasOpt(parsed, '-e') ? optValues(parsed, '-e') : parsed.operands.slice(0, 1), paths, recursive: true, quiet: !pager && hasOpt(parsed, '-q', '--quiet', '-c', '--count') }, call);
+        }
         return;
       }
       case 'status': case 'check-ignore': case 'check-attr': case 'ls-files': return;

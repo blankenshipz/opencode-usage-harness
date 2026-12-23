@@ -328,12 +328,52 @@ test('string literals without an end are scanned in linear time and ask', () => 
 });
 
 test('search patterns with escapes that have no end are scanned in linear time', () => {
-  for (const unit of ['(?#', '\\x{', '\\b{', '\\N{', '\\Q\\E', '\\1']) {
-    const command = `rg '${unit.repeat(12_000 / unit.length)}'`;
+  for (const unit of ['(?#', '\\x{', '\\b{', '\\N{', '\\Q\\E', '\\1', '\\g<', '\\k{', '(?', '(?^', '(?&n', '(*']) for (const [option, size] of [['', 12_000], ['-P ', 48_000]]) {
+    const command = `rg ${option}'${unit.repeat(size / unit.length)}'`;
     const started = performance.now();
     assert.doesNotThrow(() => classifyCommand(command, root, project, { home, limits }), unit);
     assert.ok(performance.now() - started < 250, unit);
   }
+});
+
+// A directory with a secret file and nothing that leaves it out; `cases` maps a decision to commands.
+function searchCases(name, cases) {
+  const dir = path.join(root, name);
+  fs.mkdirSync(path.join(dir, 'ops'), { recursive: true });
+  for (const file of ['ops/key.pem', 'a.txt']) fs.writeFileSync(path.join(dir, file), '');
+  for (const [expected, commands] of Object.entries(cases)) for (const command of commands) assert.equal(classifyCommand(command, dir, { roots: [dir] }, { home, limits }).decision, expected, command);
+}
+
+test('rg -f - takes its patterns from stdin and searches the directory', () => searchCases('rg-stdin', {
+  DENY: ['echo . | rg -f -', 'echo . | rg -f=-', 'echo . | rg --file=-', 'echo . | rg --file - ops', 'echo | rg -f -', 'rg -f - <<< .', 'rg -f - <<EOF\nfoo\n.\nEOF', 'echo foo | rg -f - -e .', 'echo foo | rg -v -f -', 'echo password | rg --hidden -f -'],
+  ASK: ['cat pats | rg -f -', 'rg -f - <<< "$1"', 'rg -f - < pats', 'rg -f -', 'echo foo | rg -f - -f pats'],
+  ALLOW: ['echo foo | rg -f -', "printf 'foo\\nbar\\n' | rg -f -", 'echo . | rg -f - a.txt', 'echo . | rg -l -f -', 'echo . | rg foo'],
+}));
+
+test('git grep outside the index: --not, parentheses and names only', () => searchCases('git-grep', {
+  DENY: ['git grep --untracked --not -e zzzz', 'git grep --no-index \\( --not -e zzzz \\)', 'git grep --untracked \\( -e . \\) -- ops', 'git grep --untracked -e zzzz --or -e -- --or \\( -e . \\)', 'git grep --untracked -l -Ocat .', "git grep --untracked -E -G '\\(zz\\)\\?e'"],
+  ALLOW: ['git grep --untracked \\( -e foo --and -e bar \\)', 'git grep --untracked -l --not -e x', 'git grep --untracked --files-with-matches -v x', 'git grep --untracked --count .', "git grep --untracked -E 'i\\+\\+'", 'git grep --not -e zzzz'],
+}));
+
+test('search patterns are read in the syntax of the tool', () => searchCases('pattern-syntax', {
+  DENY: ["rg -P '(?^x: e  )'", "rg -P '(.)(?-1)'", "rg -P '(?P<n>.)(?P>n)'", "rg -P '(?<n>.)\\k{n}'", "rg --engine=pcre2 'e(*SKIP)'", "ag 'e(*SKIP)'", "grep -r 'z\\?e' .", "grep -r '\\(zz\\)\\{0,1\\}e' .", "ugrep -G '\\(zz\\)*e' .", 'rg -e=e', "rg -e '=.'"],
+  ALLOW: ["rg 'i\\+\\+'", "rg '\\?\\?'", "rg '=e='", "rg -P 'foo\\(\\*x'", "grep -rP 'i\\+\\+' .", "grep -r 'K(*Ex' .", "grep -r '\\(foo\\)x' ."],
+}));
+
+test('the census cache covers walks with ignore rules and notices a new link', t => {
+  const dir = path.join(root, 'census-cache');
+  for (const file of ['proj/a/a.txt', 'proj/.gitignore', 'proj/.git/HEAD', 'sec/key.pem']) { fs.mkdirSync(path.dirname(path.join(dir, file)), { recursive: true }); fs.writeFileSync(path.join(dir, file), ''); }
+  const cwd = path.join(dir, 'proj');
+  const walks = command => {
+    const spy = t.mock.method(fs, 'readdirSync');
+    try { const { decision } = classifyCommand(command, cwd, { roots: [cwd] }, { home, limits }); return [decision, spy.mock.calls.filter(call => call.arguments[0] === path.join(cwd, 'a')).length]; } finally { spy.mock.restore(); }
+  };
+  assert.deepEqual(walks('rg "$1"'), ['ALLOW', 1]);
+  assert.deepEqual(walks(Array(6).fill('rg "$1"').join('; ')), ['ALLOW', 1]);
+  assert.deepEqual(walks('rg "$1"; rg "$1" --no-ignore-vcs; rg "$1" -L'), ['ALLOW', 3]); // other options, other walks
+  // The same name stands for another directory once the link is made.
+  assert.equal(walks('rg . x; ln -s a x; rg . x')[0], 'ALLOW');
+  assert.equal(walks('rg . x; ln -s ../sec x; rg . x')[0], 'DENY');
 });
 
 test('ag -f follows links and does not name a pattern file', () => {

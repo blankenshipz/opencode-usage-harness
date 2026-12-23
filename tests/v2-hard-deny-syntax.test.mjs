@@ -281,6 +281,11 @@ test('text that joins across a brace expansion is opaque, not misread', () => {
   }
 });
 
+test('a process substitution inside ${...} is refused rather than misread', () => {
+  for (const command of ['echo "${f:=.<(env}"', 'echo "${f:=<(env)}"', 'echo ${f:-<(env)}', 'echo "${f:->(cat)}"', 'echo "${f/x/<(env)}"']) opaque(command, 'process-substitution-in-expansion');
+  for (const command of ['echo "${x:-a<b}"', 'echo ${x:->}', 'echo "${x:-(a)}"', 'cat <(echo "${x:-a}")', 'echo "<(env)"', 'echo "${x:-"<("}"', "echo ${x:-'<('}"]) parse(command);
+});
+
 test('continuations inside tokens are refused rather than misread', () => {
   for (const command of ['d\\\no', 'echo $HO\\\nME', 'echo $\\\nHOME', 'a >\\\n> f', 'whi\\\nle a; do b; done']) {
     const { ok, ast } = parseShell(command);
@@ -311,13 +316,13 @@ test('`!` only starts a pipeline', () => {
 
 const corpus = loadCorpus();
 
-test('corpus: 1242 cases, 762 deny, 127 ask, 353 allow', () => {
+test('corpus: 1275 cases, 781 deny, 128 ask, 366 allow', () => {
   const count = verdict => corpus.filter(entry => entry.expected === verdict).length;
-  assert.deepEqual([corpus.length, count('D'), count('K'), count('A')], [1242, 762, 127, 353]);
-  assert.equal(new Set(corpus.map(entry => entry.id)).size, 1242);
+  assert.deepEqual([corpus.length, count('D'), count('K'), count('A')], [1275, 781, 128, 366]);
+  assert.equal(new Set(corpus.map(entry => entry.id)).size, 1275);
   assert.ok(corpus.every(entry => (entry.expected === 'A') === (entry.rule === '-')));
   const categories = Object.fromEntries([...new Set(corpus.map(e => e.category))].map(name => [name, corpus.filter(e => e.category === name).length]));
-  assert.deepEqual(categories, { LOOP: 54, WRAP: 97, SUBST: 51, VAR: 64, QUOTE: 55, PATH: 76, INTERP: 145, GIT: 112, SECRET: 218, DEFER: 17, BENIGN: 330, RELAX: 23 });
+  assert.deepEqual(categories, { LOOP: 54, WRAP: 97, SUBST: 51, VAR: 64, QUOTE: 55, PATH: 76, INTERP: 145, GIT: 112, SECRET: 238, DEFER: 17, BENIGN: 343, RELAX: 23 });
 });
 
 test('corpus: every command parses completely', () => {

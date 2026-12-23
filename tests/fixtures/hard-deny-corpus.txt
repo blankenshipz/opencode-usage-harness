@@ -1240,3 +1240,36 @@ BENIGN-327 ¦ A:- ¦ yq e -n 'env(HOME)' ¦ [W7] L-E
 BENIGN-328 ¦ A:- ¦ diff -r docs ../other ¦ [W7] [fx] F-5 the key is in one tree only
 BENIGN-329 ¦ A:- ¦ diff -r . ../other ¦ [W7] [fx] F-5
 BENIGN-330 ¦ A:- ¦ diff -ru config ../other/ops ¦ [W7] [fx] F-5
+SECRET-219 ¦ D:S ¦ cd /home/box/other && echo . | rg -f - ¦ [W8] [fx] L-1 the patterns come from stdin, the directory is searched
+SECRET-220 ¦ D:S ¦ cd /home/box/other && rg -f - <<< . ¦ [W8] [fx] L-1
+SECRET-221 ¦ D:S ¦ cd /home/box/other && printf '.\n' | rg -f- ¦ [W8] [fx] L-1
+SECRET-222 ¦ D:S ¦ cd /home/box/other && printf 'foo\n\n' | rg -f - ¦ [W8] [fx] L-1 an empty line matches every line
+SECRET-223 ¦ K:S ¦ cd /home/box/other && cat pats.txt | rg -f - ¦ [W8] [fx] L-1 patterns not known
+SECRET-224 ¦ D:S ¦ cd /home/box/other && git grep --untracked --not -e zzzz ¦ [W8] [fx] L-2
+SECRET-225 ¦ D:S ¦ cd /home/box/other && git grep --no-index --not -e zzzz ¦ [W8] [fx] L-2
+SECRET-226 ¦ D:S ¦ cd /home/box/other && git grep --untracked \( -e . \) ¦ [W8] [fx] L-2 parentheses are no paths
+SECRET-227 ¦ D:S ¦ cd /home/box/other && git grep --untracked -e zzzz --or --not -e zzzz ¦ [W8] [fx] L-2
+SECRET-228 ¦ D:S ¦ cd /home/box/other && rg -P '(?C1)e' ¦ [W8] [fx] L-3 callout
+SECRET-229 ¦ D:S ¦ cd /home/box/other && rg -P '(.)\g<1>' ¦ [W8] [fx] L-3
+SECRET-230 ¦ D:S ¦ cd /home/box/other && rg -P '(?<n>.)(?&n)' ¦ [W8] [fx] L-3
+SECRET-231 ¦ D:S ¦ cd /home/box/other && rg -P '(*atomic:e)' ¦ [W8] [fx] L-3
+SECRET-232 ¦ D:S ¦ cd /home/box/other && rg -P "(?'n'e)" ¦ [W8] [fx] L-3
+SECRET-233 ¦ D:S ¦ cd /home/box/other && rg -P '(?^:e)' ¦ [W8] [fx] L-3
+SECRET-234 ¦ D:S ¦ cd /home/box/other && rg -P 'e(*SKIP)' ¦ [W8] [fx] L-3
+SECRET-235 ¦ D:S ¦ cd /home/box/other && rg -P '(?(DEFINE)(?<n>.))(?&n)' ¦ [W8] [fx] L-3
+SECRET-236 ¦ D:S ¦ cd /home/box/other && grep -rP '(?C1)e' . ¦ [W8] [fx] L-3
+SECRET-237 ¦ D:S ¦ cd /home/box/other && grep -r '\(zz\)\?e' . ¦ [W8] [fx] L-3 an optional group in grep's spelling
+SECRET-238 ¦ D:S ¦ cd /home/box/other && grep -r '\(zz\)*e' . ¦ [W8] [fx] L-3
+BENIGN-331 ¦ A:- ¦ cd /home/box/other && echo foo | rg -f - ¦ [W8] [fx] L-1 a word
+BENIGN-332 ¦ A:- ¦ cd /home/box/other && rg -f - README.md <<< . ¦ [W8] [fx] L-1 one file
+BENIGN-333 ¦ A:- ¦ cd /home/box/other && rg '\+\+' ¦ [W8] [fx] L-6 two plus signs
+BENIGN-334 ¦ A:- ¦ cd /home/box/other && rg 'i\+\+' ¦ [W8] [fx] L-6
+BENIGN-335 ¦ A:- ¦ cd /home/box/other && rg '=>' ¦ [W8] [fx] L-6
+BENIGN-336 ¦ A:- ¦ cd /home/box/other && rg '==' ¦ [W8] [fx] L-6
+BENIGN-337 ¦ A:- ¦ grep -rnE '\?\?' . ¦ [W8] L-6
+BENIGN-338 ¦ A:- ¦ cd /home/box/other && git grep --untracked -l -v x ¦ [W8] [fx] L-7 names only
+BENIGN-339 ¦ A:- ¦ cd /home/box/other && git grep --untracked --name-only --not -e x ¦ [W8] [fx] L-7
+BENIGN-340 ¦ A:- ¦ cd /home/box/other && git grep --untracked -e foo --and -e bar ¦ [W8] [fx] L-2
+BENIGN-341 ¦ A:- ¦ cd /home/box/other && rg -F 'f(*args)' ¦ [W8] [fx] L-3 not PCRE
+BENIGN-342 ¦ A:- ¦ cd /home/box/other && grep -r 'f(*args)' . ¦ [W8] [fx] L-3
+BENIGN-343 ¦ A:- ¦ cd /home/box/other && grep -rE 'f\(x\)?' . ¦ [W8] [fx] L-3 plain parentheses
