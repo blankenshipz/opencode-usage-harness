@@ -74,6 +74,7 @@ test('the write budget always ends before the kill timer', async () => {
     const budget = await budgetFor(timeout);
     assert.ok(budget > 0 && budget < timeout / 1000, `${timeout} ms`);
   }
+  for (const timeout of [0, -5, NaN, Infinity, 1]) assert.equal(await budgetFor(timeout), 0.001, `${timeout} ms: never below 1 ms`);
 });
 
 test('historical completion reporting counts each session/message tuple once', () => {

@@ -155,6 +155,7 @@ export function brakeLevel(quota, provider = 'openai', now = Date.now(), burn = 
   let p;
   try { p = weeklyStatus(quota, provider, now, burn); } catch { return { level: 0, reason: 'read_failed' }; }
   if (!p) return { level: 0, reason: 'no_window' };
+  // no_rate is a safeguard only: since 0.4.7 weeklyStatus always produces a finite rate.
   return { level: levelOf(p), projected: p.projected, used: p.used, resetsAt: p.resetsAt, rateSource: p.rateSource,
     ...(p.stale ? { stale: true } : {}), ...(p.reason ? { reason: p.reason } : !Number.isFinite(p.projected) ? { reason: 'no_rate' } : {}) };
 }

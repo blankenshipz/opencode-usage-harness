@@ -47,11 +47,14 @@ or readable by group or others is ignored. `HARNESS_BURN_PERSIST=off` disables l
 and saving. Samples are not tied to an account. If the first reading after a restart is
 more than 2 points plus 5 points per hour of downtime above the last saved sample, the
 restored samples are dropped and the check needs 30 minutes of new ones; the
-projection and the 90% hold still apply meanwhile. A switch to another account of the
-same provider can still mix both accounts for up to 3 hours if its weekly reset falls
-within an hour of the old one and its usage is within that bound, or if it happens
-without a restart. To clear the samples, stop the runtime, delete the file and start it
-again.
+projection and the 90% hold still apply meanwhile. `--gate` never saves samples, so
+while the runtime is stopped it repeats this comparison on every run. After a discard it
+has no 3-hour burn check until the runtime is back and has saved 30 minutes of new
+samples; the week average, the 12-hour floor and the 90% hold still apply. A switch to
+another account of the same provider can still mix both accounts for up to 3 hours if its
+weekly reset falls within an hour of the old one and its usage is within that bound, or
+if it happens without a restart. To clear the samples, stop the runtime, delete the file
+and start it again.
 
 ## Background completion and review
 

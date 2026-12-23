@@ -13,18 +13,21 @@ function explain(word, { used, projected, resetsAt, rateSource, reason }) {
   if (reason) facts.push(`reason ${reason}`);
   return `quota gate: ${word} (${facts.join(', ')})\n`;
 }
+const note = text => { try { process.stderr.write(text); } catch { /* the answer matters, the note does not */ } };
 if (process.argv.includes('--gate')) {
-  let out = 'ok';
+  let out = 'ok', why;
   try {
     const cached = await readCachedClaudeQuota();
-    if (!cached) process.stderr.write('quota gate: no cached snapshot; failing open (ok)\n');
-    else if (cached.cache?.stale) process.stderr.write(`quota gate: snapshot is stale (${cached.cache.age_seconds}s old); failing open (ok)\n`);
+    if (!cached) note('quota gate: no cached snapshot; failing open (ok)\n');
+    else if (cached.cache?.stale) note(`quota gate: snapshot is stale (${cached.cache.age_seconds}s old); failing open (ok)\n`);
     else {
       const brake = brakeLevel({ pools: { anthropic: cached } }, 'anthropic');
       out = gateWord(brake.level);
-      if (process.argv.includes('--why')) process.stderr.write(explain(out, brake));
+      if (process.argv.includes('--why')) why = brake;
     }
-  } catch { process.stderr.write('quota gate: snapshot unreadable; failing open (ok)\n'); out = 'ok'; }
+  } catch { note('quota gate: snapshot unreadable; failing open (ok)\n'); out = 'ok'; }
+  // The answer is fixed from here on: a failure to explain it must not change it.
+  if (why) try { note(explain(out, why)); } catch { /* the answer stands without the explanation */ }
   process.stdout.write(`${out}\n`);
   process.exit(0);
 }

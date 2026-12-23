@@ -2,6 +2,7 @@ import './setup-isolation.mjs';
 import test, { beforeEach } from 'node:test';
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
+import os from 'node:os';
 import path from 'node:path';
 import { spawn } from 'node:child_process';
 
@@ -158,16 +159,30 @@ test('equal-label windows told apart by their reset stay separate across a resta
 });
 
 test('two processes saving the same file leave one valid file and no temporary file', async () => {
+  // Each child reports its first write, then keeps writing until its peer has reported too, and then
+  // writes 50 more times. So the first one to finish did its last 50 writes while the other was still running.
   const code = `
-    const { writeBurnSamples } = await import(process.argv[1]);
-    const list = [{ at: ${t0}, used: 40 }];
-    for (let i = 0; i < 50; i++) writeBurnSamples(process.argv[2], [{ key: process.argv[3], resets: ${resets}, list }]);`;
+    const fs = await import('node:fs'), path = await import('node:path');
+    const [, store, file, key, peer, markers] = process.argv;
+    const { writeBurnSamples } = await import(store);
+    const write = () => writeBurnSamples(file, [{ key, resets: ${resets}, list: [{ at: ${t0}, used: 40 }] }]);
+    write();
+    fs.writeFileSync(path.join(markers, key), '');
+    const deadline = Date.now() + 30_000;
+    while (!fs.existsSync(path.join(markers, peer))) {
+      if (Date.now() > deadline) process.exit(2);
+      write();
+    }
+    for (let i = 0; i < 50; i++) write();`;
   const store = new URL('../plugins/v2/burn-sample-store.mjs', import.meta.url).href;
-  const statuses = await Promise.all(['a', 'b'].map(key => new Promise((resolve, reject) => {
-    const child = spawn(process.execPath, ['--input-type=module', '-e', code, store, file, key], { stdio: ['ignore', 'ignore', 'inherit'] });
-    child.once('error', reject); child.once('close', resolve);
-  })));
-  assert.deepEqual(statuses, [0, 0]);
+  const markers = fs.mkdtempSync(path.join(os.tmpdir(), 'burn-writers-'));
+  try {
+    const statuses = await Promise.all([['a', 'b'], ['b', 'a']].map(([key, peer]) => new Promise((resolve, reject) => {
+      const child = spawn(process.execPath, ['--input-type=module', '-e', code, store, file, key, peer, markers], { stdio: ['ignore', 'ignore', 'inherit'] });
+      child.once('error', reject); child.once('close', resolve);
+    })));
+    assert.deepEqual(statuses, [0, 0]);
+  } finally { fs.rmSync(markers, { recursive: true, force: true }); }
   const entries = readBurnSamples(file, t0);
   assert.equal(entries.length, 1);
   assert.ok(['a', 'b'].includes(entries[0].key));

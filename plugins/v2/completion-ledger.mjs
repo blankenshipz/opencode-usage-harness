@@ -56,7 +56,9 @@ const cleanEnvironment = env => Object.fromEntries(['HOME', 'PATH', 'LANG'].flat
 export function runPython({ python, database, input, timeout = 8000, maxOutput = 4096, env = process.env, launch = spawn }) {
   return new Promise((resolve, reject) => {
     // Two seconds of the kill timer (half of a short one) are left for interpreter start-up and exit.
-    const budget = (timeout - Math.min(2000, timeout / 2)) / 1000;
+    // The budget is never below 1 ms, so sqlite3.connect() never gets zero, a negative number or NaN.
+    const limit = Number.isFinite(timeout) && timeout > 0 ? timeout : 0;
+    const budget = Math.max(0.001, (limit - Math.min(2000, limit / 2)) / 1000);
     let child;
     try { child = launch(python, ['-c', writer, database, String(budget)], { env: cleanEnvironment(env), stdio: ['pipe', 'pipe', 'pipe'] }); }
     catch { reject(new Error('completion telemetry ledger write failed')); return; }
