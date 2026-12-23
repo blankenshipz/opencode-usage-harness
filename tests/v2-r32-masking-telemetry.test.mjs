@@ -6,6 +6,7 @@ import fs from 'node:fs';
 import fsp from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
+import { randomUUID } from 'node:crypto';
 import { execFileSync } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
 import { installObservationMasking, createMaskStore, createStateStore, pruneMaskStore, sessionStateName,
@@ -119,6 +120,42 @@ test('r32 #1: prune evicts idle sessions (state + originals), orphans and stale 
     assert.equal(result.originals, 3); assert.equal(result.pending, 1);
     assert.deepEqual(result.reasons, { pending: 1, idle: 1, orphan: 1 });
     assert.ok(result.freedBytes > 10_000 && result.remainingBytes > 10_000);
+  } finally { await fsp.rm(root, { recursive: true, force: true }); }
+});
+
+test('prune removes abandoned state temp files; fresh ones and unrelated files stay', async () => {
+  const root = await fsp.mkdtemp(path.join(os.tmpdir(), 'mask-prune-'));
+  const now = Date.now();
+  try {
+    const { maskDir, stateDir } = await seedStore(root, { now, sessions: { ses_new: { ageMs: 1000 } } });
+    const state = sessionStateName('ses_new');
+    const abandoned = `${state}.${randomUUID()}.tmp`, fresh = `${state}.${randomUUID()}.tmp`;
+    const unrelated = ['notes.tmp', `${state}.tmp`, `${state}.${randomUUID()}.tmp.bak`];
+    const old = new Date(now - 2 * 3600_000);
+    for (const name of [abandoned, fresh, ...unrelated]) await fsp.writeFile(path.join(stateDir, name), '{}');
+    for (const name of [abandoned, ...unrelated]) await fsp.utimes(path.join(stateDir, name), old, old);
+    const result = await pruneMaskStore({ maskDir, stateDir, now });
+    assert.deepEqual((await fsp.readdir(stateDir)).sort(), [state, fresh, ...unrelated].sort());
+    assert.equal(result.pending, 1); assert.deepEqual(result.reasons, { pending: 1 });
+    assert.equal(await ownedBy(maskDir, 'ses_new'), 2);
+  } finally { await fsp.rm(root, { recursive: true, force: true }); }
+});
+
+test('prune of a symlinked mask store deletes nothing at its target (L-c)', async () => {
+  const root = await fsp.mkdtemp(path.join(os.tmpdir(), 'mask-prune-'));
+  const now = Date.now(), day = 24 * 3600_000;
+  try {
+    const { maskDir, stateDir } = await seedStore(root, { now, sessions: { ses_old: { ageMs: 8 * day } } });
+    const pending = path.join(maskDir, '.pending-abc'), old = new Date(now - 2 * day);
+    await fsp.mkdir(pending); await fsp.utimes(pending, old, old);
+    const link = path.join(root, 'link'); await fsp.symlink(maskDir, link);
+    const before = await fsp.readdir(maskDir);
+    const result = await pruneMaskStore({ maskDir: link, stateDir, now });
+    assert.deepEqual(await fsp.readdir(maskDir), before);
+    assert.ok(fs.existsSync(path.join(stateDir, sessionStateName('ses_old'))));
+    assert.deepEqual(result.reasons, {});
+    // The same store without the symlink is pruned, so the check above is not vacuous.
+    assert.equal((await pruneMaskStore({ maskDir, stateDir, now })).originals, 2);
   } finally { await fsp.rm(root, { recursive: true, force: true }); }
 });
 

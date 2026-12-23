@@ -29,18 +29,19 @@ export const PRUNE_DEFAULTS = Object.freeze({
   minIdleMs: 6 * 3600_000,           // size pressure never evicts a session active more recently
   highWaterBytes: Math.floor(MAX_STORE_BYTES * 0.75),
   lowWaterBytes: Math.floor(MAX_STORE_BYTES * 0.5),
-  pendingMaxAgeMs: 3600_000,         // abandoned .pending-* temp dirs
+  pendingMaxAgeMs: 3600_000,         // abandoned .pending-* temp dirs and state *.tmp files
   intervalMs: 6 * 3600_000,
 });
 const TOUCH_INTERVAL_MS = 10 * 60_000;
 export const sessionStateName = sessionID => `${sha(String(sessionID)).slice(0, 32)}.json`;
+const STATE_TEMP_FILE = /^[a-f0-9]{32}\.json\.[0-9a-f-]{36}\.tmp$/;
 export class MaskStoreFullError extends Error {
   constructor() { super('observation mask store is full'); this.code = 'MASK_STORE_FULL'; }
 }
 // `read` results are the main target; every other protected control record stays.
 export const MASK_PROTECTED_TOOLS = new Set([...PROTECTED_TOOLS].filter(name => name !== 'read').concat(['review_verdict', 'check_rerun']));
 // Fable r30 #1: only the harness compression marker at the END of the text, pointing
-// inside the tool-output store, is trusted; anything else gets its own saved original.
+// inside the tool-output store, is trusted; for anything else the result text itself is saved.
 const EXISTING_ORIGINAL = /\[harness compacted [^\]]*Original: native read (\S+\/chunks\.jsonl) offset=1 limit=3;[^\]]*\]\s*$/;
 export function trustedExistingOriginal(text, storeRoot = statePath('tool-output-store')) {
   const found = typeof text === 'string' ? text.match(EXISTING_ORIGINAL)?.[1] : undefined;
@@ -49,12 +50,31 @@ export function trustedExistingOriginal(text, storeRoot = statePath('tool-output
   return /^[a-f0-9]{64}\/chunks\.jsonl$/.test(relative.split(path.sep).join('/')) ? found : undefined;
 }
 
-// Compression records can be evicted, so a trusted pointer is reused only while
-// its file exists; otherwise the caller saves its own copy.
-async function liveExistingOriginal(text, storeRoot) {
+// The compressor never stores a larger original, so anything bigger is not its record.
+const MAX_ADOPTED_BYTES = 1024 * 1024;
+// Compression records can be evicted at any time, so a mask never points at one. This
+// returns the verified original behind a trusted pointer, for the caller to save in the
+// mask store. Anything unexpected returns undefined: the caller saves `text` itself.
+async function adoptExistingOriginal(text, storeRoot, io = fs) {
   const found = trustedExistingOriginal(text, storeRoot);
   if (!found) return undefined;
-  try { return (await fs.lstat(found)).isFile() ? found : undefined; } catch { return undefined; }
+  const record = path.dirname(path.resolve(found));
+  const metadataPath = path.join(record, 'metadata.json'), originalPath = path.join(record, 'original.txt');
+  try {
+    // lstat, not stat: a symlink must never copy an outside file into the mask store.
+    if (!(await io.lstat(record)).isDirectory()) return undefined;
+    if (!(await io.lstat(path.join(record, 'chunks.jsonl'))).isFile()) return undefined;
+    for (const file of [metadataPath, originalPath]) {
+      const info = await io.lstat(file);
+      if (!info.isFile() || info.size > MAX_ADOPTED_BYTES) return undefined;
+    }
+    const metadata = JSON.parse(await io.readFile(metadataPath, 'utf8'));
+    // A result with several text blocks is joined before masking, but a record covers one
+    // block. Adopting it for the whole text would lose the other blocks.
+    if (metadata?.projected_chars !== undefined && metadata.projected_chars !== text.length) return undefined;
+    const original = await io.readFile(originalPath, 'utf8');
+    return sha(original) === metadata?.digest ? original : undefined;
+  } catch { return undefined; }
 }
 
 export function resultText(result) {
@@ -182,7 +202,7 @@ async function treeBytes(io, directory) {
   return total;
 }
 // r32: prune the masked-original store and the per-session mask state.
-// 1. abandoned `.pending-*` temp dirs older than pendingMaxAgeMs;
+// 1. abandoned `.pending-*` temp dirs and state temp files older than pendingMaxAgeMs;
 // 2. sessions idle (state mtime, refreshed while the session is used) longer than maxIdleMs;
 // 3. originals with no state file (orphans) older than maxIdleMs;
 // 4. while the store is above highWaterBytes, the least recently active sessions idle at
@@ -197,6 +217,14 @@ export async function pruneMaskStore({ maskDir = statePath('tool-output-store', 
   // Session activity from the state files.
   const states = new Map(); // state file name -> mtimeMs
   for (const name of await io.readdir(stateDir).catch(() => [])) {
+    if (STATE_TEMP_FILE.test(name)) { // a crash between createStateStore's write and rename
+      const file = path.join(stateDir, name);
+      try {
+        const info = await io.lstat(file);
+        if (info.isFile() && now - info.mtimeMs > l.pendingMaxAgeMs) { await io.rm(file, { force: true }); result.pending++; count('pending'); }
+      } catch {}
+      continue;
+    }
     if (!/^[a-f0-9]{32}\.json$/.test(name)) continue;
     try { states.set(name, (await io.lstat(path.join(stateDir, name))).mtimeMs); } catch {}
   }
@@ -431,11 +459,10 @@ export async function installObservationMasking(ctx, { loadConfig = loadTokenSav
       let savedChars = 0, storeFull = false;
       for (const candidate of candidates) {
         if (masked.size + batch.size >= MAX_MASKED_PER_SESSION) break;
-        let chunksPath = await liveExistingOriginal(candidate.text, storeRoot);
-        if (!chunksPath) {
-          try { chunksPath = await saveOriginal({ sessionID: event.sessionID, id: candidate.id, text: candidate.text }); }
-          catch (error) { chunksPath = undefined; if (error?.code === 'MASK_STORE_FULL') storeFull = true; }
-        }
+        const adopted = await adoptExistingOriginal(candidate.text, storeRoot);
+        let chunksPath;
+        try { chunksPath = await saveOriginal({ sessionID: event.sessionID, id: candidate.id, text: adopted ?? candidate.text }); }
+        catch (error) { if (error?.code === 'MASK_STORE_FULL') storeFull = true; }
         if (!chunksPath) continue; // unrecoverable: keep verbatim
         const placeholder = placeholderText({ name: candidate.name, input: candidate.input, chars: candidate.text.length, chunksPath });
         if (placeholder.length >= candidate.text.length) continue;

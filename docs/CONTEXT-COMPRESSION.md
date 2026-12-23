@@ -106,7 +106,9 @@ in this order:
 Records less than an hour old are never evicted. If the rest cannot make room,
 nothing is deleted and new output passes through normally. Under load, a marker
 can therefore point to an original that no longer exists after one hour; run the
-tool again, and archive originals you need for longer.
+tool again, and archive originals you need for longer. Results that
+observation masking has cleared are not affected: it copies the verified original
+into `masked/` at that point, if the record still exists.
 
 Each process reads a record's size and age once and then only lists the store, so
 the first write after a start is the slowest. `.pending-*` directories left by a

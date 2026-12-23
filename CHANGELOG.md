@@ -7,11 +7,17 @@
 - **Compression store keeps accepting results (M1).** A full store now also evicts records older than one hour, oldest first, after unverifiable and week-old ones. Records under an hour old are never evicted; if the rest cannot make room, nothing is deleted. The limit is 1024 records (was 256) or 128 MiB. One record that cannot be deleted no longer blocks the write.
 - **Shorter writer lock.** Record sizes and ages are cached per process, so a write lists the store once instead of reading every record.
 - **Leftover `.pending-*` directories** older than an hour are removed, at most 8 per write.
+- **Masks keep their originals (L-a).** When masking clears an already-compressed result, it copies the verified original into the mask store instead of pointing at the compression record. Evicting that record no longer changes the masked prefix after a restart. If the record is missing, fails verification or covers only one block of the result, the replaced text is saved instead. Masks made by earlier versions may still be dropped once.
+- **Abandoned mask-state temp files** older than an hour are pruned.
 - **Upgrade note.** A compression marker can now point to a missing original after one hour under load, rather than seven days.
 
 ### Telemetry
 
 - **Diagnostics.** New `store_eviction` and `original_read_failed` records; reads of masked originals are counted. `harness-metrics` adds `store_evictions`, `original_read_failures`, `masked_original_retrievals` and `observed_prepared`. Existing keys keep their meaning.
+
+### Tests
+
+- **Symlinks (L-c).** Tests cover symlinked compression records and files, and a symlinked mask store for both writing and pruning.
 
 ## 0.4.16 - 2026-12-22
 

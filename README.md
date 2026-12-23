@@ -499,7 +499,7 @@ After 24 hours the 1h TTL is tried again. To retry sooner, delete `ttl-breaker.j
 
 Tool calls are never changed. Control records (`task_*`, `check_*`, `large_file_*`, `review_verdict` and others) and error, image and media results stay verbatim.
 
-Each original is saved first, in the same chunked format, under `<state>/tool-output-store/masked/`. A result that already points at a compression original reuses that original. A result whose original cannot be saved is not masked.
+Each original is saved first, in the same chunked format, under `<state>/tool-output-store/masked/`. If the result was already compressed, the verified original is copied from its compression record, so the placeholder leads to the full original and stays valid when that record is evicted. If the record is gone, fails its digest check, contains a symlink or covers only part of the result, the text being replaced is saved instead. A result whose original cannot be saved is not masked.
 
 A batch is applied only when it frees at least `minBatchTokens`. The masked set is persisted per session in `<state>/observation-masking/` and re-applied byte-identically on every later request, so the cached prefix changes only once per batch. `cache-drift` records the batch as an expected `masking_boundary` reset. Native agents are not masked.
 
@@ -513,7 +513,7 @@ A batch is applied only when it frees at least `minBatchTokens`. The masked set 
 **Pruning (0.3.1):** whole sessions are evicted, meaning the state file plus all of the session's originals, so a placeholder in a live context never loses its original. Pruning runs at startup, at most every 6 hours, and early (at most once per 10 minutes) when the store is full. It evicts:
 - sessions idle for more than 7 days (the state file mtime is refreshed while a session is in use);
 - originals with no session state that are older than 7 days;
-- abandoned `.pending-*` directories;
+- `.pending-*` directories and mask-state `*.tmp` files left by a crash, once they are over an hour old;
 - when the store is above 75% of the cap, the least recently active sessions that have been idle for at least 6 hours, until the store is below 50%.
 
 Each prune that removes anything logs `observation_mask_pruned` (`sessions`, `originals`, `freedBytes`, `remainingBytes`, `reasons`). A session evicted while it is idle gets its results back unmasked if it resumes, and may be masked again later.
