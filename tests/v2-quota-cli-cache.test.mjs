@@ -4,7 +4,7 @@ import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import { execFileSync } from 'node:child_process';
+import { execFileSync, spawnSync } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
 import { readCachedClaudeQuota } from '../plugins/v2/provider-quota.mjs';
 
@@ -58,4 +58,31 @@ test('subscription-quota CLI reports the cache when the adapter is unavailable, 
   const empty = fixture([]).state;
   const none = execFileSync(process.execPath, [path.join(root, 'bin/subscription-quota.mjs')], { env: { ...env, HARNESS_STATE_DIR: empty }, encoding: 'utf8' });
   assert.match(none, /anthropic: unknown .*\[adapter_unavailable\]/);
+});
+
+test('--gate --why explains the answer on stderr and leaves stdout and the exit code alone', () => {
+  const gate = (entries, ...args) => {
+    const { state } = fixture(entries);
+    const env = { PATH: process.env.PATH, HOME: state, HARNESS_STATE_DIR: state };
+    const { status, stdout, stderr } = spawnSync(process.execPath, [path.join(root, 'bin/subscription-quota.mjs'), '--gate', ...args], { env, encoding: 'utf8' });
+    assert.equal(status, 0);
+    return { stdout, stderr };
+  };
+  const verified = Date.now() - 45_000;
+  // The reset is 3 days after the check, so 4 of 7 days have elapsed: used 25 -> 43.7%, 60 -> 105%, 95 -> hold.
+  const cached = (used, change = {}) => {
+    const value = snapshot(verified);
+    value.seven_day.utilization = used; value.limits[0].percent = used;
+    return [[`${key('a')}.json`, { version: 1, provider: 'anthropic', verified_at: verified, snapshot: { ...value, ...change } }]];
+  };
+  for (const [used, word, projected] of [[25, 'ok', '43\\.\\d'], [60, 'slow', '(104\\.9|105)'], [95, 'hold', '166\\.\\d']]) {
+    const why = gate(cached(used), '--why');
+    assert.equal(why.stdout, `${word}\n`);
+    assert.match(why.stderr, new RegExp(`^quota gate: ${word} \\(used ${used}%, projected ${projected}% at reset \\d{4}-\\S+Z, rate source week_average\\)\\n$`));
+    assert.deepEqual(gate(cached(used)), { stdout: `${word}\n`, stderr: '' }, 'plain --gate stays silent');
+  }
+  assert.deepEqual(gate(cached(25, { seven_day: null, limits: [] }), '--why'), { stdout: 'ok\n', stderr: 'quota gate: ok (reason no_window)\n' });
+  const missing = gate([], '--why');
+  assert.deepEqual(missing, gate([]), 'fail-open output is the same with and without --why');
+  assert.match(missing.stderr, /failing open/);
 });

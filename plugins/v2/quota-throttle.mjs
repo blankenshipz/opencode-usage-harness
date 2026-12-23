@@ -159,9 +159,9 @@ export function brakeLevel(quota, provider = 'openai', now = Date.now(), burn = 
     ...(p.stale ? { stale: true } : {}), ...(p.reason ? { reason: p.reason } : !Number.isFinite(p.projected) ? { reason: 'no_rate' } : {}) };
 }
 // Shared gate (bin/subscription-quota.mjs --gate): ok | slow | hold.
+export const gateWord = level => level >= 2 ? 'hold' : level === 1 ? 'slow' : 'ok';
 export function gateLevel(quota, provider = 'anthropic', now = Date.now(), burn = windowBurn) {
-  const { level } = brakeLevel(quota, provider, now, burn);
-  return level >= 2 ? 'hold' : level === 1 ? 'slow' : 'ok';
+  return gateWord(brakeLevel(quota, provider, now, burn).level);
 }
 // dec10 (a3 H3): at brake level >= 1 a NEW builder-family child is routed one tier down within its
 // provider: senior-builder -> the builder role's model, builder -> the quick-builder role's model,

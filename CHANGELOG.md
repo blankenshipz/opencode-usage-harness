@@ -7,6 +7,7 @@
 - **Burn guard after a restart.** Weekly burn samples are saved to `burn-pacing/samples.json` in the state directory (0600, at most 64 windows of 96 samples, written atomically) and loaded on first use. A restarted process no longer waits 30 minutes before the trailing burn guard works. A missing, corrupt, oversized, symlinked or group/other-readable file is ignored. `HARNESS_BURN_PERSIST=off` turns it off.
 - **Restored samples from another account.** Restored burn samples are dropped when the first reading after a restart is more than 2 points plus 5 points per hour above the last saved one (another account, or a very fast burn while the process was down). The trailing guard then restarts its 30-minute warm-up instead of reporting a false "ahead".
 - **Burn sample directory.** Each save resets `burn-pacing/` to 0700 and removes temporary files older than 10 minutes that a crash left there.
+- **Why the gate says so.** `subscription-quota.mjs --gate --why` also prints the used percent, the projection at reset and the rate source on stderr. Stdout and the exit code are unchanged.
 
 ### Telemetry
 
