@@ -1,5 +1,13 @@
 # Changelog
 
+## Unreleased
+
+### Hard-deny v2 (7-layer pure-JS bash AST classifier)
+
+- **7-layer bash AST hard-deny pipeline (`plugins/v2/hard-deny/`).** Replaces regex-based shell matching with a pure Node ESM parser and classifier: L0–L1 bash tokenizer and AST parser (`shell-syntax.mjs`), L2 abstract value & variable/loop/expansion evaluator (`shell-values.mjs`), L3 wrapper/sink/command-carrier/credential-printer specs (`command-specs.mjs`) and inline-script analysis (`inline-code.mjs`), L4 path/secret/git-metadata region checks (`regions.mjs`), L5 policy rules H/X/S/O with 250ms time budget and fail-closed totality (`classify.mjs`), and L6 decision adapter (`index.mjs`).
+- **Engine toggle and rewrite-deny messaging (`plugins/v2/full-auto.mjs`).** Defaults `hardDenyCheck` to the v2 engine; set `HARNESS_HARD_DENY_ENGINE=legacy` to select the 0.4.3 classifier. `ASK` (`rule === 'opaque'`) outcomes now emit a rewrite-deny message asking the agent to re-issue plain commands with literal paths instead of recording a policy blocker.
+- **931-case golden corpus and test suites.** Adds `tests/fixtures/hard-deny-corpus.txt` (589 DENY, 96 ASK, 246 ALLOW), fixture and differential test helpers, and syntax/value/corpus test suites.
+
 ## 0.4.16 - 2026-12-22
 
 ### Quota pacing
