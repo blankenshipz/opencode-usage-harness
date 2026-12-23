@@ -16,8 +16,10 @@ node "$HOME/.local/share/opencode-usage-harness/current/bin/completion-telemetry
 
 The optional second argument selects a different ledger path. Otherwise it uses
 `completions.sqlite3` beside the supplied JSONL path. A missing JSONL file is valid
-on a fresh installation. Malformed lines are counted and skipped. The report
-returns unique completion counts and token totals; it emits no prompt/tool text.
+on a fresh installation. Malformed lines are counted and skipped, and so are
+ledger rows whose record cannot be decoded; an unreadable ledger is still an error.
+The report returns unique completion counts and token totals; it emits no
+prompt/tool text.
 When both sources have the same identity, the canonical ledger record wins.
 
 Token totals are not subscription-dollar costs. The report does not prove task

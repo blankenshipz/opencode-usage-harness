@@ -3,6 +3,8 @@
 # Installs scripts/git-hooks/pre-push into <repo>. Refuses on a dirty tree unless
 # --force; never overwrites a different existing pre-push hook.
 set -euo pipefail
+# With CDPATH set, `cd` on a relative path can pick another directory and print its path.
+unset CDPATH
 force=0
 repo=""
 for arg in "$@"; do

@@ -107,6 +107,21 @@ harness-manage deploy 0.4.0 --dry-run --restart     # verify, print the plan, ch
    never automatic, because the pins exist to detect tampering. A missing release file
    or one not owned by you is refused even with `--repin-guard`.
 
+   After 0.4.16 the preflight also runs the target release's `configure.py --check` with
+   the arguments of step 4. It validates `models.json`, the installed routing policy,
+   `configure-choices.json` and the persisted Claude auth plugin, and writes nothing. If it
+   fails, deploy, `rollback` and `--dry-run` exit 7 with its message and nothing is
+   changed; before, the switch was made and then restored (exit 5). An older
+   release whose `configure.py` has no `--check` is not checked, and the output says so.
+   To run it by hand: `python3 -B <prefix>/releases/<release>/configure.py --models <models>
+   --state-dir <state> --replace --check` (exit 0 valid, 2 not).
+   `--skip-configure-check` (`deploy` and `rollback`) skips this check, for when it refuses
+   a configuration you know the release accepts. If `configure.py` then fails in step 4, the
+   switch is restored (exit 5). `--dry-run --skip-validate` does not run the check either,
+   because the release's `configure.py` has not been verified; the output says so. A real
+   `--skip-validate` deploy still runs it, so a passing dry run of this kind does not rule
+   out exit 7 from the real deploy.
+
 1. Idle check: no pending permission asks (`opencode api GET /api/permission/request`
    per project, JSON parsed; since 0.4.5 only after `opencode service status`
    reports the service running, because `opencode api` starts a stopped service.
@@ -133,7 +148,11 @@ harness-manage deploy 0.4.0 --dry-run --restart     # verify, print the plan, ch
    `.harness-deploy-backup` (written last) marks the backup as made by this tool;
    `--keep-backups N` (default 20, `0` keeps all) prunes the oldest *marked*
    backups only. Older backups without the marker (hand-made, or made before this
-   change) are never pruned.
+   change) are never pruned. A backup that cannot be read or deleted is named in a
+   warning (`could not check old backup ...` or `could not prune old backup ...`)
+   and the deploy continues; fix its permissions or delete it by hand. The marker is
+   deleted last, so a partly deleted backup is tried and reported again on every
+   deploy until that is fixed.
    Before this step (and in `--dry-run`) deploy refuses with exit 7 when
    `workrelay-bridge.json` is not a JSON object, or when `--workrelay-dir` is not
    a git checkout with a readable HEAD; nothing is changed. It also exits 7 when
@@ -150,7 +169,9 @@ harness-manage deploy 0.4.0 --dry-run --restart     # verify, print the plan, ch
    (mode kept). 0.4.12: from here until the restart is done, any exception,
    Ctrl-C, SIGTERM or SIGHUP restores the links, the config files and the
    workrelay HEAD before the error propagates (`harness-manage` exits 128+signal,
-   130 for Ctrl-C). A restore writes each file through a temp file and
+   130 for Ctrl-C). A SIGTERM or SIGHUP that was already ignored when `deploy` or
+   `rollback` started, such as SIGHUP under `nohup`, stays ignored: a hangup then
+   does not interrupt it. A restore writes each file through a temp file and
    `os.replace` with its recorded mode, and removes a config file that the failed
    deploy created. 0.4.13: a second SIGTERM, SIGHUP or Ctrl-C while the restore
    runs is ignored, so the restore is never left half done; if the restore itself
@@ -160,7 +181,8 @@ harness-manage deploy 0.4.0 --dry-run --restart     # verify, print the plan, ch
 4. Regenerates the native permission config with the new release's
    `configure.py --models <models> --state-dir <state> --replace` (`--models`
    default `<prefix>/../models.json`, `--state-dir` default `<prefix>/../state`).
-   A failure restores the links and config from the backup (exit 5).
+   A failure restores the links and config from the backup (exit 5); the preflight's
+   `--check` finds invalid input before the switch.
 5. With `--workrelay-dir DIR --workrelay-ref REF`: `git -C DIR fetch origin` and
    `git -C DIR merge --ff-only REF`. Unrelated uncommitted files are kept; nothing
    is ever stashed or discarded. 0.4.12: afterwards HEAD must equal REF (a
@@ -171,7 +193,7 @@ harness-manage deploy 0.4.0 --dry-run --restart     # verify, print the plan, ch
 6. With `--restart`: stops the gateway (`gateway/gateway.pid`; since 0.4.12 only
    when `/proc/<pid>/cmdline` shows the gateway, an `mcp.mjs` argument or a path
    inside the gateway directory, so a stale pid naming another process is never
-   signalled; without `/proc` nothing is signalled), runs
+   signalled; without `/proc` nothing is signalled), waits up to 10 s for it to exit, runs
    `opencode service stop` and `start`, and runs `gateway/start-gateway.sh`.
    Since 0.4.5 each runs under a clean environment: `env -i` with only `HOME`,
    `USER`, `LOGNAME`, `LANG`, `TERM` and a fixed `PATH` (plus the directory of
@@ -180,6 +202,12 @@ harness-manage deploy 0.4.0 --dry-run --restart     # verify, print the plan, ch
    working directory (an auto-started service with a polluted environment and
    cwd `$HOME` made headerless native requests time out). `opencode api` calls
    made by deploy use the same clean environment.
+   Two warnings mean that the old gateway may still be running: `gateway pid N is
+   still running 10 s after SIGTERM` (it ignored the signal) and `could not stop the
+   gateway named in ...` (no permission to signal it). Neither stops the deploy or
+   changes its exit code, and the gateway is never killed with SIGKILL. The new one may
+   not start, or the old one may still be answering: check the pid as in step 3 of
+   [After a box restore](#after-a-box-restore), and stop the old process by hand.
    If that fails, `current` and the config are rolled back to the old release.
    0.4.12: deploy then restarts the service and the gateway on the restored
    release (and puts the workrelay checkout back at the recorded HEAD if step 5
@@ -232,7 +260,8 @@ harness-manage deploy 0.4.0 --dry-run --restart     # verify, print the plan, ch
    workrelay 0.6.0 allows the scoped resume requests.
 
 `<root>` defaults to the parent of the prefix; commands run with `<root>/env.sh`
-sourced and their output is never printed. Projects come from `--project` or
+sourced and their output is never printed, except the last line of a failed
+`configure.py --check`. Projects come from `--project` or
 `$HARNESS_DEPLOY_PROJECTS` (colon separated), else from `full_auto_projects` in
 `<state>/config/configure-choices.json`; with none found it refuses unless `--force`.
 With `--force` and no projects the warm check verifies nothing and says so on stderr.
@@ -248,7 +277,8 @@ directory permissions (preflight: `<root>`, `<root>/gateway` and its private
 subdirectories, the bridge state directory or an ancestor have the wrong owner or
 mode; nothing changed, apply the printed `chmod`; since 0.4.12 also an unreadable
 bridge config or `--workrelay-dir` HEAD, and a rollback with `--workrelay-dir`
-but no recorded workrelay HEAD); 8 (0.4.12) a restart failed, the switch was
+but no recorded workrelay HEAD; after 0.4.16 also a failed `configure.py --check`);
+8 (0.4.12) a restart failed, the switch was
 restored, and restarting the restored release failed too: the OpenCode service
 and/or gateway are down, restart by hand (`harness-manage deploy <old> --restart`);
 9 (0.4.13) restoring the pre-deploy switch, config or workrelay HEAD itself failed:
@@ -262,6 +292,16 @@ putting the files back);
 run under a clean environment (step 6); deploy exit 6 means the resume hook
 failed after a successful deploy (step 8); deploy exit 7 means gateway directory
 permissions (step 0).
+
+**Prefix lock (after 0.4.16).** `install`, `update`, `stage`, `activate`, `deploy` and
+`rollback` take `<prefix>/.install.lock`. When another `harness-manage` holds it, the
+command prints that process's PID and command, waits up to 300 seconds and then exits 1
+without changing a release, link or config. `HARNESS_INSTALL_LOCK_WAIT=SECONDS` changes
+the limit (`0` fails at once); the `scripts/*-live.sh` wrappers run in a clean
+environment and use the default. "pid unknown" means the holder is an older installer, or
+is just taking or releasing the lock. The holder line is cleared on release; one left by a
+crash is harmless. Do not delete the file: the kernel releases the lock when its holder
+exits.
 
 ### Live rollback
 
@@ -302,7 +342,8 @@ being rolled back (the newest marked backup whose marker says `from` =
 (never reset, stash or `--force`; a conflict with uncommitted changes fails the
 rollback before any restart and restores the switch). `--workrelay-ref SHA`
 overrides the recorded HEAD. With `--workrelay-dir` but no recorded HEAD and no
-`--workrelay-ref`, rollback refuses (exit 7). Without `--workrelay-dir`, workrelay
+`--workrelay-ref`, rollback refuses (exit 7); it also refuses when a backup it
+cannot read may be newer than the one that records the HEAD. Without `--workrelay-dir`, workrelay
 is not touched, and since 0.4.13 rollback (and `rollback-live.sh`) prints a warning
 on stderr that workrelay was not rolled back. So a rollback restores the exact pre-deploy harness + workrelay
 pair, instead of the old harness with the new workrelay.

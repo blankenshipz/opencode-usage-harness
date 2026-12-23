@@ -1,6 +1,7 @@
 import tests  # noqa: F401  isolation guard: fresh temp HARNESS_STATE_DIR, refuses a live one
 """Fable dec8 a2 H1/H2/M1/M2/L1/L2/L4 and a5 M2: deploy partial failures restore the exact pre-deploy state."""
 import contextlib
+import errno
 import io
 import json
 import os
@@ -12,7 +13,7 @@ import unittest
 from pathlib import Path
 from unittest import mock
 
-from tests.test_deploy import INSTALL, FakeClock, GitFixture, StateRunner, args, git
+from tests.test_deploy import INSTALL, MODELS, FakeClock, GitFixture, StateRunner, args, git
 
 
 @unittest.skipUnless(subprocess.run(["git", "--version"], capture_output=True).returncode == 0, "git required")
@@ -90,6 +91,127 @@ class DeploySafetyTests(unittest.TestCase):
         code, out, err = self.deploy(self.runner(), dry_run=True)
         self.assertEqual(code, INSTALL.DEPLOY_PREFLIGHT_EXIT)
 
+    # --- configure.py --check before the switch -----------------------------------------------------------
+    def supports_check(self, *releases):
+        for name in releases:
+            (self.prefix / "releases" / name / "configure.py").write_text("p.add_argument('--check')\n")
+
+    def test_failed_configure_check_is_refused_and_nothing_changes(self):
+        self.supports_check("0.4.0", "0.3.8")
+        bridge = self.bridge.read_bytes()
+        reply = (2, "usage: configure.py\nconfigure.py: error: bad tier; nothing was changed\n\n")
+        for function, kw in ((None, {}), (None, {"dry_run": True}), (INSTALL.rollback, {}), (INSTALL.rollback, {"dry_run": True})):
+            with self.subTest(function=function, **kw):
+                runner = self.runner(check_reply=reply)
+                # A dry run checks a verified release only; these fixtures have no manifest.
+                with mock.patch.object(INSTALL, "validate_release") as validate:
+                    code, out, err = self.deploy(runner, function, restart=True, skip_validate=not kw, **kw)
+                target = "0.3.8" if function else "0.4.0"
+                if kw:  # the current/previous pointers are verified too, with legacy_vendor_ok=True
+                    self.assertEqual(validate.mock_calls.count(mock.call(self.prefix / "releases" / target)), 1)
+                else:
+                    validate.assert_not_called()
+                self.assertEqual(code, INSTALL.DEPLOY_PREFLIGHT_EXIT)
+                self.assertIn("deploy refused: configure.py would fail (exit 2): configure.py: error: bad tier. "
+                              "Nothing was changed.", err)
+                self.assert_pre_deploy_state()
+                self.assertEqual(self.bridge.read_bytes(), bridge)
+                self.assertFalse((self.root / "backups").exists())
+                [check] = [call for call in runner.calls if "configure.py" in " ".join(call)]
+                self.assertEqual(check[-2:], ["--replace", "--check"])
+                self.assertIn(str(self.prefix / "releases" / target / "configure.py"), check)
+
+    def test_configure_check_refuses_before_fix_permissions_changes_a_mode(self):
+        self.supports_check("0.4.0")
+        os.chmod(self.gateway / "mcp.json", 0o644)
+        code, out, err = self.deploy(self.runner(check_reply=(124, "")), fix_permissions=True)
+        self.assertEqual(code, INSTALL.DEPLOY_PREFLIGHT_EXIT)
+        self.assertIn("(exit 124): no output. Nothing was changed.", err)
+        self.assertEqual((self.gateway / "mcp.json").stat().st_mode & 0o777, 0o644)
+
+    def test_passing_configure_check_deploys(self):
+        self.supports_check("0.4.0")
+        runner = self.runner()
+        code, out, err = self.deploy(runner)
+        self.assertEqual(code, 0, err)
+        self.assertIn("preflight: configuration checked", out)
+        self.assertEqual([call[-1] for call in runner.calls if "configure.py" in " ".join(call)], ["--check", "--replace"])
+        self.assertEqual((self.prefix / ".install.lock").read_text(), "", "the holder line is cleared on release")
+
+    def test_release_without_configure_check_is_skipped_with_a_note(self):
+        (self.prefix / "releases/0.4.0/configure.py").write_text("# older release: check-receipts, no such option\n")
+        runner = self.runner(check_reply=(2, "unrecognized arguments"))
+        code, out, err = self.deploy(runner)
+        self.assertEqual(code, 0, err)
+        self.assertIn("configuration not checked: configure.py of 0.4.0 has no --check", out)
+        self.assertEqual(self.links(), ("0.4.0", "0.3.9"))
+
+    def test_skip_configure_check_deploys_and_rolls_back_without_the_check(self):
+        self.supports_check("0.4.0", "0.3.8")
+        for function, target in ((INSTALL.rollback, "0.3.8"), (None, "0.4.0")):
+            with self.subTest(target=target):
+                runner = self.runner(check_reply=(2, "bad tier"))
+                code, out, err = self.deploy(runner, function, skip_configure_check=True)
+                self.assertEqual(code, 0, err)
+                self.assertIn("preflight: configuration not checked (--skip-configure-check)", out)
+                self.assertEqual([call[-1] for call in runner.calls if "configure.py" in " ".join(call)], ["--replace"])
+                self.assertEqual(self.links()[0], target)
+
+    def test_skip_configure_check_failure_after_the_switch_is_restored(self):
+        self.supports_check("0.4.0")
+        code, out, err = self.deploy(self.runner(configure_code=2), skip_configure_check=True)
+        self.assertEqual(code, 5, err)
+        self.assert_pre_deploy_state()
+
+    def test_skip_configure_check_is_an_option_of_deploy_and_rollback(self):
+        for command in (["deploy", "0.4.0"], ["rollback"]):
+            with self.subTest(command=command):
+                self.assertFalse(INSTALL.parser().parse_args(command).skip_configure_check)
+                self.assertTrue(INSTALL.parser().parse_args([*command, "--skip-configure-check"]).skip_configure_check)
+
+    def test_dry_run_with_skip_validate_does_not_run_the_release(self):
+        self.supports_check("0.4.0", "0.3.8")
+        for function in (None, INSTALL.rollback):
+            with self.subTest(function=function):
+                runner = self.runner(check_reply=(2, "bad tier"))
+                code, out, err = self.deploy(runner, function, dry_run=True, skip_validate=True)
+                self.assertEqual(code, 0, err)
+                self.assertIn("0. preflight: configuration not checked: --dry-run with --skip-validate does not run an "
+                              "unverified release's configure.py; the real deploy will check it", out)
+                self.assertFalse([call for call in runner.calls if "configure.py" in " ".join(call)])
+                self.assert_pre_deploy_state()
+
+    def test_dry_run_whose_verification_fails_does_not_run_the_release(self):
+        self.supports_check("0.4.0", "0.3.8")
+
+        def verify(release, legacy_vendor_ok=False):
+            if not legacy_vendor_ok:  # rollback's own pointer checks pass, so the target's verification is reached
+                raise INSTALL.InstallError("manifest mismatch")
+        for function in (None, INSTALL.rollback):
+            with self.subTest(function=function):
+                runner = self.runner()
+                with mock.patch.object(INSTALL, "validate_release", side_effect=verify) as validate:
+                    with self.assertRaisesRegex(INSTALL.InstallError, "manifest mismatch"):
+                        self.deploy(runner, function, dry_run=True, skip_validate=False)
+                self.assertEqual(validate.mock_calls[-1], mock.call(self.prefix / "releases" / ("0.3.8" if function else "0.4.0")))
+                self.assertFalse([call for call in runner.calls if "configure.py" in " ".join(call)])
+                self.assert_pre_deploy_state()
+
+    def test_configure_check_is_found_with_double_quotes(self):
+        (self.prefix / "releases/0.4.0/configure.py").write_text('p.add_argument("--check")\n')
+        code, out, err = self.deploy(self.runner(check_reply=(2, "bad tier")))
+        self.assertEqual(code, INSTALL.DEPLOY_PREFLIGHT_EXIT)
+        self.assertIn("(exit 2): bad tier.", err)
+
+    def test_configure_check_reason_has_no_control_characters(self):
+        self.supports_check("0.4.0")
+        for reply in ("\x1b[31mbad\x07 models\r\n", "first\nbad\tmodels\n\x1b[0m\n\x07\n"):
+            with self.subTest(reply=reply):
+                code, out, err = self.deploy(self.runner(check_reply=(2, reply)))
+                self.assertEqual(code, INSTALL.DEPLOY_PREFLIGHT_EXIT)
+                self.assertIn("deploy refused: configure.py would fail (exit 2): bad models. Nothing was changed.\n", err)
+                self.assertTrue(err.replace("\n", "").isprintable(), repr(err))
+
     def test_failed_second_pointer_switch_keeps_previous(self):
         real = INSTALL.atomic_link
 
@@ -158,6 +280,19 @@ class DeploySafetyTests(unittest.TestCase):
         with mock.patch.object(INSTALL, "deploy", side_effect=INSTALL.DeploySignal(signal.SIGHUP)), \
                 contextlib.redirect_stderr(io.StringIO()):
             self.assertEqual(INSTALL.main(["--prefix", str(self.prefix), "deploy", "0.4.0"]), 128 + signal.SIGHUP)
+
+    def test_deploy_honours_an_ignored_sighup(self):
+        self.addCleanup(signal.signal, signal.SIGHUP, signal.signal(signal.SIGHUP, signal.SIG_IGN))  # as under nohup
+        sent = []
+
+        def hang_up():
+            sent.append(signal.SIGHUP)
+            os.kill(os.getpid(), signal.SIGHUP)
+        code, out, err = self.deploy(self.runner(on_configure=hang_up))
+        self.assertEqual(code, 0, err)
+        self.assertEqual(sent, [signal.SIGHUP])
+        self.assertEqual(self.links(), ("0.4.0", "0.3.9"))
+        self.assertIs(signal.getsignal(signal.SIGHUP), signal.SIG_IGN)
 
     # --- restore error handling (0.4.13, Fable 0.4.12 Low) ------------------------------------------------
     def test_restore_oserror_reports_restore_failed_with_exit_9_and_is_not_retried(self):
@@ -318,6 +453,153 @@ class DeploySafetyTests(unittest.TestCase):
             self.assertEqual(code, 0, err)
         self.assertEqual(len([p for p in backups.iterdir() if (p / INSTALL.BACKUP_MARKER).exists()]), 3)
 
+    def test_backup_that_cannot_be_pruned_is_reported_and_does_not_stop_the_deploy(self):
+        stamps = iter("20261210-0000%02d" % i for i in range(4))
+        real_rmtree = INSTALL.shutil.rmtree
+
+        def rmtree(path, *rest, **kw):
+            if Path(path).name == "deploy-20261210-000001":
+                raise PermissionError(13, "Permission denied")
+            return real_rmtree(path, *rest, **kw)
+        with mock.patch.object(INSTALL.time, "strftime", side_effect=lambda fmt: next(stamps)):
+            for release in ("0.4.0", "0.3.9", "0.4.0"):
+                self.assertEqual(self.deploy(self.runner(), release=release, keep_backups=0)[0], 0)
+            with mock.patch.object(INSTALL.shutil, "rmtree", side_effect=rmtree):
+                code, out, err = self.deploy(self.runner(), release="0.3.9", keep_backups=1)
+        self.assertEqual(code, 0, err)
+        self.assertEqual(self.links(), ("0.3.9", "0.4.0"))
+        self.assertIn("deploy: could not prune old backup deploy-20261210-000001: [Errno 13] Permission denied", err)
+        # Pruning goes newest first, so 000000 comes after the failure.
+        self.assertEqual([p.name for p in self.backups()], ["deploy-20261210-000001", "deploy-20261210-000003"])
+        self.assertIn("pruned old deploy backup deploy-20261210-000000", out)
+        self.assertNotIn("pruned old deploy backup deploy-20261210-000001", out)
+
+    def test_backup_marker_is_deleted_last(self):
+        self.assertEqual(self.deploy(self.runner(), release="0.4.0")[0], 0)
+        [old] = self.backups()
+        (old / "subdir").mkdir()
+        (old / "subdir/file").write_text("x")
+        outside = self.root / "outside"
+        outside.mkdir()
+        (outside / "keep").write_text("kept")
+        (old / "link").symlink_to(outside, target_is_directory=True)
+        real_rmtree, left = INSTALL.shutil.rmtree, []
+
+        def rmtree(path, *rest, **kw):
+            if Path(path) == old:
+                left.append(sorted(p.name for p in old.iterdir()))
+            return real_rmtree(path, *rest, **kw)
+        with mock.patch.object(INSTALL.shutil, "rmtree", side_effect=rmtree):
+            code, out, err = self.deploy(self.runner(), release="0.3.9", keep_backups=1)
+        self.assertEqual(code, 0, err)
+        self.assertEqual(left, [[INSTALL.BACKUP_MARKER]])
+        self.assertFalse(old.exists())
+        self.assertEqual((outside / "keep").read_text(), "kept", "a symlink is removed, not followed")
+
+    @unittest.skipIf(os.geteuid() == 0, "root ignores file modes")
+    def test_partly_deleted_backup_is_reported_again(self):
+        self.assertEqual(self.deploy(self.runner(), release="0.4.0")[0], 0)
+        [old] = self.backups()
+        locked = old / "locked"
+        locked.mkdir()
+        (locked / "file").write_text("x")
+        os.chmod(locked, 0o500)
+        self.addCleanup(lambda: locked.exists() and os.chmod(locked, 0o700))
+        for release in ("0.3.9", "0.4.0"):
+            with self.subTest(release=release):
+                code, out, err = self.deploy(self.runner(), release=release, keep_backups=1)
+                self.assertEqual(code, 0, err)
+                self.assertIn("deploy: could not prune old backup %s: [Errno 13]" % old.name, err)
+                self.assertTrue((old / INSTALL.BACKUP_MARKER).is_file())
+
+    @contextlib.contextmanager
+    def unreadable(self, path):
+        """`path` at mode 0, as a backup left by another user looks; readable again afterwards for the cleanup."""
+        mode = path.stat().st_mode & 0o777
+        os.chmod(path, 0)
+        try:
+            yield
+        finally:
+            os.chmod(path, mode)
+
+    @unittest.skipIf(os.geteuid() == 0, "root ignores file modes")
+    def test_unreadable_backup_is_reported_and_does_not_stop_the_deploy(self):
+        self.assertEqual(self.deploy(self.runner(), release="0.4.0")[0], 0)
+        [old] = self.backups()
+        links = [("0.3.9", "0.4.0"), ("0.4.0", "0.3.9")]
+        # keep_backups=20: nothing is due for pruning, and the check alone used to abort the deploy.
+        for path, keep in ((old, 20), (old, 1), (old / INSTALL.BACKUP_MARKER, 20)):
+            with self.subTest(path=path.name, keep=keep), self.unreadable(path):
+                code, out, err = self.deploy(self.runner(), release=links[0][0], keep_backups=keep)
+                self.assertEqual(code, 0, err)
+                self.assertEqual(self.links(), links[0])
+                self.assertIn("deploy: could not check old backup %s for pruning: [Errno 13]" % old.name, err)
+                self.assertNotIn("pruned old deploy backup %s\n" % old.name, out)
+            self.assertTrue(old.is_dir())
+            links.reverse()
+
+    @unittest.skipIf(os.geteuid() == 0, "root ignores file modes")
+    def test_unlistable_backups_directory_does_not_stop_the_deploy(self):
+        self.assertEqual(self.deploy(self.runner(), release="0.4.0")[0], 0)
+        backups = self.root / "backups"
+        os.chmod(backups, 0o300)  # a new backup can be made, the old ones cannot be listed
+        try:
+            code, out, err = self.deploy(self.runner(), release="0.3.9")
+        finally:
+            os.chmod(backups, 0o700)
+        self.assertEqual(code, 0, err)
+        self.assertEqual(self.links(), ("0.3.9", "0.4.0"))
+        self.assertIn("deploy: could not check old backup backups for pruning: [Errno 13]", err)
+
+    @unittest.skipIf(os.geteuid() == 0, "root ignores file modes")
+    def test_rollback_does_not_use_a_recorded_head_that_an_unreadable_backup_may_supersede(self):
+        repo = GitFixture(self.root)
+        self.assertEqual(self.deploy(self.runner(), workrelay_dir=str(repo.work), workrelay_ref="origin/main")[0], 0)
+        [match] = self.backups()
+        other = self.root / "backups/deploy-other-user"
+        other.mkdir()
+        created = json.loads((match / INSTALL.BACKUP_MARKER).read_text())["created_ns"]
+        hour = 3600 * 10**9
+        os.utime(other, ns=(created + hour, created + hour))
+        with self.unreadable(other):
+            code, out, err = self.deploy(self.runner(), function=INSTALL.rollback, workrelay_dir=str(repo.work))
+            self.assertEqual(code, INSTALL.DEPLOY_PREFLIGHT_EXIT)
+            self.assertIn("could not be read: deploy-other-user ([Errno 13]", err)
+            self.assertIn("pass --workrelay-ref", err)
+            self.assertEqual((self.links(), repo.head()), (("0.4.0", "0.3.9"), repo.v2))
+            # One older than the match cannot supersede it.
+            os.utime(other, ns=(created - hour, created - hour))
+            code, out, err = self.deploy(self.runner(), function=INSTALL.rollback, workrelay_dir=str(repo.work))
+        self.assertEqual(code, 0, err)
+        self.assertEqual((self.links(), repo.head()), (("0.3.9", "0.4.0"), repo.v1))
+
+    def test_rollback_refuses_on_a_tied_or_unknown_backup_age(self):
+        repo = GitFixture(self.root)
+        self.assertEqual(self.deploy(self.runner(), workrelay_dir=str(repo.work), workrelay_ref="origin/main")[0], 0)
+        [match] = self.backups()
+        marker = json.loads((match / INSTALL.BACKUP_MARKER).read_text())
+        # A whole second, so that the filesystem's timestamp granularity cannot break the tie.
+        created = marker["created_ns"] = marker["created_ns"] // 10**9 * 10**9
+        (match / INSTALL.BACKUP_MARKER).write_text(json.dumps(marker))
+        other = self.root / "backups/deploy-other-user"
+        other.mkdir()
+        real_lstat = INSTALL.Path.lstat
+        denied, broken = PermissionError(errno.EACCES, "Permission denied"), OSError(errno.EIO, "Input/output error")
+        for name, mtime, failures in (
+                ("tie", created, {other / INSTALL.BACKUP_MARKER: denied}),
+                ("unknown age", created - 3600 * 10**9, {other: broken, other / INSTALL.BACKUP_MARKER: broken})):
+            def lstat(path):
+                if path in failures:
+                    raise failures[path]
+                return real_lstat(path)
+            os.utime(other, ns=(mtime, mtime))
+            with self.subTest(name), mock.patch.object(INSTALL.Path, "lstat", autospec=True, side_effect=lstat):
+                code, out, err = self.deploy(self.runner(), function=INSTALL.rollback, workrelay_dir=str(repo.work))
+                self.assertEqual(code, INSTALL.DEPLOY_PREFLIGHT_EXIT)
+                self.assertIn("could not be read: deploy-other-user (", err)
+                self.assertIn("pass --workrelay-ref", err)
+                self.assertEqual((self.links(), repo.head()), (("0.4.0", "0.3.9"), repo.v2))
+
     def test_same_second_backups_do_not_share_a_directory(self):
         with mock.patch.object(INSTALL.time, "strftime", return_value="20261210-000000"):
             for release in ("0.4.0", "0.3.9"):
@@ -325,11 +607,27 @@ class DeploySafetyTests(unittest.TestCase):
         self.assertEqual([p.name for p in self.backups()], ["deploy-20261210-000000", "deploy-20261210-000000-2"])
 
     # --- gateway pid identity (a2 L2) -----------------------------------------------------------------
+    def ready_child(self, *argv, setup="pass"):
+        """A child whose interpreter is running: exec is over, so /proc/<pid>/cmdline is its own.
+        `setup` is a statement it runs before it reports ready."""
+        child = subprocess.Popen([sys.executable, "-c", setup + "; import sys, time; sys.stdout.write('ready\\n'); "
+                                  "sys.stdout.flush(); time.sleep(60)", *argv], stdout=subprocess.PIPE)
+
+        def stop():
+            if child.poll() is None:
+                child.kill()
+            child.wait()
+            child.stdout.close()
+        self.addCleanup(stop)
+        self.assertEqual(child.stdout.readline(), b"ready\n")
+        return child
+
     @unittest.skipUnless(Path("/proc/self/cmdline").exists(), "needs /proc")
     def test_gateway_pid_is_signalled_only_when_it_is_the_gateway(self):
-        other = subprocess.Popen(["sleep", "30"])
-        gateway = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(30)", str(self.gateway / "mcp.mjs")])
-        self.addCleanup(lambda: [p.kill() for p in (other, gateway) if p.poll() is None])
+        other = self.ready_child()
+        gateway = self.ready_child(str(self.gateway / "mcp.mjs"))
+        self.assertTrue(INSTALL.is_gateway_process(gateway.pid, self.gateway))
+        self.assertFalse(INSTALL.is_gateway_process(other.pid, self.gateway))
         context = INSTALL.DeployContext(self.prefix, args(project=[self.project]))
         (self.gateway / "gateway.pid").write_text("%d\n" % other.pid)
         err = io.StringIO()
@@ -338,10 +636,40 @@ class DeploySafetyTests(unittest.TestCase):
         self.assertIsNone(other.poll(), "a stale pid naming another process is not killed")
         self.assertIn("not a running gateway", err.getvalue())
         (self.gateway / "gateway.pid").write_text("%d\n" % gateway.pid)
-        INSTALL.restart_services(context, self.runner(), sleep=lambda s: None)
+        err = io.StringIO()
+        with contextlib.redirect_stderr(err):  # the first sleep waits for the exit, however slow the machine is
+            INSTALL.restart_services(context, self.runner(), sleep=lambda s: gateway.wait(timeout=10))
+        self.assertNotIn("still running", err.getvalue())
         self.assertEqual(gateway.wait(timeout=10), -signal.SIGTERM)
         self.assertFalse(INSTALL.is_gateway_process(other.pid, self.gateway))
         self.assertFalse(INSTALL.is_gateway_process(1, self.gateway, cmdline=lambda pid: None))
+
+    @unittest.skipUnless(Path("/proc/self/cmdline").exists(), "needs /proc")
+    def test_gateway_that_ignores_sigterm_is_reported(self):
+        gateway = self.ready_child(str(self.gateway / "mcp.mjs"),
+                                   setup="import signal; signal.signal(signal.SIGTERM, signal.SIG_IGN)")
+        context = INSTALL.DeployContext(self.prefix, args(project=[self.project]))
+        (self.gateway / "gateway.pid").write_text("%d\n" % gateway.pid)
+        runner, sleeps = self.runner(), []
+        with contextlib.redirect_stderr(io.StringIO()) as err:
+            INSTALL.restart_services(context, runner, sleep=sleeps.append)
+        self.assertIn("deploy: gateway pid %d is still running 10 s after SIGTERM" % gateway.pid, err.getvalue())
+        self.assertEqual(sum(sleeps[:20]), 10)
+        self.assertIsNone(gateway.poll(), "only a warning: it is not killed")
+        self.assertEqual((runner.starts, runner.gateway_starts), (["0.3.9"], ["0.3.9"]))
+
+    def test_gateway_that_cannot_be_signalled_is_reported(self):
+        context = INSTALL.DeployContext(self.prefix, args(project=[self.project]))
+        pid_file = self.gateway / "gateway.pid"
+        pid_file.write_text("4242\n")
+        runner = self.runner()
+        with mock.patch.object(INSTALL.os, "kill", side_effect=PermissionError(errno.EPERM, "Operation not permitted")) as kill, \
+                contextlib.redirect_stderr(io.StringIO()) as err:
+            INSTALL.restart_services(context, runner, sleep=lambda s: None,
+                                     cmdline=lambda pid: ["node", str(self.gateway / "mcp.mjs")])
+        kill.assert_called_once_with(4242, signal.SIGTERM)
+        self.assertIn("deploy: could not stop the gateway named in %s: [Errno 1] Operation not permitted" % pid_file, err.getvalue())
+        self.assertEqual((runner.starts, runner.gateway_starts), (["0.3.9"], ["0.3.9"]))
 
 
 class SourceCommitTests(unittest.TestCase):
@@ -409,14 +737,15 @@ class LiveScriptTests(unittest.TestCase):
             run = subprocess.run([sys.executable, str(source / "install.py"), "--prefix", str(self.prefix), "install",
                                   "--source", str(source)], capture_output=True, text=True, timeout=120)
             self.assertEqual(run.returncode, 0, run.stderr)
+        (self.root / "models.json").write_text(json.dumps(MODELS))  # the installed configure.py --check reads it
         self.project = str(self.root / "proj")
         os.mkdir(self.project)
 
     def tearDown(self):
         self.temp.cleanup()
 
-    def script(self, name, *argv, env=None):
-        return subprocess.run(["bash", str(self.SCRIPTS / name), *argv], capture_output=True, text=True, timeout=120,
+    def script(self, name, *argv, env=None, cwd=None):
+        return subprocess.run(["bash", str(self.SCRIPTS / name), *argv], capture_output=True, text=True, timeout=120, cwd=cwd,
                               env={**os.environ, "LEAKED_SECRET_SENTINEL": "x", **(env or {})})
 
     def links(self):
@@ -429,10 +758,21 @@ class LiveScriptTests(unittest.TestCase):
         self.assertIn("--project %s" % self.project, run.stdout)
         self.assertIn("verified 9.9.8-a", run.stdout)
         self.assertIn("resume hook: (disabled)", run.stdout)
+        self.assertIn("0. preflight: configuration checked (configure.py --check of 9.9.8-a)", run.stdout)
+        self.assertFalse((self.root / "state").exists(), "the check writes nothing")
         self.assertEqual(self.links(), ("9.9.9-b", "9.9.8-a"))
         self.assertFalse((self.root / "backups").exists())
         self.assertEqual(self.script("deploy-live.sh", "--prefix", str(self.prefix), "9.9.8-a").returncode, 2, "projects required")
         self.assertEqual(self.script("deploy-live.sh", "--prefix", str(self.prefix), "9.9.8-a", "rel/proj").returncode, 2)
+
+    def test_deploy_live_relative_prefix_ignores_cdpath(self):
+        decoy = self.root / "decoy"
+        (decoy / self.prefix.name).mkdir(parents=True)
+        run = self.script("deploy-live.sh", "--dry-run", "--prefix", self.prefix.name, "9.9.8-a", self.project,
+                          env={"CDPATH": str(decoy)}, cwd=self.root)
+        self.assertEqual(run.returncode, 0, run.stderr)
+        self.assertIn("releases/9.9.8-a/install.py --prefix %s deploy 9.9.8-a" % self.prefix, run.stdout)
+        self.assertNotIn(str(decoy), run.stdout)
 
     def stage(self, version):
         from tests.test_release_preflight import allowlisted_source

@@ -1,17 +1,33 @@
 #!/usr/bin/env node
 import { readProviderQuotas, readCachedClaudeQuota } from '../plugins/v2/provider-quota.mjs';
-import { gateLevel } from '../plugins/v2/quota-throttle.mjs';
+import { brakeLevel, gateWord } from '../plugins/v2/quota-throttle.mjs';
 
 // parity 4.11: shared quota gate. Prints exactly ok|slow|hold from the cached
 // snapshot, never calls the network, fails open (ok) when stale/missing; exit 0.
+// --why adds one stderr line with the numbers behind the answer; stdout is the same.
+const percent = value => `${Math.round(value * 10) / 10}%`;
+function explain(word, { used, projected, resetsAt, rateSource, reason }) {
+  const facts = [];
+  if (Number.isFinite(used)) facts.push(`used ${percent(used)}`);
+  if (Number.isFinite(projected)) facts.push(`projected ${percent(projected)} at reset ${resetsAt}`, `rate source ${rateSource}`);
+  if (reason) facts.push(`reason ${reason}`);
+  return `quota gate: ${word} (${facts.join(', ')})\n`;
+}
+const note = text => { try { process.stderr.write(text); } catch { /* the answer matters, the note does not */ } };
 if (process.argv.includes('--gate')) {
-  let out = 'ok';
+  let out = 'ok', why;
   try {
     const cached = await readCachedClaudeQuota();
-    if (!cached) process.stderr.write('quota gate: no cached snapshot; failing open (ok)\n');
-    else if (cached.cache?.stale) process.stderr.write(`quota gate: snapshot is stale (${cached.cache.age_seconds}s old); failing open (ok)\n`);
-    else out = gateLevel({ pools: { anthropic: cached } }, 'anthropic');
-  } catch { process.stderr.write('quota gate: snapshot unreadable; failing open (ok)\n'); out = 'ok'; }
+    if (!cached) note('quota gate: no cached snapshot; failing open (ok)\n');
+    else if (cached.cache?.stale) note(`quota gate: snapshot is stale (${cached.cache.age_seconds}s old); failing open (ok)\n`);
+    else {
+      const brake = brakeLevel({ pools: { anthropic: cached } }, 'anthropic');
+      out = gateWord(brake.level);
+      if (process.argv.includes('--why')) why = brake;
+    }
+  } catch { note('quota gate: snapshot unreadable; failing open (ok)\n'); out = 'ok'; }
+  // The answer is fixed from here on: a failure to explain it must not change it.
+  if (why) try { note(explain(out, why)); } catch { /* the answer stands without the explanation */ }
   process.stdout.write(`${out}\n`);
   process.exit(0);
 }

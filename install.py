@@ -13,6 +13,7 @@ import fcntl
 import hashlib
 import importlib.util
 import json
+import math
 import os
 import platform
 import pwd
@@ -313,8 +314,13 @@ def vendor_hint(rel: str) -> str:
 
 def atomic_link(link: Path, target: Path) -> None:
     temporary = link.with_name(".%s.%s" % (link.name, uuid.uuid4().hex))
-    os.symlink(str(target), temporary)
-    os.replace(temporary, link)
+    try:
+        os.symlink(str(target), temporary)
+        os.replace(temporary, link)
+    except BaseException:
+        with contextlib.suppress(OSError):  # already gone when the replace itself succeeded
+            temporary.unlink()
+        raise
 
 
 def link_target(prefix: Path, name: str, required: bool = False, validate: bool = True) -> Path | None:
@@ -342,16 +348,84 @@ def link_target(prefix: Path, name: str, required: bool = False, validate: bool 
     return target
 
 
-def lock_prefix(prefix: Path):
+DEFAULT_LOCK_WAIT = 300.0
+LOCK_HOLDER_RE = re.compile(r"([1-9][0-9]{0,8})(?: ([ -~]{1,200}))?\n?")
+lock_command = "install.py"  # "<subcommand> [<release>]", set by main(); never other arguments
+
+
+def lock_wait_seconds() -> float:
+    """HARNESS_INSTALL_LOCK_WAIT in seconds (0 fails at once); negative, non-finite or unparsable: the default."""
+    try:
+        value = float(os.environ.get("HARNESS_INSTALL_LOCK_WAIT", ""))
+    except ValueError:
+        return DEFAULT_LOCK_WAIT
+    return value if math.isfinite(value) and value >= 0 else DEFAULT_LOCK_WAIT
+
+
+def lock_holder(descriptor: int) -> str:
+    """The holder line, for messages only.  A dead PID is a line left by an earlier holder: the current one
+    is an older installer, which writes none, or has not written it yet."""
+    try:
+        match = LOCK_HOLDER_RE.fullmatch(os.pread(descriptor, 256, 0).decode("ascii"))
+        if match:
+            with contextlib.suppress(PermissionError):  # alive, another user's
+                os.kill(int(match[1]), 0)
+            return "pid %s: %s" % (match[1], match[2] or "command unknown")
+    except (OSError, ValueError):
+        pass
+    return "pid unknown"
+
+
+def lock_prefix(prefix: Path, wait: float | None = None, sleep=time.sleep, clock=time.monotonic):
+    """Take the prefix lock, waiting at most `wait` seconds (default HARNESS_INSTALL_LOCK_WAIT, else 300).  The
+    kernel lock alone decides; the holder line in the file is diagnostic."""
     prefix.mkdir(parents=True, exist_ok=True)
     if prefix.is_symlink():
         fail("install prefix must not be a symlink")
     lock_path = prefix / ".install.lock"
     if lock_path.is_symlink():
         fail("installer lock must not be a symlink")
+    wait = lock_wait_seconds() if wait is None else wait
     handle = lock_path.open("a+")
-    fcntl.flock(handle.fileno(), fcntl.LOCK_EX)
+    descriptor = handle.fileno()
+    try:
+        deadline = None
+        while True:
+            try:
+                fcntl.flock(descriptor, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                break
+            except BlockingIOError:
+                now = clock()
+                if deadline is None:
+                    deadline = now + wait
+                    if wait > 0:
+                        print("waiting for another harness-manage operation (%s) holding %s, up to %gs"
+                              % (lock_holder(descriptor), lock_path, wait), file=sys.stderr, flush=True)
+                if now >= deadline:
+                    # Every caller locks before its first write to releases, links or config; deploy
+                    # --fix-permissions may already have tightened modes, and it printed those.
+                    fail("%s is held by another harness-manage operation (%s), still held after %gs; this command "
+                         "changed no release, link or config" % (lock_path, lock_holder(descriptor), wait))
+                sleep(min(0.5, deadline - now))
+        with contextlib.suppress(OSError):
+            os.ftruncate(descriptor, 0)
+            os.write(descriptor, ("%d %s\n" % (os.getpid(), lock_command)).encode("ascii", "replace"))
+    except BaseException:
+        handle.close()
+        raise
     return handle
+
+
+def unlock_prefix(handle) -> None:
+    """Release the prefix lock.  The holder line is cleared while the lock is still held, so it can never erase
+    the next holder's; only a crash leaves one behind.  Closing releases the lock whatever failed before.
+    A handle that is already closed is a no-op."""
+    if handle.closed:
+        return
+    with contextlib.suppress(OSError), handle:
+        with contextlib.suppress(OSError):
+            os.ftruncate(handle.fileno(), 0)
+        fcntl.flock(handle.fileno(), fcntl.LOCK_UN)
 
 
 def wrappers(prefix: Path, directory: str = "bin") -> None:
@@ -467,8 +541,7 @@ def install(prefix: Path, source: Path, stage_only: bool = False, vendor: dict[s
         atomic_link(prefix / "current", destination)
         return version
     finally:
-        fcntl.flock(lock.fileno(), fcntl.LOCK_UN)
-        lock.close()
+        unlock_prefix(lock)
 
 
 def activate(prefix: Path, version: str, provenance: Path) -> str:
@@ -514,8 +587,7 @@ def activate(prefix: Path, version: str, provenance: Path) -> str:
     except (OSError, ValueError, KeyError, TypeError, RuntimeError) as error:
         fail("staged activation rejected: " + str(error))
     finally:
-        fcntl.flock(lock.fileno(), fcntl.LOCK_UN)
-        lock.close()
+        unlock_prefix(lock)
 
 
 def status(prefix: Path, state: Path) -> dict[str, object]:
@@ -525,23 +597,29 @@ def status(prefix: Path, state: Path) -> dict[str, object]:
 
 
 def swap_pointers(prefix: Path, validate: bool = True) -> str:
-    """Swap the current and previous symlinks only (no config, guard entry or restart)."""
+    """Swap the current and previous symlinks only (no config, guard entry or restart).
+
+    Any failure, Ctrl-C, SIGTERM or SIGHUP during the swap puts the original pair back before it propagates."""
     lock = lock_prefix(prefix)
     try:
         current = link_target(prefix, "current", required=True, validate=validate)
         previous = link_target(prefix, "previous", required=True, validate=validate)
         assert current is not None and previous is not None
         # Both targets are validated before either pointer changes.
-        atomic_link(prefix / "current", previous)
-        try:
-            atomic_link(prefix / "previous", current)
-        except Exception:
-            atomic_link(prefix / "current", current)
-            raise
+        with signals_raise():
+            try:
+                atomic_link(prefix / "current", previous)
+                atomic_link(prefix / "previous", current)
+            except BaseException:
+                with signals_ignored():
+                    atomic_link(prefix / "current", current)
+                    # An interruption can also arrive just after the second link was replaced.
+                    if (prefix / "previous").resolve() != previous:
+                        atomic_link(prefix / "previous", previous)
+                raise
         return previous.name
     finally:
-        fcntl.flock(lock.fileno(), fcntl.LOCK_UN)
-        lock.close()
+        unlock_prefix(lock)
 
 
 # --- restart-safe deploy (parity 4.13) --------------------------------------
@@ -970,38 +1048,69 @@ def backup_config(context: DeployContext, current: Path | None, previous: Path |
 
 
 def read_backup_marker(directory: Path) -> dict | None:
+    """The marker of a backup this tool made; None when there is no valid one.  Raises OSError when that cannot
+    be told (e.g. another user's 0700 backup).  Uses lstat: whether Path.is_*() raises depends on the Python version."""
     marker = directory / BACKUP_MARKER
-    if directory.is_symlink() or not directory.is_dir() or marker.is_symlink() or not marker.is_file():
-        return None
     try:
+        if not stat.S_ISDIR(directory.lstat().st_mode) or not stat.S_ISREG(marker.lstat().st_mode):
+            return None
         data = json.loads(marker.read_text(encoding="utf-8"))
-    except (OSError, ValueError):
+    except (FileNotFoundError, ValueError):
         return None
     return data if isinstance(data, dict) and isinstance(data.get("created_ns"), int) else None
 
 
-def marked_backups(context: DeployContext) -> list[tuple[dict, Path]]:
-    """Backups this tool created (marker present and valid), newest first.  Unmarked ones are never listed."""
-    if not context.backups.is_dir() or context.backups.is_symlink():
-        return []
-    found = []
-    for entry in context.backups.iterdir():
+def marked_backups(context: DeployContext) -> tuple[list[tuple[dict, Path]], list[tuple[Path, OSError]]]:
+    """Backups this tool created (marker present and valid), newest first, and the ones that could not be checked.
+    Unmarked ones are in neither list.  Never raises OSError: an unreadable backup must not stop a deploy."""
+    found, unreadable = [], []
+    try:
+        if not context.backups.is_dir() or context.backups.is_symlink():
+            return [], []
+        entries = sorted(context.backups.iterdir())
+    except OSError as error:
+        return [], [(context.backups, error)]
+    for entry in entries:
         if entry.name.startswith("deploy-"):
-            marker = read_backup_marker(entry)
+            try:
+                marker = read_backup_marker(entry)
+            except OSError as error:
+                unreadable.append((entry, error))
+                continue
             if marker is not None:
                 found.append((marker, entry))
-    return sorted(found, key=lambda item: item[0]["created_ns"], reverse=True)
+    return sorted(found, key=lambda item: item[0]["created_ns"], reverse=True), unreadable
+
+
+def remove_backup(directory: Path) -> None:
+    """Delete a marked backup, its marker last: a failure part-way leaves it marked, so the next deploy tries again."""
+    with os.scandir(directory) as entries:
+        others = [entry for entry in entries if entry.name != BACKUP_MARKER]
+    for entry in others:
+        if entry.is_dir(follow_symlinks=False):
+            shutil.rmtree(entry.path)
+        else:
+            os.unlink(entry.path)
+    shutil.rmtree(directory)
 
 
 def prune_backups(context: DeployContext, keep: int, protect: Path) -> list[Path]:
-    """Keep the newest `keep` marked backups; never touch unmarked (older, hand-made) ones.  keep <= 0: keep all."""
+    """Keep the newest `keep` marked backups; never touch unmarked (older, hand-made) ones.  keep <= 0: keep all.
+    One that cannot be read or deleted is reported and skipped: housekeeping never stops a deploy."""
     if keep <= 0:
         return []
     removed = []
-    for _, directory in marked_backups(context)[keep:]:
+    marked, unreadable = marked_backups(context)
+    for directory, error in unreadable:
+        print("deploy: could not check old backup %s for pruning: %s" % (directory.name, error), file=sys.stderr)
+    for _, directory in marked[keep:]:
         if directory == protect or directory.parent != context.backups:
             continue
-        shutil.rmtree(directory)
+        try:
+            remove_backup(directory)
+        except OSError as error:
+            print("deploy: could not prune old backup %s: %s" % (directory.name, error), file=sys.stderr)
+            continue
         removed.append(directory)
     return removed
 
@@ -1032,6 +1141,7 @@ class DeploySignal(BaseException):
 
 @contextlib.contextmanager
 def signals_raise():
+    """SIGTERM and SIGHUP raise DeploySignal.  One that is already ignored (SIGHUP under nohup) stays ignored."""
     if threading.current_thread() is not threading.main_thread():
         yield
         return
@@ -1040,6 +1150,8 @@ def signals_raise():
         raise DeploySignal(signum)
     saved = {}
     for signum in (signal.SIGTERM, signal.SIGHUP):
+        if signal.getsignal(signum) is signal.SIG_IGN:
+            continue
         saved[signum] = signal.signal(signum, handler)
     try:
         yield
@@ -1134,6 +1246,13 @@ def restart_services(context: DeployContext, runner, sleep=time.sleep, cmdline=r
                 except OSError:
                     break
                 sleep(0.5)
+            else:
+                # A zombie still answers kill(pid, 0), but its command line is empty.
+                if is_gateway_process(pid, context.gateway, cmdline):
+                    print("deploy: gateway pid %d is still running 10 s after SIGTERM; the new gateway may not start "
+                          "or may not be the one answering" % pid, file=sys.stderr)
+        except PermissionError as error:
+            print("deploy: could not stop the gateway named in %s: %s" % (pid_file, error), file=sys.stderr)
         except (ValueError, OSError):
             pass
     # 0.4.5: clean environment, cwd <root> (clean_wrapped), never the caller's environment.
@@ -1345,6 +1464,41 @@ def run_configure(context: DeployContext, release: Path, runner) -> int:
     code, _ = runner(context.wrapped(["python3", str(release / "configure.py"), "--models", str(context.models),
                                       "--state-dir", str(context.state_dir), "--replace"]), cwd=str(context.root), timeout=180)
     return code
+
+
+def printable_line(line: str) -> str:
+    """One line of a child's output without colour sequences or control characters, whitespace collapsed."""
+    line = re.sub(r"\x1b\[[0-?]*[ -/]*[@-~]", "", line)
+    return " ".join("".join(ch if ch.isprintable() else " " for ch in line).split())
+
+
+def configure_preflight(context: DeployContext, release: Path, runner, skip: bool = False,
+                        execute: bool = True) -> tuple[bool, str]:
+    """(ok, message).  Runs the target release's `configure.py --check`, which validates models, routing policy,
+    persisted choices and the Claude auth plugin and writes nothing, so a configuration that run_configure would
+    reject is found before the switch.  A release whose configure.py has no --check is not checked, nor is any
+    with `skip` (--skip-configure-check).  `execute=False` never runs the release's code."""
+    if skip:
+        return True, "configuration not checked (--skip-configure-check)"
+    script = release / "configure.py"
+    try:
+        supported = re.search(r"""['"]--check['"]""", script.read_text(encoding="utf-8")) is not None
+    except (OSError, ValueError):
+        supported = False  # run_configure reports it
+    if not supported:
+        return True, "configuration not checked: configure.py of %s has no --check" % release.name
+    if not execute:
+        return True, ("configuration not checked: --dry-run with --skip-validate does not run an unverified release's "
+                      "configure.py; the real deploy will check it")
+    # default_runner returns stdout only and argparse reports on stderr.  -B: no bytecode in a release.
+    code, out = runner(context.wrapped(["sh", "-c", 'exec "$@" 2>&1', "configure-check", "python3", "-B", str(script),
+                                        "--models", str(context.models), "--state-dir", str(context.state_dir),
+                                        "--replace", "--check"]), cwd=str(context.root), timeout=180)
+    if code == 0:
+        return True, "configuration checked (configure.py --check of %s)" % release.name
+    lines = [line for line in map(printable_line, out.splitlines()) if line]
+    reason = lines[-1][:1000].removesuffix("; nothing was changed").rstrip(".") if lines else "no output"
+    return False, "deploy refused: configure.py would fail (exit %d): %s. Nothing was changed." % (code, reason)
 
 
 def update_workrelay(context: DeployContext, runner) -> tuple[str, bool]:
@@ -1749,11 +1903,19 @@ def deploy(prefix: Path, args, probe=None, runner=default_runner, sleep=time.sle
         return DEPLOY_PREFLIGHT_EXIT
     if not model_preflight(context, runner, sleep=sleep, warn_only=bool(getattr(args, "allow_missing_models", False))):
         return DEPLOY_PREFLIGHT_EXIT
+    # A real --skip-validate deploy runs this configure.py after the switch anyway; a dry run must not.
+    configure_ok, configure_message = configure_preflight(
+        context, release, runner, skip=bool(getattr(args, "skip_configure_check", False)),
+        execute=not (args.dry_run and args.skip_validate))
+    if not configure_ok:
+        print(configure_message, file=sys.stderr)
+        return DEPLOY_PREFLIGHT_EXIT
     # Last, because --fix-permissions changes modes: every refusal above can still say nothing was changed.
     if not gateway_preflight(context, fix=bool(getattr(args, "fix_permissions", False)), dry_run=bool(args.dry_run)):
         return DEPLOY_PREFLIGHT_EXIT
     if args.dry_run:
         print("0. preflight: %s" % ("release, current and previous verified against their manifests" if not args.skip_validate else "release verification skipped (--skip-validate)"))
+        print("0. preflight: %s" % configure_message)
         if gateway_configured(context):
             print("0. preflight: gateway directories private (0700): %s" % ", ".join(str(p) for p, _ in gateway_private_dirs(context) if p.exists()))
         else:
@@ -1761,6 +1923,7 @@ def deploy(prefix: Path, args, probe=None, runner=default_runner, sleep=time.sle
         for number, step in enumerate(deploy_plan(context, args.release, args), 1):
             print("%d. %s" % (number, step))
         return 0
+    print("preflight: %s" % configure_message)
     raw_probe = probe or (lambda: default_probe(context, runner))
 
     def probe_fn() -> dict[str, object]:
@@ -1900,8 +2063,7 @@ def deploy(prefix: Path, args, probe=None, runner=default_runner, sleep=time.sle
                         # A signal or Ctrl-C keeps its own exit (128+signal, 130).
                 raise
     finally:
-        fcntl.flock(lock.fileno(), fcntl.LOCK_UN)
-        lock.close()
+        unlock_prefix(lock)
     loaded, guard_problems = warm_and_verify(context, release, runner, sleep=sleep, clock=clock, check_status=not args.restart)
     if not context.projects:
         print("deploy: warm check skipped: no projects (--force); plugin loading was not verified", file=sys.stderr)
@@ -1933,14 +2095,29 @@ def deployment_present(context: DeployContext) -> bool:
 
 def recorded_workrelay_head(context: DeployContext, current: str, previous: str) -> tuple[str | None, str]:
     """The workrelay HEAD from before `current` was deployed over `previous`: the newest marked backup whose
-    marker says from=previous, to=current, for the same workrelay checkout."""
+    marker says from=previous, to=current, for the same workrelay checkout.  Without one: None and the reason.
+    A backup that cannot be read and may be newer than the match is a reason too: the match could be stale."""
+    def maybe_newer(directory: Path, created_ns: int) -> bool:
+        try:
+            return directory.lstat().st_mtime_ns >= created_ns  # the marker is written last, so mtime is its age
+        except OSError:
+            return True
+
     wanted = str(context.workrelay_dir)
-    for marker, directory in marked_backups(context):
+    marked, unreadable = marked_backups(context)
+    for marker, directory in marked:
         head = marker.get("workrelay_head")
         if (marker.get("from") == previous and marker.get("to") == current and marker.get("workrelay_dir") == wanted
                 and isinstance(head, str) and GIT_SHA_RE.fullmatch(head)):
-            return head, "recorded in %s" % directory.name
-    return None, ""
+            unreadable = [item for item in unreadable if maybe_newer(item[0], marker["created_ns"])]
+            if not unreadable:
+                return head, "recorded in %s" % directory.name
+            break
+    if unreadable:
+        return None, "the workrelay HEAD from before %s replaced %s is uncertain, because these could not be read: %s" % (
+            current, previous, "; ".join("%s (%s)" % (directory.name, error) for directory, error in unreadable))
+    return None, "no deploy backup records the workrelay HEAD from before %s replaced %s (backups made by this tool carry %s)" % (
+        current, previous, BACKUP_MARKER)
 
 
 def rollback(prefix: Path, args, probe=None, runner=default_runner, sleep=time.sleep, clock=time.monotonic) -> int:
@@ -1977,9 +2154,8 @@ def rollback(prefix: Path, args, probe=None, runner=default_runner, sleep=time.s
         if not target:
             target, source = recorded_workrelay_head(context, current.name, previous.name)
         if not target:
-            print("rollback refused: no deploy backup records the workrelay HEAD from before %s replaced %s (backups made "
-                  "by this tool carry %s); pass --workrelay-ref <sha>, or omit --workrelay-dir to leave workrelay as is. "
-                  "Nothing was changed." % (current.name, previous.name, BACKUP_MARKER), file=sys.stderr)
+            print("rollback refused: %s; pass --workrelay-ref <sha>, or omit --workrelay-dir to leave workrelay as is. "
+                  "Nothing was changed." % source, file=sys.stderr)
             return DEPLOY_PREFLIGHT_EXIT
         print("rollback: workrelay %s will be checked out at %s (%s)" % (context.workrelay_dir, target, source))
         overrides.update(workrelay_ref=target, workrelay_checkout=True)
@@ -2109,6 +2285,9 @@ def add_deploy_options(command: argparse.ArgumentParser) -> None:
     command.add_argument("--allow-missing-models", action="store_true",
                          help="only warn when the running service's /api/model lacks a tier of models.json (deploy default: "
                               "refuse with exit %d; rollback always only warns)" % DEPLOY_PREFLIGHT_EXIT)
+    command.add_argument("--skip-configure-check", action="store_true",
+                         help="do not run the target release's configure.py --check before the switch; a configuration it "
+                              "rejects then fails after the switch, which is restored (exit 5)")
     command.add_argument("--wait", type=float, default=0, metavar="SECONDS", help="poll until idle for up to SECONDS")
     command.add_argument("--restart", action="store_true", help="stop gateway, restart opencode service, start gateway")
     command.add_argument("--dry-run", action="store_true", help="print the plan only")
@@ -2132,8 +2311,11 @@ def add_deploy_options(command: argparse.ArgumentParser) -> None:
 
 
 def main(argv: list[str] | None = None) -> int:
+    global lock_command
     try:
         args = parser().parse_args(argv)
+        release = getattr(args, "release", None) or getattr(args, "version", None)
+        lock_command = " ".join([args.command, *([release] if release and VERSION_RE.fullmatch(release) else [])])
         prefix = checked_prefix(args.prefix)
         state = checked_state(args.state_dir)
         if args.command in {"install", "update", "stage"}:
