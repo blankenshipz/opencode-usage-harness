@@ -1071,7 +1071,11 @@ class RollbackTests(unittest.TestCase):
         before = (self.root / "state/config/opencode.json").read_text(), self.bridge.read_text()
         backups = sorted((self.root / "backups").iterdir())
         for function, dry_run in ((INSTALL.deploy, False), (INSTALL.deploy, True), (INSTALL.rollback, False)):
-            code, out, err = self.call(function, release="0.3.9", dry_run=dry_run, runner=ConfigureRunner(release="0.3.9"))
+            # A dry run checks a verified release only; these fixtures have no manifest.
+            with mock.patch.object(INSTALL, "validate_release") as validate:
+                code, out, err = self.call(function, release="0.3.9", dry_run=dry_run, skip_validate=not dry_run,
+                                           runner=ConfigureRunner(release="0.3.9"))
+            self.assertEqual(mock.call(self.prefix / "releases/0.3.9") in validate.mock_calls, dry_run)
             self.assertEqual(code, INSTALL.DEPLOY_PREFLIGHT_EXIT)
             # The real configure.py message (argparse writes it to stderr) reaches the user.
             self.assertIn("deploy refused: configure.py would fail (exit 2): configure.py: error: installed %s is invalid" % policy, err)
@@ -1085,7 +1089,9 @@ class RollbackTests(unittest.TestCase):
     def test_rollback_dry_run_changes_nothing(self):
         before = (self.root / "state/config/opencode.json").read_text(), self.bridge.read_text()
         runner = ConfigureRunner(release="0.3.9")
-        code, out, err = self.call(INSTALL.rollback, runner=runner, dry_run=True, restart=True)
+        with mock.patch.object(INSTALL, "validate_release") as validate:  # these fixtures have no manifest
+            code, out, err = self.call(INSTALL.rollback, runner=runner, dry_run=True, restart=True, skip_validate=False)
+        validate.assert_any_call(self.prefix / "releases/0.3.9")
         self.assertEqual(code, 0, err)
         self.assertIn("same steps as `harness-manage deploy 0.3.9 --restart` (dry run)", out)
         self.assertIn("switch current -> releases/0.3.9", out)
