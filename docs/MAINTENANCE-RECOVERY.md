@@ -275,6 +275,14 @@ run under a clean environment (step 6); deploy exit 6 means the resume hook
 failed after a successful deploy (step 8); deploy exit 7 means gateway directory
 permissions (step 0).
 
+**Prefix lock (after 0.4.16).** `install`, `update`, `stage`, `activate`, `deploy` and
+`rollback` take `<prefix>/.install.lock`. When another `harness-manage` holds it, the
+command prints that process's PID and command, waits up to 300 seconds and then exits 1
+without changing a release, link or config. `HARNESS_INSTALL_LOCK_WAIT=SECONDS` changes
+the limit (`0` fails at once); the `scripts/*-live.sh` wrappers run in a clean
+environment and use the default. "pid unknown" means the holder is an older installer.
+Do not delete the file: the kernel releases the lock when its holder exits.
+
 ### Live rollback
 
 The service loads plugins (native config) and the bridge `guard_entry` by

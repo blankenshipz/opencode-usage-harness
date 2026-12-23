@@ -13,6 +13,7 @@ import fcntl
 import hashlib
 import importlib.util
 import json
+import math
 import os
 import platform
 import pwd
@@ -342,15 +343,71 @@ def link_target(prefix: Path, name: str, required: bool = False, validate: bool 
     return target
 
 
-def lock_prefix(prefix: Path):
+DEFAULT_LOCK_WAIT = 300.0
+LOCK_HOLDER_RE = re.compile(r"([1-9][0-9]{0,8})(?: ([ -~]{1,200}))?\n?")
+lock_command = "install.py"  # "<subcommand> [<release>]", set by main(); never other arguments
+
+
+def lock_wait_seconds() -> float:
+    """HARNESS_INSTALL_LOCK_WAIT in seconds (0 fails at once); negative, non-finite or unparsable: the default."""
+    try:
+        value = float(os.environ.get("HARNESS_INSTALL_LOCK_WAIT", ""))
+    except ValueError:
+        return DEFAULT_LOCK_WAIT
+    return value if math.isfinite(value) and value >= 0 else DEFAULT_LOCK_WAIT
+
+
+def lock_holder(descriptor: int) -> str:
+    """The holder line, for messages only.  A dead PID is a line left by an earlier holder: the current one
+    is an older installer, which writes none, or has not written it yet."""
+    try:
+        match = LOCK_HOLDER_RE.fullmatch(os.pread(descriptor, 256, 0).decode("ascii"))
+        if match:
+            with contextlib.suppress(PermissionError):  # alive, another user's
+                os.kill(int(match[1]), 0)
+            return "pid %s: %s" % (match[1], match[2] or "command unknown")
+    except (OSError, ValueError):
+        pass
+    return "pid unknown"
+
+
+def lock_prefix(prefix: Path, wait: float | None = None, sleep=time.sleep, clock=time.monotonic):
+    """Take the prefix lock, waiting at most `wait` seconds (default HARNESS_INSTALL_LOCK_WAIT, else 300).  The
+    kernel lock alone decides; the holder line in the file is diagnostic."""
     prefix.mkdir(parents=True, exist_ok=True)
     if prefix.is_symlink():
         fail("install prefix must not be a symlink")
     lock_path = prefix / ".install.lock"
     if lock_path.is_symlink():
         fail("installer lock must not be a symlink")
+    wait = lock_wait_seconds() if wait is None else wait
     handle = lock_path.open("a+")
-    fcntl.flock(handle.fileno(), fcntl.LOCK_EX)
+    descriptor = handle.fileno()
+    try:
+        deadline = None
+        while True:
+            try:
+                fcntl.flock(descriptor, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                break
+            except BlockingIOError:
+                now = clock()
+                if deadline is None:
+                    deadline = now + wait
+                    if wait > 0:
+                        print("waiting for another harness-manage operation (%s) holding %s, up to %gs"
+                              % (lock_holder(descriptor), lock_path, wait), file=sys.stderr, flush=True)
+                if now >= deadline:
+                    # Every caller locks before its first write to releases, links or config; deploy
+                    # --fix-permissions may already have tightened modes, and it printed those.
+                    fail("%s is held by another harness-manage operation (%s), still held after %gs; this command "
+                         "changed no release, link or config" % (lock_path, lock_holder(descriptor), wait))
+                sleep(min(0.5, deadline - now))
+        with contextlib.suppress(OSError):
+            os.ftruncate(descriptor, 0)
+            os.write(descriptor, ("%d %s\n" % (os.getpid(), lock_command)).encode("ascii", "replace"))
+    except BaseException:
+        handle.close()
+        raise
     return handle
 
 
@@ -2160,8 +2217,11 @@ def add_deploy_options(command: argparse.ArgumentParser) -> None:
 
 
 def main(argv: list[str] | None = None) -> int:
+    global lock_command
     try:
         args = parser().parse_args(argv)
+        release = getattr(args, "release", None) or getattr(args, "version", None)
+        lock_command = " ".join([args.command, *([release] if release and VERSION_RE.fullmatch(release) else [])])
         prefix = checked_prefix(args.prefix)
         state = checked_state(args.state_dir)
         if args.command in {"install", "update", "stage"}:

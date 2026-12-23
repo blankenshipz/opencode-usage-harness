@@ -1,5 +1,8 @@
 import tests  # noqa: F401  isolation guard: fresh temp HARNESS_STATE_DIR, refuses a live one
+import contextlib
+import fcntl
 import importlib.util
+import io
 import json
 import os
 import shutil
@@ -144,6 +147,82 @@ class InstallerTests(unittest.TestCase):
             with self.assertRaises(OSError):
                 INSTALL.install(self.prefix, second)
         self.assertEqual((self.prefix / "current").resolve().name, "1.0.0")
+
+    @contextlib.contextmanager
+    def held_lock(self, line):
+        self.prefix.mkdir(exist_ok=True)
+        with (self.prefix / ".install.lock").open("w") as holder:
+            holder.write(line)
+            holder.flush()
+            fcntl.flock(holder, fcntl.LOCK_EX)
+            yield
+
+    def blocked_lock(self, **kw):
+        """(message, stderr, sleeps) of a lock_prefix call that must give up, on a fake clock."""
+        now, err = [0.0], io.StringIO()
+        sleeps = []
+
+        def sleep(seconds):
+            sleeps.append(seconds)
+            now[0] += seconds
+        with contextlib.redirect_stderr(err), self.assertRaises(INSTALL.InstallError) as caught:
+            INSTALL.lock_prefix(self.prefix, sleep=sleep, clock=lambda: now[0], **kw)
+        return str(caught.exception), err.getvalue(), sleeps
+
+    def test_contended_lock_names_the_holder_and_gives_up(self):
+        line = "%d deploy 1.2.3\n" % os.getpid()
+        with self.held_lock(line):
+            message, err, sleeps = self.blocked_lock(wait=0.2)
+            self.assertIn("pid %d: deploy 1.2.3" % os.getpid(), message)
+            self.assertIn("still held after 0.2s", message)
+            self.assertEqual(err.count("waiting for another harness-manage operation (pid %d: deploy 1.2.3)" % os.getpid()), 1)
+            self.assertAlmostEqual(sum(sleeps), 0.2)
+            message, err, sleeps = self.blocked_lock(wait=0)
+            self.assertEqual((err, sleeps), ("", []), "0 fails at once")
+            # The command line: exit 1, one message, nothing installed.
+            source = self.source()
+            with mock.patch.dict(os.environ, HARNESS_INSTALL_LOCK_WAIT="0"):
+                result = self.invoke("install", "--source", str(source))
+            self.assertEqual(result.returncode, 1)
+            self.assertIn("changed no release, link or config", result.stderr)
+            self.assertEqual([p.name for p in self.prefix.iterdir()], [".install.lock"])
+            self.assertEqual((self.prefix / ".install.lock").read_text(), line, "a waiter never writes the file")
+
+    def test_lock_records_its_holder_and_can_be_taken_again(self):
+        for command in ("deploy 1.2.3", "stage"):  # the second, shorter line replaces the first
+            with mock.patch.object(INSTALL, "lock_command", command), contextlib.redirect_stderr(io.StringIO()) as err:
+                INSTALL.lock_prefix(self.prefix, wait=0).close()
+            self.assertEqual((self.prefix / ".install.lock").read_text(), "%d %s\n" % (os.getpid(), command))
+            self.assertEqual(err.getvalue(), "")
+        self.assertEqual(self.invoke("install", "--source", str(self.source())).returncode, 0)
+        self.assertRegex((self.prefix / ".install.lock").read_text(), r"\A[0-9]+ install\n\Z")
+
+    def test_lock_released_while_waiting_is_taken(self):
+        self.prefix.mkdir()
+        with (self.prefix / ".install.lock").open("w") as holder, contextlib.redirect_stderr(io.StringIO()) as err:
+            fcntl.flock(holder, fcntl.LOCK_EX)
+            sleeps = []
+
+            def sleep(seconds):
+                sleeps.append(seconds)
+                fcntl.flock(holder, fcntl.LOCK_UN)
+            INSTALL.lock_prefix(self.prefix, wait=10, sleep=sleep, clock=lambda: 0.0).close()
+        self.assertEqual(sleeps, [0.5])
+        self.assertIn("up to 10s", err.getvalue())
+
+    def test_unusable_holder_line_and_wait_setting(self):
+        dead = subprocess.Popen([sys.executable, "-c", ""])
+        dead.wait()
+        for line in ("", "garbage \x1b[31m\n", "0 deploy\n", "-1 deploy\n", "9" * 30 + " deploy\n", "\u00e9", "%d deploy\n" % dead.pid):
+            with self.subTest(line=line), self.held_lock(line):
+                message, err, _ = self.blocked_lock(wait=1)
+                self.assertIn("(pid unknown)", message)
+                self.assertIn("(pid unknown)", err)
+        for value, seconds in (("abc", 300), ("-5", 300), ("nan", 300), ("inf", 300), ("", 300), ("7", 7)):
+            with self.subTest(value=value), self.held_lock(""), mock.patch.dict(os.environ, HARNESS_INSTALL_LOCK_WAIT=value):
+                message, err, sleeps = self.blocked_lock()
+                self.assertAlmostEqual(sum(sleeps), seconds)
+                self.assertIn("up to %ds" % seconds, err)
 
     def test_prefix_symlink_is_rejected(self):
         target = self.root / "target"

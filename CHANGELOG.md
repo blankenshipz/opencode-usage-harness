@@ -13,6 +13,7 @@
 ### Deploy safety
 
 - **Configuration is checked before the switch.** `configure.py --check` validates models, routing policy, persisted choices and the Claude auth plugin and writes nothing. `deploy` and `rollback` run it for the target release first and refuse with exit 7 ("nothing was changed"), where they used to switch, fail and restore (exit 5). `--dry-run` runs it too. A release whose `configure.py` has no `--check` is not checked.
+- **Installer lock.** A `harness-manage` command that finds the prefix lock held prints the holder's PID and command and gives up after 300 seconds (`HARNESS_INSTALL_LOCK_WAIT`), instead of waiting silently without limit.
 
 ### Tests
 
