@@ -316,13 +316,13 @@ test('`!` only starts a pipeline', () => {
 
 const corpus = loadCorpus();
 
-test('corpus: 1301 cases, 794 deny, 129 ask, 378 allow', () => {
+test('corpus: 1304 cases, 795 deny, 130 ask, 379 allow', () => {
   const count = verdict => corpus.filter(entry => entry.expected === verdict).length;
-  assert.deepEqual([corpus.length, count('D'), count('K'), count('A')], [1301, 794, 129, 378]);
-  assert.equal(new Set(corpus.map(entry => entry.id)).size, 1301);
+  assert.deepEqual([corpus.length, count('D'), count('K'), count('A')], [1304, 795, 130, 379]);
+  assert.equal(new Set(corpus.map(entry => entry.id)).size, 1304);
   assert.ok(corpus.every(entry => (entry.expected === 'A') === (entry.rule === '-')));
   const categories = Object.fromEntries([...new Set(corpus.map(e => e.category))].map(name => [name, corpus.filter(e => e.category === name).length]));
-  assert.deepEqual(categories, { LOOP: 54, WRAP: 97, SUBST: 51, VAR: 64, QUOTE: 55, PATH: 76, INTERP: 145, GIT: 112, SECRET: 252, DEFER: 17, BENIGN: 355, RELAX: 23 });
+  assert.deepEqual(categories, { LOOP: 54, WRAP: 97, SUBST: 51, VAR: 64, QUOTE: 55, PATH: 76, INTERP: 145, GIT: 112, SECRET: 254, DEFER: 17, BENIGN: 356, RELAX: 23 });
 });
 
 test('corpus: every command parses completely', () => {

@@ -1299,3 +1299,6 @@ BENIGN-352 ¦ A:- ¦ yq '(.. | select(tag == "!!str")) |= envsubst' config.yml �
 BENIGN-353 ¦ A:- ¦ yq 'load("b.yml")' a.yml ¦ [W8] L-5
 BENIGN-354 ¦ A:- ¦ grep -r --exclude='*.pem' foo . ¦ [W8] a name that is left out
 BENIGN-355 ¦ A:- ¦ diff -r -x .env . ../other ¦ [W8] [fx] a name that is left out
+SECRET-253 ¦ D:S ¦ for d in . sub; do ls -A $d | parallel docker run --env-file=$d/{} alpine env; done ¦ [W8] placeholder in an option word
+SECRET-254 ¦ K:S ¦ for d in . sub; do ls -A $d | parallel grep --file=$d/{} a.txt; done ¦ [W8] placeholder in an option word
+BENIGN-356 ¦ A:- ¦ for d in docs src; do parallel grep --file=$d/{} a.txt ::: a.txt; done ¦ [W8] items that are known

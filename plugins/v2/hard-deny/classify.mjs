@@ -917,17 +917,21 @@ class Classifier {
     const rg = name === 'rg' || ag;
     const texts = values => values.flatMap(knownValues).flatMap(glob => expandBraces(glob));
     // In the order rg applies them: --iglob comes after -g.
-    const globs = texts([...optValues(parsed, '-g', '--glob', '--include'), ...optValues(parsed, '--iglob')]);
+    const givenGlobs = [...optValues(parsed, '-g', '--glob', '--include'), ...optValues(parsed, '--iglob')];
+    // `--include=$p{}` in parallel: which files it lets through is not known, so it leaves none out.
+    const unknownGlobs = givenGlobs.filter(value => value.placeholder && !isExact(value));
+    const globs = texts(givenGlobs.filter(value => !unknownGlobs.includes(value)));
+    const anyFile = texts(unknownGlobs).some(glob => !glob.startsWith('!'));
     const added = texts(optValues(parsed, '--type-add').map(value => afterLead(value, /^\w+:/)).filter(Boolean));
     const types = optValues(parsed, '-t', '--type');
     // `ack --js`: only source files.
     const ackTypes = name === 'ack' && !hasOpt(parsed, '--type-add', '--type-set') ? [...types.map(textOf), ...parsed.opts.filter(option => !option.value).map(option => option.name.slice(2))].filter(type => type === null || Object.hasOwn(RG_TYPES, type)) : [];
     const sourceOnly = ackTypes.length > 0 && ackTypes.every(type => type !== null && RG_TYPES[type].source === '^\\b$');
-    const wanted = [...globs, ...(types.length ? added : [])].filter(glob => !glob.startsWith('!'));
-    const aimed = [...wanted, ...added].find(glob => targetsSecret(glob));
+    const wanted = anyFile ? [] : [...globs, ...(types.length ? added : [])].filter(glob => !glob.startsWith('!'));
+    const aimed = [...texts(givenGlobs).filter(glob => !glob.startsWith('!')), ...added].find(glob => targetsSecret(glob));
     if (aimed) { this.deny('secret', `${what} searches files matching ${JSON.stringify(aimed)}, which are secret files`, 'S2'); return; }
     // In rg a -g glob wins over .gitignore and over the rule that skips hidden files.
-    const hidden = greps || name === 'ack' || name === 'ug' || (ag && hasOpt(parsed, '-U', '-a', '-t', '--skip-vcs-ignores', '--all-types', '--all-text')) || (rg && wanted.length > 0) || hasOpt(parsed, '-u', '-.', '--hidden', '--no-ignore', '--unrestricted');
+    const hidden = greps || name === 'ack' || name === 'ug' || (ag && hasOpt(parsed, '-U', '-a', '-t', '--skip-vcs-ignores', '--all-types', '--all-text')) || (rg && (anyFile || wanted.length > 0)) || hasOpt(parsed, '-u', '-.', '--hidden', '--no-ignore', '--unrestricted');
     const negated = globs.filter(glob => glob.startsWith('!'));
     const exclude = [...(ag ? optValues(parsed, '--ignore', '--ignore-dir').flatMap(knownValues) : []), ...(rg ? [] : negated.map(glob => glob.slice(1)))];
     // grep: --exclude leaves out files and --exclude-dir directories, both by base name, so a pattern with a slash

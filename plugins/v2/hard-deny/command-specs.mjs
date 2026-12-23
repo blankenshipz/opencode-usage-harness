@@ -29,7 +29,26 @@ export function afterLead(value, pattern) {
   }
   const known = knownValues(value);
   const rest = known.filter(text => pattern.test(text)).map(text => text.slice(pattern.exec(text)[0].length));
-  return rest.length ? SetOf(rest, { complete: isExact(value), taint: value.taint }) : null;
+  return rest.length ? SetOf(rest, { complete: isExact(value), taint: value.taint, ...(value.placeholder && { placeholder: true }) }) : null;
+}
+/**
+ * The options in a word with several known texts that all spell the same one (`--file=$dir/{}`, `-f$dir/x`), as parseArgs
+ * lists them, or null. Only the value differs, so it stays a value with several texts, unresolved if the word is.
+ */
+function sharedOption(value, { short, attached, known }) {
+  if (value.kind !== 'set' || !(value.placeholder || (value.complete && !value.multi))) return null;
+  const texts = value.values;
+  const after = pattern => ({ ...afterLead(value, pattern), ...(value.listing && { listing: value.listing }) });
+  const long = /^--[\w-]+=/.exec(texts[0])?.[0];
+  if (long) return texts.every(text => text.startsWith(long)) ? [{ name: resolveLong(long.slice(0, -1), known), value: after(/^--[\w-]+=/) }] : null;
+  const opts = [];
+  for (let j = 1; /^-[^-]/.test(texts[0]) && j < texts[0].length; j += 1) {
+    const lead = texts[0].slice(0, j + 1);
+    if (!/\w/.test(lead[j]) || !texts.every(text => text.startsWith(lead) && text.length > lead.length)) return null;
+    if (short.includes(lead[j]) || attached.includes(lead[j])) return [...opts, { name: `-${lead[j]}`, value: after(new RegExp(`^${lead}`)) }];
+    opts.push({ name: `-${lead[j]}` });
+  }
+  return null;
 }
 /**
  * getopt-style split. short: letters that take a value; long: long options that take a value;
@@ -45,6 +64,13 @@ export function parseArgs(args, { short = '', attached = '', long = [], flags = 
     const text = textOf(args[i]);
     if (text === null && args[i].kind === 'prefix' && /^--[\w-]+=/.test(args[i].prefix)) {
       opts.push({ name: resolveLong(/^--[\w-]+/.exec(args[i].prefix)[0], known), value: afterLead(args[i], /^--[\w-]+=/) });
+      continue;
+    }
+    const shared = text === null ? sharedOption(args[i], { short, attached, known }) : null;
+    if (shared) {
+      opts.push(...shared);
+      // Not every option's value is judged: one that is not resolved stays an operand too, so what reads operands asks.
+      if (!stop && !isExact(args[i])) operands.push(args[i]);
       continue;
     }
     if (text === '--') { operands.push(...args.slice(i + 1)); return { opts, operands, rest: args.slice(i + 1) }; }
@@ -395,14 +421,18 @@ const PREFIXES = {
 /**
  * xargs/parallel/find -exec: the inner words with `token` replaced, or null when none has it.
  * unresolved: a word with several known texts and unknown items is one of those texts or anything else, so sinks ask.
+ * Where such a word may be one option or another, the items are appended as well: parseArgs cannot tell whose value it is.
  */
 export function substituteItems(rest, token, items, { unresolved = false } = {}) {
   let used = false;
+  let unclear = false;
   const out = rest.flatMap(value => {
     const text = textOf(value);
     if (token && text === null && knownValues(value).some(known => known.includes(token))) {
       // `$dir/{}` with several directories; placeholder: the known texts are not the words the command gets.
       used = true;
+      const leads = new Set(knownValues(value).map(known => /^(--[\w-]+=|-\w|-|)/.exec(known)[0]));
+      if (unresolved && [...leads].some(Boolean) && (leads.size > 1 || leads.has('-') || !isExact(value))) unclear = true;
       if (!items.every(item => item.kind === 'lit')) return [{ ...value, placeholder: true, ...(unresolved && { kind: 'set', values: knownValues(value), complete: false, plain: false, listing: items.find(item => item.kind !== 'lit').listing ?? null }) }];
       return [SetOf(knownValues(value).flatMap(known => items.map(item => known.split(token).join(item.value))), { complete: isExact(value), taint: value.taint })];
     }
@@ -414,7 +444,7 @@ export function substituteItems(rest, token, items, { unresolved = false } = {})
     const suffix = after.length === 1 ? after[0] : '';
     return [before ? Prefix(before, { suffix }) : { ...(items[0] ?? Unknown()), multi: false, suffix }];
   });
-  return used ? out : null;
+  return used ? [...out, ...(unclear ? items : [])] : null;
 }
 
 const XARGS = { short: 'IanPLsdE', long: ['--replace', '--max-args', '--max-procs', '--max-lines', '--max-chars', '--delimiter', '--arg-file', '--eof', '--process-slot-var'], flags: ['--null', '--no-run-if-empty', '--verbose', '--interactive', '--exit', '--open-tty', '--show-limits'], stop: true };

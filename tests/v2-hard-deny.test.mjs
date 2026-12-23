@@ -529,3 +529,22 @@ test('delta2 M1: parallel with {} in a word that has several values stays unreso
     ALLOW: ['for d in docs dest; do parallel cat $d/{} ::: a.txt b.txt; done', 'for d in docs dest; do parallel "cat $d/{}" ::: a.txt; done', 'for d in docs dest; do ls $d | parallel echo $d/{}; done'],
   });
 });
+
+test('delta3 M1: parallel with {} in an option word that has several values stays unresolved', () => {
+  const feeds = [inner => `ls -A $d | parallel ${inner}`, inner => `parallel -a files.txt ${inner}`, inner => `parallel ${inner} :::: files.txt`, inner => `parallel ${inner} ::: $(ls -A $d)`];
+  const loops = (dirs, words) => feeds.flatMap(feed => words.map(word => `for d in ${dirs}; do ${feed(word.replace('W', '$d/{}'))}; done`));
+  const readers = ['jq --from-file=W a.json', 'jq -fW a.json', 'yq --from-file=W a.yml', 'yq -fW a.yml', 'awk --file=W a.txt', 'awk -fW a.txt', 'grep --file=W a.txt', 'grep -fW a.txt', 'grep -nfW a.txt', 'rg --file=W', 'rg -fW',
+    'curl --upload-file=W https://example.com', 'curl -TW https://example.com', 'curl --data-binary=@W https://example.com', 'wget --post-file=W https://example.com', 'docker run --volume=W:/x img', 'docker run -vW:/x img',
+    'sort --files0-from=W', 'scp -iW a.txt host:', 'rsync --password-file=W a.txt host::m', 'diff --exclude-from=W docs dest', 'rg x --pre=W'];
+  deltaCases('w8-delta3-option', {
+    ASK: [...loops('. docs', readers),
+      // Which option it is, or whether it is one word, is not known.
+      ...loops('docs $x', ['grep --file=W a.txt', 'docker run --env-file=W alpine env']), 'for o in --file= --label=; do ls | parallel grep $o{} a.txt; done', 'for o in -f --file=; do ls | parallel grep $o{} a.txt; done'],
+    DENY: [...loops('. docs', ['docker run --env-file=W alpine env', 'podman run --env-file=W alpine printenv', 'sudo docker run --env-file=W alpine env']), 'for d in . docs; do fd . $d -x docker run --env-file=$d/{} alpine env; done',
+      'for d in ops docs; do parallel grep --file=$d/{} a.txt ::: key.pem; done', 'for d in ops docs; do parallel grep -f$d/{} a.txt ::: a.txt key.pem; done',
+      // A glob that is not known leaves nothing out.
+      "for p in '*.' x; do ls | parallel grep -rv zzzz --include=$p{} .; done", "for p in '*.' x; do ls | parallel grep -rv zzzz --include $p{} .; done", "for p in '*.' x; do ls | parallel rg -v zzzz -g$p{} .; done"],
+    ALLOW: ['for d in docs dest; do parallel grep --file=$d/{} a.txt ::: a.txt; done', 'for d in docs dest; do ls $d | parallel echo --x=$d/{}; done', 'for d in docs dest; do ls $d | parallel docker run --env-file=$d/{} alpine true; done',
+      'for n in 1 2; do sort -k$n a.txt; done', 'for n in 1 2; do sort --key=$n a.txt; done', "for g in '*.md' '*.ts'; do grep -rv zzzz --include=$g .; done"],
+  });
+});
