@@ -899,6 +899,27 @@ test('W11 review M1: --bare does not replace a GIT_DIR that unset may have left'
     `${left}GIT_DIR=${repo}/.git git --bare --work-tree=${base}/repo ${verb}`, `${left}env -u GIT_DIR git --bare --work-tree=. ${verb}`]));
 });
 
+test('W11 delta M1, L5: shell aliases and child shells keep a GIT_DIR or GIT_WORK_TREE that unset may have left', () => {
+  const { repo, expect } = gitCases('w11-delta-alias');
+  const outside = { GIT_DIR: '/home/box/other-proj/.git', GIT_WORK_TREE: '/home/box/other-proj' };
+  const left = name => `readonly ${name}=${outside[name]}; export ${name}; unset ${name}; `;
+  const bodies = {
+    GIT_DIR: ['git reset --hard', 'git --work-tree=. reset --hard', 'git --work-tree=. checkout -f', 'git checkout -- .', 'git --work-tree=. clean -fdx'],
+    GIT_WORK_TREE: ['git reset --hard', 'git checkout -f', 'git checkout -- .', 'git clean -fdx'],
+  };
+  for (const [name, list] of Object.entries(bodies)) for (const body of list) {
+    expect('ASK', 'repo', [`${left(name)}git -c alias.x='!${body}' x`, `${left(name)}git config alias.x '!${body}'; git x`, `export ${name}=${outside[name]}; unset ${name}; git -c alias.x='!${body}' x`,
+      `${left(name)}git -c alias.x='!${body}' x -q`, `${left(name)}bash -c '${body}'`, `${left(name)}sh -c "bash -c '${body}'"`, `${left(name)}(${body})`]);
+    // The variable is not there, or never was.
+    expect('ALLOW', 'repo', [`git -c alias.x='!${body}' x`, `${left(name)}env -u ${name} git -c alias.x='!${body}' x`, `${left(name)}env -u ${name} bash -c '${body}'`]);
+  }
+  expect('ASK', 'repo', bodies.GIT_DIR.flatMap(body => [`${left('GIT_DIR')}git -c alias.x='!${body}' --bare --work-tree=. x`, `${left('GIT_DIR')}git --bare --work-tree=. -c alias.x='!${body}' x`]));
+  // --git-dir and --work-tree replace what is left.
+  expect('ALLOW', 'repo', [`${left('GIT_DIR')}git --git-dir=${repo}/.git --work-tree=. -c alias.x='!git reset --hard' x`, `${left('GIT_WORK_TREE')}git --work-tree=. -c alias.x='!git clean -fdx' x`,
+    // What discards nothing does not ask.
+    `${left('GIT_DIR')}git -c alias.x='!git status' x`, `${left('GIT_DIR')}bash -c 'git log -1'`]);
+});
+
 test('W11 review L1: outside the work tree, git diff takes operands from its top', () => {
   const { repo, expect } = gitCases('w11-review-tree');
   expect('DENY', 'repo', ['git --work-tree=docs diff -- ops', 'GIT_WORK_TREE=docs git diff -- ops', 'GIT_WORK_TREE=../docs git -C dest diff -- ops', `git --work-tree=docs diff -- ${repo}/docs/ops`,

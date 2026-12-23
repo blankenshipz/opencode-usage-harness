@@ -285,6 +285,8 @@ class Classifier {
     if (fresh || call.remote) return { depth: call.depth + 1, cwd: Lit(REMOTE_HOME), remote: true, container: call.container, options, stdin: { kind: 'stdin', secret: false } };
     const vars = new Map();
     for (const [name, binding] of call.record.env.vars) {
+      // `unset` fails for a readonly variable, so git in the child may still get it; see `stale` in git().
+      if (binding.unset && /^GIT_(DIR|WORK_TREE)$/.test(name) && !call.unset?.has(name)) { vars.set(name, binding); continue; }
       if (binding.array || binding.nameref || binding.unset || /^(@|PWD|OLDPWD)$/.test(name)) continue;
       const known = knownValues(binding.value);
       vars.set(name, { value: known.length ? SetOf(known, { complete: false, taint: binding.value.taint }) : { ...binding.value, hint: { env: name } }, items: null, array: false });
