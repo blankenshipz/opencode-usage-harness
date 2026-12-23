@@ -106,8 +106,8 @@ export const USED_LONG = ['--config', '--kubeconfig', '--identity', '--identity-
 export const ENV_FILE_USERS = words('docker podman nerdctl docker-compose podman-compose node nodejs bun deno op dotenv');
 export const USED_SHORT = { ssh: 'iF', scp: 'iF', sftp: 'iF', 'ssh-add': '', curl: 'EK', docker: '', rclone: '', ansible: '', 'ansible-playbook': '', dotenv: 'ef', mosh: '' };
 
-// The option lists of grep, diff and git (command-specs and classify) are complete: with one missing, its value is
-// taken for an option, or a flag that is not listed (`--binary`) for the abbreviation of one that takes a value.
+// The option lists of grep, diff and git (command-specs and classify) must name every option that takes a value: with one
+// missing, its value is taken for an option, or a flag that is not listed (`--binary`) for the abbreviation of one that takes a value.
 const DIFF = { short: 'CDFILSUWxX', long: ['--exclude', '--exclude-from', '--label', '--from-file', '--to-file', '--width', '--show-function-line', '--tabsize', '--starting-file', '--ignore-matching-lines', '--ifdef', '--line-format', '--horizon-lines', '--palette',
   ...['old', 'new', 'unchanged'].flatMap(type => [`--${type}-line-format`, `--${type}-group-format`]), '--changed-group-format'],
   flags: ['--recursive', '--brief', '--report-identical-files', '--new-file', '--unidirectional-new-file', '--no-dereference', '--ignore-file-name-case', '--no-ignore-file-name-case', '--normal', '--context', '--unified', '--ed', '--rcs', '--side-by-side', '--left-column', '--suppress-common-lines', '--show-c-function', '--expand-tabs', '--initial-tab', '--suppress-blank-empty', '--paginate',
@@ -373,7 +373,7 @@ export function operandRoles(name, args) {
 }
 function cutAt(value, pattern) {
   if (!knownValues(value).length) return value;
-  return SetOf(knownValues(value).map(text => text.split(pattern)[0]), { complete: isExact(value), taint: value.taint });
+  return SetOf(knownValues(value).map(text => text.split(pattern)[0]), { complete: isExact(value), taint: value.taint, ...(value.placeholder && { placeholder: true }) });
 }
 
 // --- commands that run another command ---
@@ -392,15 +392,18 @@ const PREFIXES = {
   npx: { short: 'pcw', long: ['--package', '--call', '--workspace'] }, bunx: {}, uvx: { long: ['--from', '--with', '--python'] }, screen: { short: 'chpRSstT' }, setarch: {}, catchsegv: {}, valgrind: {},
 };
 
-/** xargs/parallel/find -exec: the inner words with `token` replaced, or the items appended. */
-export function substituteItems(rest, token, items) {
+/**
+ * xargs/parallel/find -exec: the inner words with `token` replaced, or null when none has it.
+ * unresolved: a word with several known texts and unknown items is one of those texts or anything else, so sinks ask.
+ */
+export function substituteItems(rest, token, items, { unresolved = false } = {}) {
   let used = false;
   const out = rest.flatMap(value => {
     const text = textOf(value);
     if (token && text === null && knownValues(value).some(known => known.includes(token))) {
       // `$dir/{}` with several directories; placeholder: the known texts are not the words the command gets.
       used = true;
-      if (!items.every(item => item.kind === 'lit')) return [{ ...value, placeholder: true }];
+      if (!items.every(item => item.kind === 'lit')) return [{ ...value, placeholder: true, ...(unresolved && { kind: 'set', values: knownValues(value), complete: false, plain: false, listing: items.find(item => item.kind !== 'lit').listing ?? null }) }];
       return [SetOf(knownValues(value).flatMap(known => items.map(item => known.split(token).join(item.value))), { complete: isExact(value), taint: value.taint })];
     }
     if (!token || text === null || !text.includes(token)) return [value];
@@ -445,12 +448,16 @@ function parallel(args, call) {
   const items = files >= 0 || hasOpt(parsed, '-a', '--arg-file') ? call.items(false) : at >= 0 ? parsed.rest.slice(at + 1).filter(value => textOf(value) !== ':::') : call.items(true);
   const rest = parsed.rest.slice(0, end);
   if (!rest.length) return items.map(value => ({ text: value }));
+  // "cat $dir/{}" with several directories: each text is a command line of its own.
+  if (rest.length === 1 && textOf(rest[0]) === null && knownValues(rest[0]).some(text => /\s/.test(text) && text.includes('{}'))) {
+    return [...knownValues(rest[0]).flatMap(text => parallel([Lit('--'), Lit(text, { taint: rest[0].taint }), ...parsed.rest.slice(end)], { items: () => items })), ...(isExact(rest[0]) ? [] : [{ text: Unknown() }])];
+  }
   if (rest.length === 1 && /\s/.test(textOf(rest[0]) ?? '')) {
     if (items.every(item => item.kind === 'lit')) return items.map(item => ({ text: Lit(textOf(rest[0]).includes('{}') ? textOf(rest[0]).split('{}').join(quote(item.value)) : `${textOf(rest[0])} ${quote(item.value)}`) }));
     const inner = textOf(rest[0]).trim().split(/\s+/);
     return /[|&;<>()$`"'\\]/.test(textOf(rest[0])) ? [{ text: Unknown() }] : [{ argv: substituteItems(inner.map(word => Lit(word)), '{}', items) ?? [...inner.map(word => Lit(word)), ...items] }];
   }
-  return [{ argv: substituteItems(rest, '{}', items) ?? [...rest, ...items] }];
+  return [{ argv: substituteItems(rest, '{}', items, { unresolved: true }) ?? [...rest, ...items] }];
 }
 
 const FIND_EXEC = /^-(exec|execdir|ok|okdir)$/;

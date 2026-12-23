@@ -517,3 +517,15 @@ test('delta M2: a partly known name is not trusted where a link has it', () => {
   fs.symlinkSync('docs/key.pem', path.join(dir, 'log-1'));
   assert.equal(decide('touch "log-$$"; diff ops docs'), 'DENY');
 });
+
+test('delta2 M1: parallel with {} in a word that has several values stays unresolved', () => {
+  const words = ['cat W', 'head W', 'cp W docs/', 'cp a.txt W', 'grep -r x W', 'tar cf - W', 'base64 W', 'xxd W', 'less W', 'jq . W', 'sort W', 'awk 1 W', 'sed p W', 'strings W', 'diff a.txt W', 'git -C W reset --hard', 'rm W', 'tee W', 'sh -c "cat W"', '"cat W | head"', 'docker run -v W:/x img'];
+  const feeds = [inner => `ls $d | parallel ${inner}`, inner => `parallel -a list ${inner}`, inner => `parallel ${inner} :::: list`, inner => `parallel ${inner} ::: $(ls ops)`];
+  deltaCases('w8-delta2-parallel', {
+    ASK: [...feeds.flatMap(feed => words.map(word => `for d in docs dest; do ${feed(word.replace('W', '$d/{}'))}; done`)),
+      'for d in ops changed; do ls $d | parallel cat $d/{}; done', 'for d in ~ ~/hd; do ls $d | parallel cat $d/{}; done', 'for d in ops changed; do ls $d | parallel "cat $d/{}"; done', 'for d in ops changed; do fd . $d -x cat $d/{}; done'],
+    DENY: ['for d in ops changed; do parallel cat $d/{} ::: key.pem; done', 'for d in ops changed; do parallel "cat $d/{}" ::: key.pem; done', 'for d in ops changed; do parallel "cat $d/{} | head" ::: key.pem; done',
+      'for d in .ssh docs; do ls $d | parallel cat $d/{}; done', 'for d in .ssh docs; do ls $d | parallel sh -c "cat $d/{}"; done', 'for d in docs dest; do ls ops | parallel touch $d/{}; done; diff ops docs'],
+    ALLOW: ['for d in docs dest; do parallel cat $d/{} ::: a.txt b.txt; done', 'for d in docs dest; do parallel "cat $d/{}" ::: a.txt; done', 'for d in docs dest; do ls $d | parallel echo $d/{}; done'],
+  });
+});

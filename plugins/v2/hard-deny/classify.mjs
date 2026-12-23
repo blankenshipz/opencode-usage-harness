@@ -165,7 +165,7 @@ class Classifier {
   // state: { depth, cwd: Value, vars, options, stdin, remote, container }
   text(value, state) {
     this.tick();
-    if (!isExact(value) || value.multi || value.placeholder) { this.ask(`the program text ${show(value)} is built at run time`, 'dynamic-program'); return; }
+    if (!isExact(value) || value.multi || value.placeholder) { this.ask(`the program text ${show(value)} is built at run time`, 'dynamic-program'); if (!value.placeholder) return; }
     if (state.depth > this.limits.maxDepth) { this.ask('commands are nested too deeply', 'depth'); return; }
     for (const text of knownValues(value)) this.analyze(text, state);
   }
@@ -591,7 +591,7 @@ class Classifier {
       if (region === 'outside') { this.deny('delete', `${what} ${show(value)} is outside the project roots and scratch space`, 'X1'); return; }
       if (region === 'git') { this.deny('history', `${what} ${show(value)} is git metadata`, 'H2'); return; }
     } else {
-      const listing = this.listing(value, call);
+      const listing = value.placeholder ? null : this.listing(value, call);
       if (listing) { this.writeListing(listing, call, { mode, what }); return; }
     }
     this.ask(`${what} has a target it could not resolve (${show(value)})`, 'X1');
@@ -599,7 +599,7 @@ class Classifier {
   /** The pattern of a glob with too many matches to list, when nothing else is mixed in. */
   cutGlob(value) {
     const [glob, more] = value.globs ?? [];
-    if (value.kind !== 'set' || !glob?.directoryKnown || more || glob.matched < value.values.length) return null;
+    if (value.kind !== 'set' || value.placeholder || !glob?.directoryKnown || more || glob.matched < value.values.length) return null;
     const dir = text => text.slice(0, text.lastIndexOf('/') + 1);
     // Bash follows no symlink below `**`, so what it matches is below the part before it.
     if (glob.globstar) return /^[^*?[]*\*\*(\/[^*?[/]*[*?[][^/]*)?$/.test(glob.pattern) ? glob.pattern : null;
@@ -998,6 +998,7 @@ class Classifier {
     }
   }
   mount(value, call) {
+    if (value.placeholder && !isExact(value)) this.ask(`the container mounts a path it could not resolve (${show(value)})`, 'S3');
     for (const text of knownValues(value)) {
       if (!/^[/.~]/.test(text)) continue;
       for (const target of this.paths(text, call)) {
@@ -1433,7 +1434,7 @@ class Classifier {
     const listing = { roots: roots.length ? roots : [Lit('.')], cwd: call.cwd, names: names.length ? names : null, tracked: false, prunesGit: !hasOpt(parsed, '-H', '-u', '--hidden', '--unrestricted'), follow: hasOpt(parsed, '-L', '--follow') };
     const items = [Unknown({ multi: true, listing })];
     const words = args.slice(at + 1).filter(value => textOf(value) !== ';');
-    if (words.length) this.command({ ...this.child(call), argv: substituteItems(words, '{}', items) ?? [...words, ...items] });
+    if (words.length) this.command({ ...this.child(call), argv: substituteItems(words, '{}', items, { unresolved: true }) ?? [...words, ...items] });
   }
   sed(args, call) {
     const parsed = parseArgs(args.map(value => (/^-[nrEsuz]*i./.test(textOf(value) ?? '') ? Lit(textOf(value).replace(/i.*$/, 'i')) : value)), { short: 'efl', long: ['--expression', '--file', '--line-length'], flags: ['--in-place', '--quiet', '--silent', '--regexp-extended', '--null-data', '--separate', '--unbuffered', '--posix', '--sandbox', '--debug'] });
