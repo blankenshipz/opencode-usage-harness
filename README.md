@@ -66,6 +66,8 @@ python3 ~/.local/share/opencode-usage-harness/current/configure.py --models <pat
 
 See [enable the agent integration](#enable-the-agent-integration) for the remaining steps.
 
+Found this useful? [Star, open an issue, or contribute](#get-involved).
+
 ## Use cases
 
 **Long autonomous coding sessions.** You leave a router and several workers running for hours. The
@@ -191,9 +193,9 @@ the cached Claude quota. It makes no network call and always exits 0.
 `--why` adds the numbers behind the answer on stderr. The router's weekly brake uses the same levels.
 See the [shared quota gate](docs/USAGE-CONTROLS.md#shared-quota-gate).
 
-### Using the harness from Grok Bot
+### Using the harness from an external bot (via workrelay)
 
-Grok Bot agents reach the harness through [workrelay](https://github.com/blankenshipz/workrelay).
+External bot agents reach the harness through [workrelay](https://github.com/blankenshipz/workrelay).
 Start a session on `harness-router`, pass `agent` on every call, and receive progress events on a
 webhook instead of polling. A hard deny or the 15-minute timeout arrives as a
 `permission_auto_denied` event. The steps are in workrelay's README, "Using from Grok Bot".
@@ -290,7 +292,8 @@ histories or state backups.
 
 ## Permissions and hard-deny v2
 
-In harness profiles, projects below your home directory or `/tmp` are **auto-approved by default**,
+In harness profiles, projects strictly below your home directory (at least three path
+components) or under `/tmp` or `/workspace` are **auto-approved by default**,
 including ordinary pushes, deploys, `sudo` and service changes. There the guard never prompts. A project
 elsewhere, such as `/srv/<project>`, must be listed with `configure.py --full-auto-project DIR`; until
 then its unfamiliar commands ask. See
@@ -538,7 +541,8 @@ meaningful independent peer review only when the policy has a healthy capable
 peer; the harness never creates an automatic review.
 
 An operator may configure a dual-pool trial with an Opus medium capable builder
-as the stable lead and a Sol high reviewer at meaningful milestones. This is a
+as the stable lead and an OpenAI `openai/gpt-6.1-sol` high-effort reviewer at
+meaningful milestones. This is a
 manual, evidence-seeking arrangement, not a generated default or a claim that
 either model is superior. A one-pool installation keeps the same lead-and-review
 pattern with its available models.
@@ -581,7 +585,7 @@ Each exact candidate reference can declare a task-specific `preferred` or
 `acceptable` band. Only `preferred` rules marked `supported` with an evidence
 reference affect the quality preference; missing or provisional rules remain
 neutral. A reference records an operator-reviewed claim, not automatic proof.
-The shipped example and the initial live policy keep unproven pairs acceptable
+The shipped example keeps unproven pairs acceptable
 and provisional rather than inventing a winner for a provider family.
 
 | Work | How fit and quota combine |

@@ -98,7 +98,7 @@ harness-manage deploy <release> --dry-run --restart     # verify, print the plan
    A problem exits 7, names each path and prints the fix. The check only uses
    `stat`/`lstat`: it never changes a mode and never opens a file under these
    paths (the bridge `state_dir` is read from `workrelay-bridge.json` beforehand).
-   0.4.14: `--fix-permissions` runs [`repair-permissions`](#after-a-box-restore)
+   0.4.14: `--fix-permissions` runs [`repair-permissions`](#after-a-machine-restore)
    before this check (with `--dry-run` it only prints the changes).
 
    0.4.14: the preflight also compares the guard hashes pinned in
@@ -213,7 +213,7 @@ harness-manage deploy <release> --dry-run --restart     # verify, print the plan
    gateway named in ...` (no permission to signal it). Neither stops the deploy or
    changes its exit code, and the gateway is never killed with SIGKILL. The new one may
    not start, or the old one may still be answering: check the pid as in step 3 of
-   [After a box restore](#after-a-box-restore), and stop the old process by hand.
+   [After a machine restore](#after-a-machine-restore), and stop the old process by hand.
    If that fails, `current` and the config are rolled back to the old release.
    0.4.12: deploy then restarts the service and the gateway on the restored
    release (and puts the workrelay checkout back at the recorded HEAD if step 5
@@ -383,7 +383,7 @@ back:
 The same applies to `recover-live.sh` when it says that the installer has no
 `--allow-missing-models`.
 
-### After a box restore
+### After a machine restore
 
 A restore can reset the gateway's private directories to 0755 and leave the service
 and gateway stopped. From the source checkout:
@@ -443,7 +443,7 @@ scripts/rollback-live.sh --prefix <prefix> [--workrelay-dir <dir> [--workrelay-r
 0.4.14: both accept `--repin-guard` and `--fix-permissions` and pass them to the
 installer. An installer older than these options rejects them with exit 2, before
 changing anything. `scripts/recover-live.sh` is described in
-[After a box restore](#after-a-box-restore).
+[After a machine restore](#after-a-machine-restore).
 
 `deploy-live.sh` runs `releases/<release>/install.py` by path after
 `install.py verify <release>`. `rollback-live.sh` does not use `harness-manage`
