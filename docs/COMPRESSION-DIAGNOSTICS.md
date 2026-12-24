@@ -1,5 +1,12 @@
 # Compression diagnostics
 
+To see the results, run:
+
+```sh
+harness-metrics --days 7 --json      # context_compression per root; needs HARNESS_OPENCODE_DB
+node "$HOME/.local/share/opencode-usage-harness/current/bin/harness-token-saving-report.mjs" --days 7   # masking per day
+```
+
 The V2 compression hook writes best-effort local diagnostics to
 `$HARNESS_STATE_DIR/telemetry/compression-diagnostics.jsonl`. The stream is
 metadata only: it contains a timestamp, session identifier, event type, skip
@@ -60,7 +67,9 @@ compression admission. A serialized queue accepts at most 256 pending records.
 The current 2 MiB file rotates to `.1` when full, retaining only the current
 file and one predecessor; older diagnostics are intentionally discarded so a
 long-lived runtime can continue observing later traffic without unbounded
-storage.
+storage. After three failed writes in a row, recording pauses for 60 seconds. If the
+file is not a regular file (a symlink, FIFO or socket), recording stops until the
+service restarts.
 
 No token estimate is produced. The diagnostic record and `harness-metrics`
 explicitly report `token_estimate.status: unavailable` because the shared hook
@@ -96,10 +105,28 @@ prepared. These counters never contain source, prompts, paths or model tokens.
 Use actual coverage to choose future transforms; do not lower safety thresholds
 or compress protected reads just to produce a positive savings number.
 
+## Mask adoption
+
+When [observation masking](../README.md#3-batched-observation-masking) clears a result that was
+already compressed, it tries to copy the verified original from the compression store. The
+outcome is not in the diagnostics stream above. It is in the `observation_mask_batch` rows of
+`$HARNESS_STATE_DIR/telemetry/token-saving.jsonl`:
+
+| Field | Meaning |
+|---|---|
+| `adopted`, `adoptedChars` | Originals copied from a compression record, and their total length |
+| `adoptedForeignSession` | Adopted from a record of another session, for example after a fork |
+| `adoptedLegacy` | Adopted from a record written before `projected_digest` existed, so only the length of the projected text was compared |
+| `adoptFallback` | The text being replaced was saved instead |
+| `adoptFallbackReasons` | Counts by reason: `missing`, `unsafe`, `io`, `metadata`, `length`, `projection`, `digest` |
+
+`missing` usually means that the record was evicted first. `projection` means that the
+text in the session is not the text whose `projected_digest` was recorded.
+
 ## Structured projections
 
 Besides the lossless strategies (`json-whitespace`, `json-table`,
-`exact-repeat-lines`, `path-prefix`) and the large-result previews
+`exact-repeat-lines`, `path-prefix`, `grep-lines`) and the large-result previews
 (`search-preview`, `diff-context-preview`), three lossy strategies cover
 structured results from the 4 KiB minimum upward:
 

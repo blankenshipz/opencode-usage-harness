@@ -215,8 +215,9 @@ managed routing policy, then removes that policy so it cannot silently restore
 old dual-pool routing. It does not delete account credentials or change a running
 service; review and activate the generated profile separately. Without
 `--no-routing-policy`, `--replace` keeps an installed policy. An invalid one is an
-error (exit 2, nothing written), so `harness-manage deploy` fails, restores the previous
-release and exits 5 instead of dropping the policy. A `routing-policy.json` that is a
+error (exit 2, nothing written). Since 0.4.17 `harness-manage deploy` finds it in the
+preflight and exits 7 before it changes anything. With `--skip-configure-check`, or a
+release older than 0.4.17, the deploy restores the previous release and exits 5 instead. A `routing-policy.json` that is a
 symlink is kept as it is and its target's mode is not changed.
 
 Claude-only admission requires its reviewed OAuth adapter and disabled usage

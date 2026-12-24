@@ -1,14 +1,17 @@
 # Recovery release: staged changes and activation
 
-This repair has separate source, build, and deployment stages. Publishing these
+Use this page to build, stage and activate a **patched OpenCode 2.0.30 runtime**. To deploy a harness
+release to a running service, use
+[Deploy, rollback and maintenance recovery](MAINTENANCE-RECOVERY.md) instead.
+
+The repair has separate source, build, and deployment stages. Publishing these
 patches does not restart OpenCode, resume a child, or change approvals or financial
-policy. The October 23 private Intel deployment was activated only after approval
-and a repeated idle/interaction check; local deployment receipts remain private.
+policy. The findings and validation results below are historical notes from October
+2026, when the patches were written. The commands match the current code.
 
-## Findings
+## Findings (October 2026)
 
-The October 23 review covered all persisted V2 turn records since the October 17
-harness change. Historical V1 `message`/`part` tables do not contain that activity;
+The review covered the persisted V2 turn records of one installation. Historical V1 `message`/`part` tables do not contain that activity;
 the relevant tables are `session_message` and `session_v2`.
 
 1. A historical `compactionFailed` boolean outlived its compaction. Two reported
@@ -25,7 +28,7 @@ the relevant tables are `session_message` and `session_v2`.
 4. The actual source installer rejected the existing `integrations` directory.
    Tests now install the actual checkout, generate its profile, import its
    staged entry points, and exercise its guard with a fake quota executable.
-5. Seventy sampled dispatch records still said running when their native child
+5. Sampled dispatch records still said running when their native child
    was idle. Recorded dispatch state is not proof of active execution or task
    completion. Status needs to expose native activity separately.
 
@@ -38,8 +41,7 @@ weakening approvals. No additional automatic retry or permission bypass is added
 The portable quota subprocess accepts only `HOME`, `PATH`, `LANG`,
 `HARNESS_STATE_DIR`, `CODEX_HOME`, `HARNESS_CODEX_BIN`, and `HARNESS_PYTHON`.
 These select local configuration and executables; they do not admit provider API
-keys. The reviewed older private guard used only fixed home, path and locale.
-Their tests must express their respective deployment contracts, rather than
+keys. Tests of a guard must express its own deployment contract, rather than
 silently forwarding the process environment to make one test pass. macOS can
 inject its own `__CF_USER_TEXT_ENCODING` metadata into a child process.
 
@@ -79,7 +81,7 @@ python3 scripts/test_native_recovery.py --source /reviewed/managed-source \
 ```
 
 This command checks original hashes, copies only required source into a temporary
-directory, applies the patch, verifies output hashes, and runs nine fixture tests
+directory, applies the patch, verifies output hashes, and runs 11 fixture tests
 against the actual patched TypeScript. It never writes the supplied source or
 downloads dependencies. Storage/session/app services are mocked; the actual Job
 wait and subagent result/notification implementations execute. The tests cover
@@ -143,7 +145,7 @@ or activates an OpenCode runtime. The native service activation below is separat
    dependencies, mismatched upstream versions or config drift before activation.
 5. Inspect native session activity, pending tools, approvals, forms, compactions
    and admitted jobs. Idle alone does not prove the user's work is finished.
-   Wait for a safe boundary without interrupting Tessera. Obtain the user's
+   Wait for a safe boundary without interrupting connected clients. Obtain the user's
    approval for this exact candidate and activation window.
 6. Back up affected installed plugins, binary, config, launchers, release
    manifest and ownership registry. Use SQLite's online backup facility if a DB
@@ -167,11 +169,10 @@ publishing these source changes.
 
 ## Validated 2.0.30 runtime baseline and activation
 
-The installed binary's actual build tree was the October 15 upgrade source,
-with Effect 4.0.1 and the newer service/node wrappers. The older `v2-current/source`
-tree contains a different layout despite its deployment label. Use
-`compat/opencode-2.0.30-runtime-recovery.patch` and its `runtime-baseline.json`
-for the actual 2.0.30 build; the `managed` pair remains for the separately hashed
+Two source layouts carry the 2.0.30 label. The runtime baseline uses Effect 4.0.1
+and the newer service/node wrappers; the older managed layout differs. Use
+`compat/opencode-2.0.30-runtime-recovery.patch` and
+`compat/opencode-2.0.30-runtime-baseline.json` for the actual 2.0.30 build; the `managed` pair remains for the separately hashed
 older layout. These patches are alternatives, never cumulative. Verify every
 original hash before applying either, then every output hash afterward.
 
@@ -184,7 +185,7 @@ use a conservative boundary and may produce an explicit no-new-result response
 rather than replaying an older answer. Recovery metadata fields are optional;
 there is no database migration or approval/provider-policy change.
 
-Validation against the actual staged 2.0.30 runtime:
+Validation against the staged 2.0.30 runtime (October 2026):
 
 - Full workspace check: 35 tasks passed; final core typecheck passed.
 - Five real core test files: 38 passed, zero failures, 297 assertions. Coverage
@@ -204,13 +205,12 @@ check` at the root, and run the five core test files (`job`, `tool-subagent`,
 Bun/toolchain and installed frozen dependencies are required. Never repair live
 dependency links or build over a running release.
 
-The private activation preserved all 1,010 sessions and 93,322 message records;
-inbox/pending counts also matched immediately afterward. Authenticated backend,
-Tessera location/agent loading, frontend HTTP health and installed hashes passed.
-The launcher environment remains free of `OPENAI_API_KEY`. This establishes
+One private activation preserved all session and message records; inbox and pending
+counts also matched immediately afterward. Authenticated backend, client location and
+agent loading, frontend HTTP health and installed hashes passed, with no
+`OPENAI_API_KEY` in the launcher environment. This establishes
 startup/artifact preservation, not an end-to-end paid inference recovery test.
-No inference was requested and no paused child was automatically resumed. Mobile
-reconnection still requires confirmation from the user's device.
+No inference was requested and no paused child was automatically resumed.
 
 ## Reproducible private plugin candidates
 

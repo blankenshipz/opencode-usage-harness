@@ -1,38 +1,364 @@
 # OpenCode Usage Harness
 
-**Put your coding subscription to work where it matters.** Give routine exploration
-to a smaller model, reserve deeper reasoning for difficult problems, and pace work
-against your actual quota resets—all from OpenCode.
+**Get more finished work out of the Claude Max or ChatGPT/Codex subscription you already pay for.**
+OpenCode Usage Harness is a set of [OpenCode](https://github.com/anomalyco/opencode) plugins, agent
+profiles and command-line tools that paces agents against your real quota resets, sends routine
+work to smaller models, keeps context small, and stops destructive shell commands before they run.
 
-OpenCode Usage Harness adds task routing, context controls, and usage visibility to
-your coding workflow. The goal is more useful, verified work from the capacity you
-already pay for—using **ChatGPT/Codex, Claude, or both** with the compatible
-subscription integration. Stronger models and additional review belong where they improve
-the result; unused quota alone is no reason to manufacture work.
+[Quickstart](#quickstart-2-minutes) · [Why adopt it?](#why-adopt-opencode-usage-harness) ·
+[Use cases](#use-cases) · [Architecture](#architecture) · [Documentation](#documentation) ·
+[Contributing](#get-involved)
 
-**Start with [quota visibility](#install-the-toolkit), then
-[enable the agent workflow](#enable-agent-integration-separately).** Interested in
-combining several subscriptions? Explore the [pool planner and architecture](docs/SUBSCRIPTION-POOLS.md)
-and the [native and multi-pool workflow](docs/NATIVE-AND-MULTI-POOL.md) before
-[helping build the next integrations](#contributing).
+> **Status: experimental (v0.4.17).** The command-line toolkit installs on its own. The agent
+> integration needs a compatible, patched OpenCode build; see [what works today](#what-works-today).
 
-## What you get
+## Why adopt opencode-usage-harness?
 
-The standalone toolkit's `install`/`update` commands switch its tool release only;
-they do not activate an OpenCode runtime. For a recovery runtime candidate, use
-the separate [stage → provenance → activate procedure](docs/recovery-release.md).
-Publishing or installing the toolkit does not make native runtime patches live.
-
-| For your workflow | What the harness provides |
+| Problem | What the harness does |
 |---|---|
-| Choose the right level of reasoning | Specialist roles for exploration, implementation, debugging, architecture, and review, mapped to models and efforts you select from your actual catalog. |
-| See whether capacity is running out or going unused | Independent OpenAI/Codex and Claude quota views, reset times, pacing, and model-scoped limits where exposed; missing data stays unknown. |
-| Combine model strengths with quota pacing | Task-specific, evidence-backed preferences among approved model/effort peers; independent quota balancing, sticky continuations and optional cross-family review. |
-| Keep large files from crowding the main agent's context | A 350-line broad-read threshold, focused worker summaries, targeted reads, and reasoned one-use exceptions. |
-| Keep delegated work connected to the task | A stable integration lead uses an existing capable builder's admitted child and paths to deliver an end-to-end slice through existing gates; the root retains intent, closure and separate-review dispatch. |
-| Understand what your agents accomplished | Workload metrics for usage, observed execution time, retries and reported acceptance, with overlap and unknowns called out. |
-| Keep subscription-only inference explicit | Provider-specific subscription OAuth and financial admission: Codex account/credit checks, Claude usage-credits-disabled verification by default, and no automatic API-key/provider fallback. An operator may explicitly select the documented Anthropic app-managed-credit mode. |
-| Adopt changes incrementally | An isolated toolkit installer, versioned updates, integrity checks, and code rollback. |
+| Agents burn a week's allowance by Wednesday | **Pacing and burn guard.** Projects weekly usage at the reset from live quota readings. Over 100%, it limits new builder agents and moves them down a tier; near the cap, it holds new ones. A launcher can ask the same question with one offline command. |
+| Every task runs on the most expensive model | **Model tiers.** Roles map to four tiers you choose, for example Haiku, Sonnet, Opus and Fable, or Codex models. Routine work can drop to the smaller model when quota is ahead of pace. An opt-in policy also balances between Claude and Codex. |
+| Long sessions fill up with old tool output | **Compression and masking.** Large JSON, search, test and diff results are compacted, and old results are cleared in batches. Originals are saved locally first. |
+| An unattended agent can run anything | **Hard-deny v2.** A bash parser and classifier blocks force pushes, history rewrites, deletes outside the project and secret reads, and approves the rest without prompting. |
+| Upgrading a live agent service is risky | **Checked deploy and rollback.** Releases are staged and verified against a manifest, and switched only when no session is busy. A failed configuration or restart restores the previous release. |
+
+It works with one subscription or both, and it never falls back to API-key billing or to another
+provider. It promises no percentage saving and is not a billing guarantee or a sandbox; see
+[security boundaries](SECURITY.md).
+
+## Quickstart (2 minutes)
+
+You need macOS or Linux, Git, Python 3.10+, and Node 22.12+ for the Node tools. There are no npm
+dependencies, and installing does not touch your OpenCode profile, shell files or services.
+
+```sh
+git clone --branch v0.4.17 https://github.com/blankenshipz/opencode-usage-harness.git
+cd opencode-usage-harness
+python3 install.py install --source "$PWD"
+
+export PATH="$HOME/.local/share/opencode-usage-harness/bin:$PATH"
+harness-manage status            # current and previous release
+harness-manage verify 0.4.17     # check the installed files against the manifest
+```
+
+Then try a tool:
+
+```sh
+# ChatGPT/Codex users: quota windows from your existing Codex CLI login, no inference
+codex-quota
+
+# Anyone: keep the full output and exit status of a check as a private receipt
+harness-check --label tests --revision "$(git rev-parse HEAD)" -- python3 -m unittest tests.test_configure
+
+# Launcher gate: prints ok, slow or hold from the cached Claude quota
+node ~/.local/share/opencode-usage-harness/current/bin/subscription-quota.mjs --gate --why
+```
+
+The gate answers `ok` until the agent integration has cached a Claude quota reading.
+
+**Next, enable the agents.** Pacing, routing, compression and hard-deny v2 run inside OpenCode, so
+they need the [compatible runtime](docs/COMPATIBILITY.md) and a [generated profile](docs/SETUP.md).
+Map the four tiers to models from your own catalog, then check the mapping without writing anything:
+
+```sh
+python3 ~/.local/share/opencode-usage-harness/current/configure.py --models <path>/models.json --check
+```
+
+See [enable the agent integration](#enable-the-agent-integration) for the remaining steps.
+
+Found this useful? [Star, open an issue, or contribute](#get-involved).
+
+## Use cases
+
+**Long autonomous coding sessions.** You leave a router and several workers running for hours. The
+harness reads the five-hour and weekly windows your provider reports, slows new work when the week
+is on course to run out, and compacts long-running workers between steps. This makes hitting a quota
+wall less likely; the provider still enforces the final limit.
+See [pacing](#quota-pacing-and-model-adjustment) and [mid-run compaction](docs/USAGE-CONTROLS.md#mid-run-compaction-of-a-running-child).
+
+**Protecting a shared development box.** Agents work without approval prompts, while a force push,
+an `rm -rf` outside the project or a `cat .env` is refused at once with a reason the agent can act
+on. See [permissions and hard-deny v2](#permissions-and-hard-deny-v2).
+
+**Cutting token use.** Compress new tool results, mask old ones, keep warm prompt caches intact and
+match reasoning effort to the task. Each strategy has an off switch and local telemetry, so you can
+compare it with your own quota readings. See [token-saving strategies](#token-saving-strategies).
+
+**Running one OpenCode service for several projects.** Stage a release, preview the plan, and
+switch when every project is idle. The restart briefly stops the service, so this is a deploy
+between sessions rather than a zero-downtime one. Afterwards the harness checks that each project
+loaded the new plugins. See [update, deploy and roll back](#update-deploy-and-roll-back).
+
+## Architecture
+
+```mermaid
+flowchart TB
+    You[You or a launcher] --> Router
+    You -. "--gate: ok / slow / hold" .-> Quota
+
+    subgraph OC[Compatible OpenCode runtime]
+        Router[harness-router] --> Dispatch[Task dispatch<br/>ownership, routing, brake]
+        Dispatch --> Workers[Workers<br/>scout, builders, debugger,<br/>reviewer, verifier]
+        Workers --> Shell[Shell guard<br/>hard-deny v2]
+        Workers --> Context[Context controls<br/>compression, masking, large-file reads]
+        Workers --> Guard[Subscription guard<br/>OAuth and financial checks]
+        Router --> Guard
+    end
+
+    Quota[Quota readers and burn samples] --> Dispatch
+    Guard --> Providers[Claude or ChatGPT/Codex subscription]
+    Providers -. usage and resets .-> Quota
+    OC --> State[(Private state directory<br/>originals, receipts, telemetry)]
+    Manage[harness-manage<br/>stage, deploy, rollback] --> OC
+```
+
+| Component | Where | Job |
+|---|---|---|
+| Installer and deployer | [`install.py`](install.py), [`scripts/`](scripts) | Install, stage, verify, deploy, roll back and recover releases. |
+| Profile generator | [`configure.py`](configure.py) | Turn your four model tiers into OpenCode agents, permissions and plugin entries. |
+| Subscription guard | [`plugins/v2/subscription-guard.mjs`](plugins/v2/subscription-guard.mjs) | Admit only subscription OAuth requests that pass the provider's financial checks. |
+| Dispatch and routing | [`task-dispatch.mjs`](plugins/v2/task-dispatch.mjs), [`dispatch-routing.mjs`](plugins/v2/dispatch-routing.mjs), [`quota-throttle.mjs`](plugins/v2/quota-throttle.mjs) | Own tasks, choose models, apply pacing and the weekly brake. |
+| Context controls | [`context-compression.mjs`](plugins/v2/context-compression.mjs), [`observation-masking.mjs`](plugins/v2/observation-masking.mjs), [`large-file-context.mjs`](plugins/v2/large-file-context.mjs) | Keep tool output and large files from filling the context. |
+| Shell safety | [`shell-guard.mjs`](plugins/v2/shell-guard.mjs), [`full-auto.mjs`](plugins/v2/full-auto.mjs), [`hard-deny/`](plugins/v2/hard-deny) | Parse and classify each shell command. |
+| Tools | [`bin/`](bin), [`src/`](src) | Quota, metrics, check receipts and reports. |
+| Runtime patches | [`compat/`](compat) | Hash-pinned patches for OpenCode and the Claude OAuth adapter. |
+
+## Documentation
+
+| Topic | Guides |
+|---|---|
+| **Set up** | [Agent profile setup](docs/SETUP.md) · [Runtime compatibility](docs/COMPATIBILITY.md) · [Claude subscription](docs/CLAUDE-SUBSCRIPTION.md) |
+| **Quota and routing** | [Usage controls and the quota gate](docs/USAGE-CONTROLS.md) · [Short-window pacing](docs/SHORT-WINDOW-PACING.md) · [Native and multi-pool workflow](docs/NATIVE-AND-MULTI-POOL.md) · [Subscription pools](docs/SUBSCRIPTION-POOLS.md) |
+| **Context and tokens** | [Context compression](docs/CONTEXT-COMPRESSION.md) · [Compression diagnostics](docs/COMPRESSION-DIAGNOSTICS.md) · [Diff previews](docs/DIFF-PREVIEWS.md) · [JSON reading](docs/STRUCTURED-JSON-READ.md) · [Cache monitoring](docs/CACHE-DRIFT.md) |
+| **Safety** | [Shell permissions](docs/SHELL-PERMISSIONS.md) · [External write grants](docs/EXTERNAL-WRITE-GRANTS.md) · [Security boundaries](SECURITY.md) |
+| **Tasks** | [Convergence and live attempts](docs/CONVERGENCE.md) · [Task cancellation](docs/TASK-CANCELLATION.md) · [Terminal reconciliation](docs/TERMINAL-RECONCILIATION.md) |
+| **Operations** | [Deploy, rollback and maintenance recovery](docs/MAINTENANCE-RECOVERY.md) · [Recovery release](docs/recovery-release.md) · [Telemetry](docs/TELEMETRY.md) |
+| **Project** | [Contributing](CONTRIBUTING.md) · [Changelog](CHANGELOG.md) · [License](LICENSE) |
+
+## Enable the agent integration
+
+Read [compatibility](docs/COMPATIBILITY.md) and [setup](docs/SETUP.md) first. Installing the toolkit
+does **not** change an existing OpenCode profile, choose models, authenticate, buy credits or
+activate runtime patches. In outline:
+
+1. Build or obtain the compatible guarded OpenCode runtime.
+2. Authenticate each provider you use: Codex CLI plus ChatGPT OAuth for OpenAI, or the separately
+   built and reviewed [Claude Code OAuth adapter](docs/CLAUDE-SUBSCRIPTION.md) for Claude. A
+   Claude-only setup does not need Codex CLI.
+3. Write a `models.json` that maps `FAST`, `BALANCED`, `STRONG` and `MAXIMUM` to models from your
+   own catalog. [Setup](docs/SETUP.md) has a Claude example with Haiku, Sonnet, Opus and Fable.
+4. Run `configure.py --models <path>/models.json`. It refuses to replace an existing profile unless
+   you pass `--replace`, which makes a backup first.
+5. Complete the financial checks and start the runtime as described in [setup](docs/SETUP.md).
+
+To let an existing worker write outside its workspace, for example during a repository move, an
+operator can issue an expiring [external write grant](docs/EXTERNAL-WRITE-GRANTS.md). Workers cannot
+grant themselves access by naming a path, and native permissions still apply.
+
+## Toolkit commands
+
+The default prefix is `~/.local/share/opencode-usage-harness`. The installer puts these in its `bin`:
+
+| Command | Purpose |
+|---|---|
+| `harness-manage` | Install, stage, verify, deploy, roll back and check status. |
+| `codex-quota [--json] [--refresh] [--check]` | Codex quota from the existing Codex CLI login. OpenAI only; no inference. |
+| `harness-metrics [--days N] [--session ID] [--json]` | Read-only workload metrics. Needs `HARNESS_OPENCODE_DB`. |
+| `harness-check --label NAME --revision REV -- COMMAND` | Run a check and keep its stdout, stderr and exit status. |
+| `harness-session-link` | Link a migrated session copy to its original. |
+
+Node reports, including `subscription-quota.mjs` and `harness-token-saving-report.mjs`, are in
+`<prefix>/current/bin`. For metrics, name the database explicitly:
+
+```sh
+export HARNESS_OPENCODE_DB="<path>/opencode.db"
+harness-metrics --days 7
+```
+
+The database is opened read-only. Reported completions are self-reported evidence, not proof of
+correctness, and token counts are not subscription prices. `harness-check --preview RECEIPT --stream stderr`
+shows a bounded page of a saved log; see [durable diagnostics](docs/TELEMETRY.md#release-gates-and-durable-diagnostics).
+
+### Quota gate for launchers
+
+`node <prefix>/current/bin/subscription-quota.mjs --gate` prints exactly `ok`, `slow` or `hold` from
+the cached Claude quota. It makes no network call and always exits 0.
+
+| Answer | Meaning |
+|---|---|
+| `slow` | Weekly usage is projected over 100% at the reset. |
+| `hold` | At least 90% is used, or the projection is over 115% with at least 35% used. |
+| `ok` | Neither applies, or the reading is missing or stale. |
+
+`--why` adds the numbers behind the answer on stderr. The router's weekly brake uses the same levels.
+See the [shared quota gate](docs/USAGE-CONTROLS.md#shared-quota-gate).
+
+### Using the harness from an external bot (via workrelay)
+
+External bot agents reach the harness through [workrelay](https://github.com/blankenshipz/workrelay).
+Start a session on `harness-router`, pass `agent` on every call, and receive progress events on a
+webhook instead of polling. A hard deny or the 15-minute timeout arrives as a
+`permission_auto_denied` event. The steps are in workrelay's README, "Using from Grok Bot".
+
+## Update, deploy and roll back
+
+**Toolkit only.** Get and review the new source in a separate directory, then:
+
+```sh
+harness-manage update --source <path>/new-release
+harness-manage status
+harness-manage rollback     # if needed: swaps current and previous on a bare install
+```
+
+**Live service.** Stage first, preview, then switch when idle:
+
+```sh
+harness-manage stage --source <path>/new-release [--vendor-claude-auth <path>/built-adapter]
+harness-manage deploy <release> --project <path>/<project> --restart --dry-run     # changes nothing
+harness-manage deploy <release> --project <path>/<project> --restart --wait 1800   # waits up to 30 minutes for idle
+```
+
+`deploy` and live `rollback` do not read `HARNESS_STATE_DIR` or `HARNESS_OPENCODE_DB`. They expect `models.json`,
+`state/`, `env.sh` and `xdg/data/opencode/opencode.db` in the parent of the prefix (`~/.local/share` by default). If you
+followed [setup](docs/SETUP.md), also pass `--models <path>/models.json --state-dir ~/.local/state/opencode-usage-harness
+--opencode-db <path>/opencode.db`; see [where deploy looks](docs/MAINTENANCE-RECOVERY.md#where-deploy-looks).
+
+A deploy runs in this order:
+
+1. **Preflight.** Verifies the release manifest, the configuration, the model tiers, gateway file
+   permissions and the guard hashes pinned in the bridge configuration. A reviewed guard change
+   needs `--repin-guard`.
+2. **Idle check.** Refuses while a permission ask is pending or a session is busy, or when it cannot tell.
+3. **Backup and switch.** Saves the configuration, moves `current` and regenerates the profile.
+4. **Restart**, with `--restart`: restarts the OpenCode service and the gateway in a clean environment.
+5. **Warm check.** Confirms that every project loaded the new release and has one active subscription guard.
+6. **Resume.** After a restart, asks workrelay to resume interrupted sessions. `--resume-command ''` turns this off.
+
+| Exit code | Meaning |
+|---|---|
+| 0 | Deployed and loaded in every project |
+| 1 | Error, such as a bad release or failed verification |
+| 3 | Busy, idle state unknown, or no projects given |
+| 4 | Switched, but a project did not load the release or its guard check failed |
+| 5 | Configuration, workrelay update or restart failed; the previous release was restored |
+| 6 | Deployed, but the resume hook failed |
+| 7 | Refused in preflight; nothing was changed |
+| 8 | Restored, but the service or gateway is down |
+| 9 | The restore itself failed; follow the printed backup path |
+
+An interrupted deploy restores the previous state and exits with 128 plus the signal number.
+
+**Live rollback.** `harness-manage rollback --restart` deploys the previous release through the same
+steps and accepts the same options. Swapping symlinks by hand is not enough, because the service
+loads plugins by resolved release path. If `current` is older than 0.4.4, use
+`harness-manage deploy <release> --restart` instead.
+
+From a source checkout, `scripts/deploy-live.sh`, `scripts/rollback-live.sh` and
+`scripts/recover-live.sh` run these steps in a clean environment; the last is for use after a
+machine restore. See [deploy and recovery](docs/MAINTENANCE-RECOVERY.md#restart-safe-deploy-harness-manage-deploy).
+
+**Good to know:**
+
+- `install` and `update` switch toolkit code only. Generated profiles keep pointing at the release
+  that created them until you run `configure.py --replace` or `deploy`.
+- An installed version cannot be replaced by different content.
+- A pointer-only rollback restores neither the profile nor state. Restore the matching backup too,
+  and do not downgrade a database schema blindly.
+- Manifests detect local changes. **They are not publisher signatures**, so get releases from a
+  trusted source and verify their checksums.
+- Native runtime candidates use a separate [stage, provenance and activate procedure](docs/recovery-release.md).
+
+## Configuration and state
+
+| Setting | Meaning |
+|---|---|
+| `HARNESS_STATE_DIR` | Mutable state; default `~/.local/state/opencode-usage-harness` |
+| `HARNESS_OPENCODE_DB` | Compatible OpenCode SQLite database; no default |
+| `HARNESS_CODEX_BIN` | Codex CLI executable, when it is not on `PATH`; OpenAI only |
+| `HARNESS_PYTHON` | Python executable for plugin helpers |
+| `CODEX_HOME` | Codex configuration directory; OpenAI only |
+| `HARNESS_COMPACTION_TOKENS` | Context size that triggers compaction; default 120000 |
+| `HARNESS_ASK_TIMEOUT_MS` | Time before a pending ask is denied; default 900000 |
+| `HARNESS_HARD_DENY_ENGINE` | `legacy` selects the 0.4.3 classifier; default v2 |
+| `HARNESS_PROTECTED_DIRS` | Extra protected directories, separated by colons |
+| `HARNESS_BUDGET_BRAKE`, `HARNESS_THROTTLE_DEMOTION` | `off` disables the weekly brake, or only its model demotion |
+| `HARNESS_BURN_PERSIST` | `off` stops saving burn samples across restarts |
+| `HARNESS_TOKEN_SAVING` | `off` disables all four [token-saving strategies](#token-saving-strategies) |
+| `HARNESS_MID_RUN_COMPACTION` | `off` disables compaction of running workers |
+
+Claude quota access uses the selected OpenCode OAuth connection and has no API-key setting. Release
+code and state are separate. Never commit auth files, financial attestations, telemetry, chat
+histories or state backups.
+
+## Permissions and hard-deny v2
+
+In harness profiles, projects strictly below your home directory (at least three path
+components) or under `/tmp` or `/workspace` are **auto-approved by default**,
+including ordinary pushes, deploys, `sudo` and service changes. There the guard never prompts. A project
+elsewhere, such as `/srv/<project>`, must be listed with `configure.py --full-auto-project DIR`; until
+then its unfamiliar commands ask. See
+[which projects are covered](docs/SHELL-PERMISSIONS.md#which-projects-are-covered). The guard refuses these classes at once:
+
+| Refused | Examples |
+|---|---|
+| History rewrites and destructive pushes | `git push --force`, `git rebase`, `git reset --hard HEAD~1`, `git branch -D` |
+| Deletes or overwrites outside the project and scratch space, and raw disk writes | `rm -rf /srv/x`, `echo x > /opt/file`, `mkfs`, `dd of=/dev/sda` |
+| Reading, printing or sending secrets | `cat .env`, `cat ~/.ssh/id_rsa`, `printenv`, `gh auth token` |
+
+Hard-deny v2 is the default engine since 0.4.17. It parses bash into a syntax tree, evaluates
+variables, loops and expansions, looks inside wrappers and inline scripts, and then judges each
+target. It has three outcomes:
+
+- **Allow:** nothing was found.
+- **Deny:** a proven violation. The message names the rule and tells the agent to record a resumable
+  blocker with the exact command, carry on with other work and not retry variants.
+- **Rewrite:** the guard could not tell, for example with `rm -rf "$DIR"` when `DIR` is unknown or
+  `curl … | bash`. The command does not run, and the agent is asked to reissue it with plain
+  commands and literal paths. Exceeding the 250 ms time budget has the same result.
+
+`HARNESS_HARD_DENY_ENGINE=legacy` selects the older 0.4.3 classifier. A corpus of more than 1,300 cases in
+[`tests/fixtures/hard-deny-corpus.txt`](tests/fixtures/hard-deny-corpus.txt) records the expected decisions.
+
+Other behavior to know about:
+
+- **Pending asks.** An ask that still reaches the queue is denied, never approved, after 15 minutes
+  (`HARNESS_ASK_TIMEOUT_MS`). A foreground parent is released 30 seconds after a child's ask so it
+  can keep working.
+- **Read tools** may look outside the project, except at credential paths, browser profile data and
+  most of the harness's own state. Source files with secret-like names,
+  such as `credentials.py`, are not treated as secrets.
+- **Two narrow secret exemptions.** The value of docker's `--env-file` option is allowed, because
+  docker loads it into the containers. A built-in operator rule also permits read-only access
+  (`cat`, `less`, `grep`, `stat`, `readlink`) to one specific `.env` file of one `<project>` over
+  `ssh <host>`. Copies, writes, other hosts and local reads of that file are refused.
+- **Configuration flags.** `configure.py --full-auto-no-deploy` is still accepted but no longer changes
+  approvals. `--shell-policy allowlist|permissive` selects the native rules, which decide only outside
+  covered projects.
+- **Log.** Refusals and timeouts are written to `<state>/telemetry/permission-park.jsonl` as
+  `ask_hard_denied` and `ask_timeout_denied`; see [telemetry](docs/TELEMETRY.md#permission-park-log).
+
+[Shell permissions](docs/SHELL-PERMISSIONS.md) has the full rules and their history.
+
+### Hard-deny known limits
+
+The classifier guards against plausible accidents. It is not a sandbox. In v0.4.17:
+
+- Programs that do their work from a script file (`python3 tool.py`, `npm run x`, `make`,
+  `bash deploy.sh`) are not inspected. Only inline code (`-c`, `-e`, heredocs) is.
+- Secret variables are recognized by name (`TOKEN`, `KEY`, `SECRET` and similar). A secret in an
+  innocently named variable is not.
+- Remote deletes are refused only for `/`, top-level directories and the remote home, so
+  `ssh <host> "rm -rf /srv/x"` is allowed.
+- `docker compose config` and `docker inspect` can print credentials and are allowed.
+- Allowed although they can lose work: `git reset --soft HEAD~N`, `git reset HEAD~N`,
+  `git checkout --orphan`, `git stash clear`, `git lfs push --force`, `git subtree push`, `hub`,
+  `jj`, trash tools, `crontab -r` and `docker system prune`.
+- Appends outside the project (`>>`, `tee -a`) are allowed because they delete nothing.
+- Symlinks are resolved at check time. A link swapped between the check and the run is not seen.
+- Tools without a path, such as web search and MCP tools, still pass the edit path check, so a query
+  that begins with `/` or `..` can be denied as `edit_outside_project`.
+
+## How a task runs
 
 A typical workflow is: **check quota → inspect only the relevant code → let one
 admitted capable builder lead an executable end-to-end slice → route independent,
@@ -95,9 +421,6 @@ compatibility, artifact verification and live-install limitations.
 
 ## How model and reasoning selection work
 
-The behavior below describes the current development branch and its compatible
-V2 agent integration, not everything in the v0.1.0 toolkit release.
-
 The public profile uses four user-supplied tiers: **FAST, BALANCED, STRONG and
 MAXIMUM**. Each maps to an actual `openai/<model-id>#<variant>` or
 `anthropic/<model-id>#<variant>` reference discovered
@@ -114,7 +437,7 @@ The generated profile in [configure.py](configure.py) maps roles as follows:
 | `harness-scout` | FAST | Focused repository exploration and summaries; no shell, edits or delegation. |
 | `harness-quick-builder` | FAST | Mechanical fixes, small localized changes and straightforward tests. |
 | `harness-builder` | BALANCED | Ordinary implementation and feature work. |
-| `harness-senior-builder` | STRONG | High-risk implementation (security policy, concurrency, locking) and rework after a second `needs_fixes`; never dispatched while the weekly quota brake is on. |
+| `harness-senior-builder` | STRONG | High-risk implementation (security policy, concurrency, locking) and rework after a second `needs_fixes`; moved to the `harness-builder` model, or held, while the weekly quota brake is on. |
 | `harness-deep-debugger` | STRONG | Ambiguous failures and difficult debugging. |
 | `harness-architect` | STRONG | Design and consequential analysis; no shell or edits. |
 | `harness-reviewer` | STRONG | Correctness, regression and risk review; no shell or edits. |
@@ -140,7 +463,7 @@ not added automatically. Passing, sufficient verification is a reason to stop;
 uncertainty alone is not a reason to escalate.
 
 By default, every role sharing a tier also shares its configured reasoning variant.
-Since 0.3.0, new dispatches can map routing complexity to a same-model effort variant (see [Token-saving strategies](#token-saving-strategies)); there is no measured price ranking.
+New dispatches can map routing complexity to a same-model effort variant (see [Token-saving strategies](#token-saving-strategies)); there is no measured price ranking.
 At an explicit `continuationEffort: "reassess"` request, a completed, idle,
 ordinary normal-risk `builder` implementation may move from `#high` to `#medium`
 only when the current catalog advertises the same provider and base model at
@@ -158,7 +481,7 @@ model. An explicit dispatch `model` override persists for that work key;
 `resetModel: true` clears override metadata while retaining an admitted route. A UI model change observed
 after a known harness selection is also preserved. Legacy children have no override
 provenance: their next dispatch adopts the configured role unless an explicit
-model is supplied. This does not change inference already running. Since 0.3.0 a warm or running
+model is supplied. This does not change inference already running. A warm or running
 child keeps its current model on a non-explicit continuation (see
 [Token-saving strategies](#token-saving-strategies)). Dispatch status
 shows configured, selected and previously observed models; completed-response
@@ -218,7 +541,8 @@ meaningful independent peer review only when the policy has a healthy capable
 peer; the harness never creates an automatic review.
 
 An operator may configure a dual-pool trial with an Opus medium capable builder
-as the stable lead and a Sol high reviewer at meaningful milestones. This is a
+as the stable lead and an OpenAI `openai/gpt-6.1-sol` high-effort reviewer at
+meaningful milestones. This is a
 manual, evidence-seeking arrangement, not a generated default or a claim that
 either model is superior. A one-pool installation keeps the same lead-and-review
 pattern with its available models.
@@ -251,7 +575,6 @@ Same-family review remains valid when a suitable independent pool is unavailable
 an explicit requirement for cross-family review must be reported as unavailable
 rather than silently substituted. A single-subscription installation remains valid.
 
-
 Selection combines **task fit → suitable model/effort peers → independent quota
 pace**. An optional `routing.taskType` classifies exploration, mechanical changes,
 implementation, debugging, architecture, testing, review or general work. Older
@@ -262,7 +585,7 @@ Each exact candidate reference can declare a task-specific `preferred` or
 `acceptable` band. Only `preferred` rules marked `supported` with an evidence
 reference affect the quality preference; missing or provisional rules remain
 neutral. A reference records an operator-reviewed claim, not automatic proof.
-The shipped example and the initial live policy keep unproven pairs acceptable
+The shipped example keeps unproven pairs acceptable
 and provisional rather than inventing a winner for a provider family.
 
 | Work | How fit and quota combine |
@@ -333,6 +656,17 @@ Neither path admits API-key billing or automatically retries with another provid
 Account-side changes and concurrent usage mean these controls are not a billing
 guarantee; see [security boundaries](SECURITY.md).
 
+### When a Claude usage check fails
+
+Anthropic usage-check failures retain a sanitized reason (HTTP status, timeout,
+network failure or invalid response) and bounded retry-after seconds when available.
+Concurrent checks share the selected OAuth credential's private cache. Transient
+failures may reuse disabled-overage verification only until the original successful
+verification is 24 hours old; failures themselves never grant admission. Auth failures,
+known exhaustion and expired financial evidence
+remain blocking. This does not retry inference or switch accounts/providers. A stored expired
+OAuth token tested outside the runtime is not proof that runtime refresh is broken.
+
 ### Quota pacing and model adjustment
 
 For a window with utilization, a usable duration and a future reset, the shared
@@ -353,12 +687,29 @@ Claude setting can remain unobserved until the next successful usage read, so ke
 usage credits disabled in the account as well. See
 [Claude telemetry caching](docs/CLAUDE-SUBSCRIPTION.md#shared-telemetry-and-bounded-recovery).
 
-**If a usable account window for the role’s provider is more than ten percentage
-points ahead of pace, or has at most 10% remaining**, an explicitly routine,
-normal-risk `harness-builder` or `harness-deep-debugger` dispatch can use the configured
-`harness-quick-builder` model and variant within the same provider. This is a specific
-role substitution, not a general one-rung search across all tiers. The worker keeps
-its original role, permissions and ownership.
+For routing, a window is **ahead of pace** when its usage is projected over 100% at the reset. In the
+first 5% of a window, where that projection is too noisy, it must instead be more than ten percentage
+points ahead of elapsed time, unless the provider reports a burn rate. A weekly window also counts as
+ahead when the last three hours of burn exceed the rate that would last until the reset, and a short
+window when it has at most 10% left.
+
+**When the role's provider is ahead of pace:**
+
+- An explicitly routine, normal-risk `harness-builder` or `harness-deep-debugger` dispatch uses the
+  `harness-quick-builder` model from the same provider. The worker keeps its role, permissions and ownership.
+- A new child agent starts only while fewer than two are active under the same root task.
+- Builder reasoning effort is not raised.
+
+**The weekly brake** adds two levels for new builder and debugger work. Running workers, continuations
+and reviews are not affected:
+
+| Level | Trigger | Effect |
+|---|---|---|
+| 1 (`slow`) | Projected over 100% at the reset | One active builder per root task. New senior builders use the builder model, and new builders the quick-builder model unless the work is complex or high risk. |
+| 2 (`hold`) | At least 90% used, or projected over 115% with at least 35% used | New builders are refused unless the work has `routing.priority: "user"`. |
+
+Demotion stays within one provider and never replaces an explicitly chosen model. Weekly burn samples
+are saved, so the guard keeps working after a restart. See [usage controls](docs/USAGE-CONTROLS.md#shared-quota-gate).
 
 With an enabled candidate policy, fresh work can instead choose among explicitly
 approved model/effort peers using account and matching model-scoped pressure.
@@ -372,7 +723,6 @@ scoped quota are ineligible when that evidence is missing. A weekly meter above 
 above the reserve; short-window pressure remains a constraint. Concurrent sessions
 can consume quota after a read; there are no atomic quota reservations.
 
-High-risk work, explicit overrides and other roles are not automatically demoted.
 Absent routing classification or usable telemetry retains configured selection;
 the independent financial guard still blocks inference when admission cannot be
 established. Behind-pace capacity does not automatically promote a model, launch a
@@ -425,6 +775,29 @@ For operational details, see [routing, review thresholds and compaction](docs/US
 [cache monitoring](docs/CACHE-DRIFT.md), [convergence and live attempts](docs/CONVERGENCE.md),
 and [execution, receipts and outcome telemetry](docs/TELEMETRY.md).
 
+### Routine effort and measured compression
+
+The example multi-pool policy selects Sonnet 5.6 **medium** for ordinary new
+builder assignments, alongside the OpenAI medium-effort peer. High-effort roles
+remain available for concrete complexity or risk. Validate model variants against
+your own catalog. Existing worker routes and explicit overrides are preserved;
+this policy change does not downgrade an admitted worker.
+
+Compression reports distinguish deliberately protected tools from unsupported
+formats and report observed skipped characters. `savings_status=no_observed_savings`
+is a valid result: small outputs and source reads do not justify forced compression.
+Prepared character reductions are not measured subscription-credit savings.
+
+### Complete JSON review without shell access
+
+Harness reviewers and other harness agents can use `large_file_json` when native
+line reads truncate a minified JSON file. It returns exact text in bounded,
+SHA-256-bound character pages, preserving large numbers, duplicate keys and
+escaped strings. Continue with `next` and `expectedSha256` until `complete` is
+true; a partial page is not a complete review. Native read permissions still
+apply. The helper adds no shell capability, model calls or provider-specific
+behavior. See [JSON reading](docs/STRUCTURED-JSON-READ.md) for limits and examples.
+
 ### Measure outcomes, not just smaller prompts
 
 Use `harness-metrics` to compare completed work, reported acceptance, retries,
@@ -444,9 +817,20 @@ purchased credits, API-key inference or an automatic paid/provider fallback.
 Compression and context diagnostics are model-family-neutral middleware; that does
 not enable additional subscription providers automatically.
 
+### Reviewing efficiency on real work
+
+Keep the default router and the native escape available while collecting ordinary
+work. Use `harness-metrics --help` to select the relevant root chats and time
+window, then compare direct-worker/native and routed tasks of similar scope.
+Track user-accepted outcomes, corrections, elapsed time and validation evidence
+alongside uncached input, cache reads and output. A reported completion is not
+user acceptance, and token shares are not subscription quota shares. Do not
+launch synthetic work just to evaluate routing. The provisional task-fit policy
+stays neutral until reviewed task evidence supports a preference.
+
 ## Token-saving strategies
 
-Version 0.3.0 adds four token-saving strategies. All four are on by default. They are configured in one optional file, `<state>/config/token-saving.json`, which is hot-reloaded when its mtime or size changes. Each also has an environment kill switch, read when the server starts: `HARNESS_TOKEN_SAVING=off` turns off all four. An invalid section falls back to its defaults and is logged once. Decisions are written to `<state>/telemetry/token-saving.jsonl`.
+Four token-saving strategies are on by default in harness sessions. They are configured in one optional file, `<state>/config/token-saving.json`, which is hot-reloaded when its mtime or size changes. Each also has an environment kill switch, read when the server starts: `HARNESS_TOKEN_SAVING=off` turns off all four. An invalid section falls back to its defaults and is logged once. Decisions are written to `<state>/telemetry/token-saving.jsonl`.
 
 ```json
 {
@@ -482,7 +866,7 @@ The OpenCode 2.0.30 context hook cannot set the request cache policy. However, t
 
 **Fail safe:** If the hook API is missing, the body is not JSON, or the Claude subscription adapter already transformed the request (its hook must run after this one), the request is sent unchanged and the reason is logged once (`parent_cache_ttl_unsupported`). Successful rewrites are logged once per session (`parent_cache_ttl_applied`).
 
-**When the circuit breaker trips:** a 400 response that mentions the TTL or `cache_control` right after a rewrite trips the breaker (`parent_cache_ttl_disabled`). Since 0.3.1 the breaker is shared by every plugin instance in the server and persisted in `<state>/token-saving/ttl-breaker.json` for 24 hours, so a restart or hot reload does not send another request the provider rejected. While it is tripped:
+**When the circuit breaker trips:** a 400 response that mentions the TTL or `cache_control` right after a rewrite trips the breaker (`parent_cache_ttl_disabled`). The breaker is shared by every plugin instance in the server and persisted in `<state>/token-saving/ttl-breaker.json` for 24 hours, so a restart or hot reload does not send another request the provider rejected. While it is tripped:
 - router and coordinator requests are sent with the runtime's default 5-minute TTL (no rewrite);
 - strategy 1 uses the 5-minute `warmMs` window for parents instead of `parentWarmMs`, because a 1h cache no longer exists;
 - one `parent_cache_ttl_fallback` event (`reason`, `ttl: "5m"`, `warmMs`, `until`) is logged per trip and process.
@@ -508,9 +892,9 @@ A batch is applied only when it frees at least `minBatchTokens`. The masked set 
 - Simple observation masking matched LLM summarization's solve rate at about 52% lower cost ([JetBrains Research, arXiv 2508.21433](https://arxiv.org/abs/2508.21433)).
 - Clearing on every turn would break the cache each time ([write-up](https://abhimanyuaryan.github.io/ai-bytes/2026-04-11-why-i-dont-like-opencode)), which is why masking works in large batches.
 
-**Telemetry (0.3.1):** each batch logs `observation_mask_batch` with `session`, `agent`, `results` (results masked), `charsRemoved`, `tokensRemoved` (estimated at 4 chars per token; `tokensCleared` is the same value under its 0.3.0 name), `tokensBefore` (the context size that triggered it), `tokenBasis` (`observed_usage` or `calibrated_estimate`), `estimatedTokens` (the raw chars/4 estimate) and the thresholds in effect (`triggerTokens` is the effective trigger, `configuredTriggerTokens` the configured one, `minBatchTokens`, `keepRecentTurns`). For results that were already compressed it also logs `adopted` (originals copied from the compression record), `adoptedChars` (their total length), `adoptedForeignSession` (adopted from a record of another session, for example after a fork), `adoptFallback` (the replaced text was saved instead) and `adoptFallbackReasons` (counts by `missing`, `unsafe`, `metadata`, `length`, `projection` or `digest`). `harness-token-saving-report.mjs` sums `adopted` and `adoptFallback` per day. When masking stops for a session it logs `observation_mask_stopped` once per session: `reason: "id_cap"` means the session has 5000 masked results, and `reason: "store_cap"` means the store reached 256 MiB.
+**Telemetry:** each batch logs `observation_mask_batch` with `session`, `agent`, `results` (results masked), `charsRemoved`, `tokensRemoved` (estimated at 4 chars per token; `tokensCleared` is the same value under its 0.3.0 name), `tokensBefore` (the context size that triggered it), `tokenBasis` (`observed_usage` or `calibrated_estimate`), `estimatedTokens` (the raw chars/4 estimate) and the thresholds in effect (`triggerTokens` is the effective trigger, `configuredTriggerTokens` the configured one, `minBatchTokens`, `keepRecentTurns`). For results that were already compressed it also logs `adopted` (originals copied from the compression record), `adoptedChars` (their total length), `adoptedForeignSession` (adopted from a record of another session, for example after a fork), `adoptedLegacy` (adopted from a record without `projected_digest`), `adoptFallback` (the replaced text was saved instead) and `adoptFallbackReasons` (counts by `missing`, `unsafe`, `io`, `metadata`, `length`, `projection` or `digest`). `harness-token-saving-report.mjs` sums `adopted` and `adoptFallback` per day. When masking stops for a session it logs `observation_mask_stopped` once per session: `reason: "id_cap"` means the session has 5000 masked results, and `reason: "store_cap"` means the store reached 256 MiB.
 
-**Pruning (0.3.1):** whole sessions are evicted, meaning the state file plus all of the session's originals, so a placeholder in a live context never loses its original. Pruning runs at startup, at most every 6 hours, and early (at most once per 10 minutes) when the store is full. It evicts:
+**Pruning:** whole sessions are evicted, meaning the state file plus all of the session's originals, so a placeholder in a live context never loses its original. Pruning runs at startup, at most every 6 hours, and early (at most once per 10 minutes) when the store is full. It evicts:
 - sessions idle for more than 7 days (the state file mtime is refreshed while a session is in use);
 - originals with no session state that are older than 7 days;
 - `.pending-*` directories and mask-state `*.tmp` files left by a crash, once they are over an hour old;
@@ -533,7 +917,7 @@ Each prune that removes anything logs `observation_mask_pruned` (`sessions`, `or
 
 **What it does:** On a *new* dispatch that uses the role's configured model (or a pacing demotion of it), the harness picks the reasoning variant on the same model:
 - by role: scout and quick-builder use `low`;
-- otherwise by tier: STRONG and MAXIMUM use `high`;
+- otherwise by tier: STRONG and MAXIMUM are raised to `high`, never lowered to it;
 - otherwise by `routing.complexity`: `routine` uses `low` and `complex` uses `high`. `standard` keeps the configured effort.
 
 The variant changes only when the current catalog lists it for that model. Complexity never lowers effort for `risk: "high"` work. The variant is not changed for:
@@ -543,7 +927,7 @@ The variant changes only when the current catalog lists it for that model. Compl
 - strict task-fit floors;
 - continuations.
 
-The decision is recorded in `routing.effortMap {from, to, basis, applied, reason}`. Anthropic calls effort "your primary control for token usage" ([effort docs](https://platform.claude.com/docs/en/build-with-claude/effort); [Claude blog on effort in Claude Code](https://www.claude.com/blog/claude-model-and-effort-level-in-claude-code)). On the 5.5 models, changing effort keeps the cache and changing the model does not ([Claude Code prompt caching](https://code.claude.com/docs/en/prompt-caching)).
+The decision is recorded in `routing.effortMap {from, to, basis, applied, reason}`. Anthropic calls effort "your primary control for token usage" ([effort docs](https://platform.claude.com/docs/en/build-with-claude/effort); [Claude blog on effort in Claude Code](https://www.claude.com/blog/claude-model-and-effort-level-in-claude-code)). On recent Claude models (Haiku 5.5, Sonnet 5.5, Opus 5.5 and Fable 5.1, or later), changing effort keeps the cache and changing the model does not ([Claude Code prompt caching](https://code.claude.com/docs/en/prompt-caching)).
 
 **Configure:** `effort.roles`, `effort.tiers` and `effort.complexity` (values: `minimal`, `low`, `medium`, `high`, `xhigh`, `max`). Turn it off with `HARNESS_EFFORT_MAP=off`.
 
@@ -551,10 +935,10 @@ The decision is recorded in `routing.effortMap {from, to, basis, applied, reason
 
 Use the existing telemetry over comparable work, before and after, and compare it with `subscription_quota` deltas:
 
-- **K:** Count `model_switch_suppressed` in `telemetry/token-saving.jsonl` and `cache_keep` routing sources in `task_dispatch_status`. In `harness-metrics --days N` per root, cache-read should rise and cache-write should fall on continuations; the `route_changed` reasons in its cache observation should drop.
-- **B:** `parent_cache_ttl_applied` and `parent_cache_ttl_unsupported` events, and `parent_cache_ttl_disabled`/`parent_cache_ttl_fallback` when the breaker trips. For router and coordinator sessions (`harness-metrics --session <root>`), compare cache-write and cache-read on the first step after an idle gap of 5 to 60 minutes. A hit shows up as a large cache-read and a small cache-write. The extra cost of 1h writes shows up as larger cache-write totals on parents that never resume.
-- **A:** `observation_mask_batch` events (`tokensBefore`, `tokensRemoved`, `charsRemoved`; totals per day from `harness-token-saving-report.mjs`), `observation_mask_stopped`/`observation_mask_pruned`, `masking_boundary` counts in the cache observation, uncached-input and cache-read totals per root, and the number of compactions. Watch `native_original_retrievals` and repeated reads of the same files as signs of loss.
-- **C:** `routing.effortMap` in dispatch status, the `reasoning` and `output` token totals per role in `harness-metrics`, plus acceptance, review and recheck failure rates, to catch quality regressions on work classified as `routine`.
+- **Cache-aware continuations:** Count `model_switch_suppressed` in `telemetry/token-saving.jsonl` and `cache_keep` routing sources in `task_dispatch_status`. In `harness-metrics --days N` per root, cache-read should rise and cache-write should fall on continuations; the `route_changed` reasons in its cache observation should drop.
+- **1h cache TTL:** `parent_cache_ttl_applied` and `parent_cache_ttl_unsupported` events, and `parent_cache_ttl_disabled`/`parent_cache_ttl_fallback` when the breaker trips. For router and coordinator sessions (`harness-metrics --session <root>`), compare cache-write and cache-read on the first step after an idle gap of 5 to 60 minutes. A hit shows up as a large cache-read and a small cache-write. The extra cost of 1h writes shows up as larger cache-write totals on parents that never resume.
+- **Observation masking:** `observation_mask_batch` events (`tokensBefore`, `tokensRemoved`, `charsRemoved`; totals per day from `harness-token-saving-report.mjs`), `observation_mask_stopped`/`observation_mask_pruned`, `masking_boundary` counts in the cache observation, uncached-input and cache-read totals per root, and the number of compactions. Watch `native_original_retrievals` and repeated reads of the same files as signs of loss.
+- **Reasoning effort:** `routing.effortMap` in dispatch status, the `reasoning` and `output` token totals per role in `harness-metrics`, plus acceptance, review and recheck failure rates, to catch quality regressions on work classified as `routine`.
 
 ## What works today
 
@@ -581,13 +965,20 @@ Provider-side subscription eligibility and spend controls still matter. See
 [security and limitations](SECURITY.md). This project is independent of OpenAI,
 Anthropic, OpenCode, OpenChamber, Spotify, or Headroom.
 
+Private runtime releases can be staged from public source with explicit,
+hash-checked local adapters using `scripts/stage_private_release.py`. Source,
+installed and verified-live are separate states. Configuration, policy, instructions
+and launchers must be included in the verification manifest; see
+[release procedure](docs/recovery-release.md). Historical telemetry directories
+remain retained; reports covering the migration must account for both locations.
+
 ## Multiple subscriptions
 
 The longer-term goal is to put **Codex, Claude, and other eligible subscriptions to
 work in parallel**, choosing tasks and model/effort combinations for each pool's
 capabilities and remaining allowance.
 
-The current development branch includes a provider-neutral **offline planner**
+The harness includes a provider-neutral **offline planner**
 that models independent pools, shared quota groups and per-window pacing without
 counting two routes to one allowance as extra capacity. Separately, the opt-in
 live router selects approved OpenAI/Claude role candidates from their quota views. There are no global concurrency reservations and no guarantee that a
@@ -597,31 +988,6 @@ identity and financial controls first.
 
 See the [native and multi-pool workflow](docs/NATIVE-AND-MULTI-POOL.md) and the
 [architecture and runnable fixture example](docs/SUBSCRIPTION-POOLS.md).
-This planning foundation is scheduled for 0.2.0 and is not in the v0.1.0 release.
-
-## Quota gate for launchers
-
-`node <harness>/bin/subscription-quota.mjs --gate` prints exactly `ok`, `slow` or `hold` from the cached Claude quota snapshot (no network call, always exit 0, fails open when the snapshot is missing or stale). Launchers can use it to hold off new work; the router uses the same weekly view for its brake (no raised builder effort while ahead, no `harness-senior-builder` while the brake is on). Every sample is logged to `<state>/telemetry/quota-throttle.jsonl`. See [usage controls](docs/USAGE-CONTROLS.md#shared-quota-gate).
-
-## Using the harness from Grok Bot
-
-Grok Bot agents reach the harness through [workrelay](https://github.com/blankenshipz/workrelay): start a session on `harness-router`, pass `agent` on every call, and get progress events (permission asks, auto-denies, finished, failed, stalled) on a webhook routine instead of polling. Because auto-approve is the default (see above), a session rarely waits for a human; a hard deny or the 15-minute timeout shows up as a resumable blocker and a `permission_auto_denied` event. The step-by-step workflow is in workrelay's README, section "Using from Grok Bot".
-
-## Hard-deny known limits
-
-The 0.4.0 hard-deny classifier (`hardDenyCheck`) parses the command; it is a guard against plausible accidents, not a sandbox. Known gaps, accepted for 0.4.0:
-- Programs that do their work from a script file (`python3 tool.py`, `npm run x`, a Makefile) are not inspected; only inline code (`-c`, `-e`, heredoc) is.
-- Inline code that builds a command or path at runtime from pieces (string concatenation, `base64` decoding, `chr()`), or that reads secrets without printing them obviously, can evade the literal checks.
-- Git aliases are resolved from the current repository's config only when the shell's directory is known; `include.path` files and system config written outside the command are not followed.
-- Symlinks are resolved at check time; a link swapped between the check and the run is not seen. Commands that change directory in loops or functions are judged by the union of directories, or denied when unknown.
-- Secret-variable names are recognised by name parts (`TOKEN`, `KEY`, `SECRET`, `PAT`, `PASSWORD`, `*_URL` of databases); a secret in an innocently named variable is not.
-- Remote commands are judged only for deletes of `/`, top-level directories or the remote home (`ssh host "rm -rf /srv/x"` is allowed).
-- Tools that print credentials through their own subcommands (`docker compose config`, `docker inspect`, `aws configure get`, `gcloud auth print-access-token`, `heroku config`, `pass show`, `ps eww`, `tmux show-environment`) and interpreter forms like `from os import environ as e; print(e)` are not recognised.
-- `git reset --soft HEAD~N`/`git reset HEAD~N`, `git checkout --orphan`, `git stash clear` in the project, and other forges/tools (`git lfs push --force`, `git subtree push`, `hub`, `jj`) are allowed. Trash tools (`trash`, `gio trash`), `crontab -r` and `docker system prune` are allowed.
-- `env -C` inside the project, `$PWD` after an inexact `cd`, and a pre-existing git alias defined in an `include.path` file are judged lexically.
-- `>>`, `tee -a` and other appends outside the project are allowed (they do not delete); `rsync` without `--delete` into an outside directory is allowed.
-- 0.4.11: hard-deny decisions are those of 0.4.3. The classifier changes of 0.4.6-0.4.10 (credential-directory list, decoded `$'...'`, `trap` bodies, here-string and heredoc substitution scanning, xargs/loop/`cd` tracking, awk/sed program inspection, public-material and metadata exemptions, extra secret names) were withdrawn; hardening is deferred to a separate project. The tool-level `credentialPath` check (read/grep/glob outside the project) is also back to 0.4.3 (`~/.ssh`, `~/.aws`, `~/.config`, `~/.gnupg`, `~/.docker`, `~/.kube`, protected and secret-named paths).
-- Open policy question (M7): non-path tools (websearch, question, todowrite, task, skill, MCP tools) still go through the edit path check, so a query that begins with `/` or `..` is denied as `edit_outside_project`. Since 0.4.6 their allows are logged as `full_auto_non_path_tool` (logging only; decisions unchanged).
 
 ## Remaining work and next steps
 
@@ -635,7 +1001,7 @@ The next milestones are:
 - **Add subscription adapters one at a time.** Verify supported authentication,
   model/effort discovery, quota telemetry, and no metered fallback for each provider.
   Claude already has an opt-in OAuth/financial adapter, quota monitoring and
-  candidate-based pacing/routing in the development branch. Harden that integration
+  candidate-based pacing and routing. Harden that integration
   against endpoint changes; additional providers remain candidates.
 - **Validate usage improvements in ordinary work.** Compare accepted results, cumulative
   work, effective models, compaction outcomes and actual quota deltas. Model-step
@@ -646,140 +1012,30 @@ The next milestones are:
 - **Improve distribution and remote setup.** Add signed releases, compatible
   binaries where practical, and documented OpenChamber setup and pairing.
 
-**For users:** try the released quota tools first, check compatibility, and report
-installation or workflow gaps with a sanitized reproduction. **For contributors:**
-pick a bounded milestone above and propose how to validate it. The [changelog](CHANGELOG.md)
-separates released functionality from development work; these milestones are not
-promises of a release date.
+The [changelog](CHANGELOG.md) records what each release contains. These milestones are not promises of a
+release date.
 
-## Contributing
+## Get involved
 
-Help make subscription-aware coding practical across more setups. Useful
-contributions include first-install reports, regression tests, clearer onboarding,
-provider adapter designs, and fixes for task routing or context handling.
+- **Try it.** The [quickstart](#quickstart-2-minutes) takes about two minutes and leaves your OpenCode setup alone.
+- **Star it.** If it helps, [star the project on GitHub](https://github.com/blankenshipz/opencode-usage-harness) so others can find it.
+- **Tell us how you use it.** [Open an issue](https://github.com/blankenshipz/opencode-usage-harness/issues)
+  with your use case, an installation report, or a bug with a small sanitized reproduction.
+- **Contribute.** Regression tests, clearer onboarding, provider adapters, and fixes to routing or
+  context handling are all useful. Discuss new adapters and runtime changes in an issue first.
 
-1. [Open an issue](https://github.com/blankenshipz/opencode-usage-harness/issues) with
-   the problem, expected behavior, and a small sanitized reproduction. Discuss new
-   adapters or runtime changes before building a large integration.
-2. Make a focused change with fixture-based tests. Keep credentials, account data,
-   chat histories, and runtime state out of the repository.
-3. Run the offline checks below and open a pull request explaining the behavior
-   change, validation, and remaining limitations.
-
-Read [CONTRIBUTING.md](CONTRIBUTING.md) for test and release requirements and
-[SECURITY.md](SECURITY.md) for the current safety boundaries. Automated tests should
-not consume a real subscription or incur inference charges.
-
-## Install the toolkit
-
-Requirements: macOS or Linux, Python 3.10+, Git; Node 22.12+ to run plugin tests. No npm dependencies are needed for the offline tests. Inference additionally needs a compatible guarded OpenCode build and authentication
-for each enabled provider: Codex CLI plus ChatGPT OAuth for OpenAI, or the separately
-installed reviewed Claude Code OAuth adapter for Anthropic. Claude-only profiles do
-not require Codex CLI. Installing the toolkit does not install either auth integration.
-
-Download the source for the release you intend to install from this repository's Releases page, or check out its version tag. Review it, then run from the repository directory:
+To send a change, keep it focused, add fixture-based tests, and run both offline suites:
 
 ```sh
 python3 -m unittest discover -s tests -p 'test_*.py'
 npm test
-python3 scripts/audit_public.py
-python3 install.py install --source "$PWD"
 ```
 
-Both suites run with a fresh `HARNESS_STATE_DIR` under the OS temp dir (`npm test` loads `tests/setup-isolation.mjs` with `--import`; every Python test module imports `tests/__init__.py` first). They refuse to start when an inherited `HARNESS_STATE_DIR` or `HARNESS_OPENCODE_DB` points outside the temp dir, so a shell with a live `env.sh` sourced can no longer write test records into a live state directory. Every `tests/*.test.mjs` also imports the setup first, so a single file run with bare `node --test` is isolated too.
-
-Default installation: `~/.local/share/opencode-usage-harness`. The installer prints the installed version; it never edits shell startup files or starts a service. Add its bin directory yourself if desired:
-
-```sh
-export PATH="$HOME/.local/share/opencode-usage-harness/bin:$PATH"
-harness-manage status
-codex-quota --json  # OpenAI/Codex only
-```
-
-The `codex-quota` command above is for OpenAI users; Claude-only users should skip
-it and use `subscription_quota` after enabling the Claude session integration.
-
-`codex-quota` reads the existing Codex CLI login through `codex app-server --stdio`; it does not make an inference call. It preserves the distinction between missing telemetry and exhausted quota. Use `HARNESS_CODEX_BIN` for an absolute executable path when Codex is not on PATH.
-
-For metrics, explicitly identify the compatible OpenCode database:
-
-```sh
-export HARNESS_OPENCODE_DB="/absolute/path/to/opencode.db"
-harness-metrics --days 7
-harness-metrics --days 7 --json
-```
-
-Preserve expensive check output privately with `harness-check --label tests --revision REV -- python3 -m pytest`. Each run keeps separate stdout, stderr and an exit-status receipt. Optional `harness-check --preview RECEIPT --stream stderr` returns a bounded page with exact repeated lines compacted; see [durable diagnostics](docs/TELEMETRY.md#release-gates-and-durable-diagnostics).
-
-Progress guidance separates active execution from verified outcomes. When small work expands, agents revisit the next useful result; follow-up reviews carry existing findings forward and focus on affected changes. Checkpoint reminders are injected on existing primary model requests; they are cooperative guidance, not hard timeouts, new approval gates, or timer-driven model calls.
-
-The database is opened read-only. The public repository includes no database. Historical permission-blocked minutes are unknown, and artifact freshness is not independently verified by the metrics tool. Completed checks are self-reported evidence, not proof of real-world correctness. Tokens are not subscription-dollar prices. For deduplicated completion counts and token totals across legacy logs and the new ledger, see [completion telemetry](docs/TELEMETRY.md).
-
-## Enable agent integration separately
-
-Read [COMPATIBILITY.md](docs/COMPATIBILITY.md) and [SETUP.md](docs/SETUP.md). The installer does **not** silently modify an existing OpenCode profile, choose account-specific model IDs, authenticate, buy credits, or install remote services.
-
-Since 0.4.0 the generated profile is **auto-approve for every project** (see below). Reasoned one-use large-file grants do not require a separate confirmation. Existing file permissions still apply. `configure.py --shell-policy allowlist|permissive` still selects the native shell rule set, and a raw-command guard still forces a check for redirects to secret-looking paths and for redirects the 2.0.30 shell parser drops; see [shell permissions](docs/SHELL-PERMISSIONS.md).
-
-`configure.py --full-auto-project DIR` is still accepted, but every project is full-auto now, so listing one changes nothing. Inside the project, shell, path and edit asks are allowed. There are two narrow exceptions to the secret-path deny, both unchanged: the value of docker's `--env-file` option (docker loads it into the containers), and read-only access to exactly `/opt/wncscanner-docker/.env` over `ssh garage-server` with `cat`, `less`, `grep`, `stat` or `readlink` (the operator's standing rule, which also covers `systemctl cat/status wncscanner-stack`). Writes, copies or redirects of that file, other secret files in the same command, other hosts and local reads are denied. No OpenCode "always" pattern is saved for this. See [shell permissions](docs/SHELL-PERMISSIONS.md) for the exact conditions. Read-only tools may look outside the project except at credential paths and other projects' uncommitted files, and a foreground parent is released 30 s after a child's ask so it keeps working. Browser profile data (`Cookies`, `Login Data`, Chrome profile directories), `/home/box/work/agent-profiles` and the harness install itself (except `state/check-receipts`, the harness code and OpenCode shell output) count as protected locations; source files named like secrets (`credentials.py`, `*Credentials.test.tsx`) are not treated as secrets.
-
-**Since 0.4.0 auto-approve is the default for every project, listed or not**, including pushes, deploys, `sudo` and service changes; `--full-auto-no-deploy` is a no-op. The guard never asks. It hard-denies at once, with a resumable-blocker message, only: force pushes and history rewrites; deletes outside the project or `/tmp` and raw disk writes; and reads or exfiltration of secrets (the garage-server `.env` read-only exemption stays). The denial names the rule and tells the agent to record a resumable blocker with the exact command, carry on with other work and not retry variants. Any ask that still stays pending is auto-denied, never approved, after 15 minutes (`HARNESS_ASK_TIMEOUT_MS`). Hard denies and timeouts are logged to `<state>/telemetry/permission-park.jsonl` as `ask_hard_denied` and `ask_timeout_denied`; workrelay turns those into a `permission_auto_denied` progress event when its `session_notify.permission_park_log` points at that file. The classifier has [known limits](#hard-deny-known-limits). Counting that log: `stalled` means only that an ask reached a human (it is written on the first tick, `pendingMs` 0), not that a session hung. Cut stalled/parked counts at the 0.4.1 go-live (2026-11-22 17:50 America/New_York on the live service), not at midnight. After go-live the log should hold only `ask_hard_denied` and `ask_timeout_denied` lines. Before 0.4.3 each ask was written once per loaded project (2 to 5 identical lines), so count distinct `requestID` + `outcome`; see [telemetry](docs/TELEMETRY.md#permission-park-log). See [shell permissions](docs/SHELL-PERMISSIONS.md), "0.4.0".
-
-For an explicitly authorized repository relocation, an operator can issue an expiring external-write grant to an existing worker. It is bound to the workspace, task, owner, intent revision, checks and destination. The dispatcher revalidates it on continuations and coordinates harness-managed destination ownership across workspaces; ordinary requests cannot grant themselves access by naming an absolute path. Native permissions still apply. This permits scoped destination work—it does not relocate sessions, copy files or approve publication automatically.
-
-See [external write grants](docs/EXTERNAL-WRITE-GRANTS.md) for scoped cross-workspace migration, exact bindings, and the requirement to keep native/direct destination writers idle.
-
-## Update and roll back
-
-Obtain and review the new release source in a separate checkout/directory. Run tests, then:
-
-```sh
-harness-manage update --source /absolute/path/to/new-release
-harness-manage status
-# If needed (bare install, no service config): swaps current/previous
-harness-manage rollback
-```
-
-For a live installation that serves running sessions, stage first and switch only when idle (`harness-manage` is `install.py` on your `PATH`):
-
-```sh
-harness-manage stage --source /absolute/path/to/new-release [--vendor-claude-auth DIR]
-harness-manage deploy <version-or-release-name> --dry-run --restart   # verify and print the plan; changes nothing
-harness-manage deploy <version-or-release-name> --wait 1800 --restart # switch only when no ask is pending and no session is busy
-```
-
-`deploy` backs up the profile, bridge config and gateway config, switches `current`, restarts the OpenCode service and gateway (`--restart`), warms plugins (waiting about 60 s for `/api/plugin` to answer after the restart, plus a short per-project report wait), then, after `--restart` only, runs the workrelay resume hook (`resume-interrupted --all-interrupted`, owner from the bridge config or `--resume-owner`; `--resume-command ''` disables it). A failed config regeneration or restart rolls `current` back (exit 5); a project that does not load the new plugins exits 4 and is reported without rolling back; since 0.4.7 a failed resume hook exits 6 with workrelay's exit meaning (3 scope denied, 4 service unavailable, 5 partial) and nothing is reverted. An `opencode service status` that fails or prints something unexpected makes the idle check refuse (exit 3, "idle state unknown") instead of counting as idle. Before anything else (and in `--dry-run`), when a gateway is configured, deploy checks that `<root>`, `<root>/gateway`, `<root>/gateway/issuer`, `<root>/gateway/secrets` and, when present, `<root>/gateway/managed` and the bridge state directory (`<root>/workrelay-state` or the bridge's `state_dir`) are owned by you and mode 0700, that `gateway/mcp.json` is 0600, and that no ancestor is group/other-writable: otherwise the workrelay gateway refuses to start ("private MCP configuration unavailable") or managed control is denied. A problem exits 7 and names each path with the fix (`chmod 700 <dir>`, `chmod 600 <file>`, `chmod go-w <ancestor>`); the check never changes a mode and never opens files there (0.4.4, extended in 0.4.5); 0.4.14: `install.py repair-permissions` or `deploy --fix-permissions` tightens the paths you own. 0.4.14: deploy and rollback also exit 7 when a guard file hash pinned in `workrelay-bridge.json` does not match the release (`--repin-guard` accepts a reviewed change), and the warm check exits 4 unless every project has an active `subscription.guard`; after a box restore use `scripts/recover-live.sh`. With no gateway configured the permission checks are skipped; the guard pins are still checked whenever the bridge has them. Since 0.4.5 `--restart` runs `opencode service start` and the gateway script under a clean environment (only `HOME`, `USER`, `LOGNAME`, `LANG`, `TERM`, `PATH` plus `<root>/env.sh`, cwd `<root>`), and the idle probe checks `opencode service status` first so it never starts a stopped service. 0.4.12: a failed restart restores the switch and restarts the service and gateway on the restored release (exit 5; exit 8 if it is still down); any exception or SIGTERM/SIGHUP after the switch restores links, config (including `routing-policy.json`) and the workrelay HEAD; a requested workrelay update that fails or does not reach the ref fails the deploy before any restart; each backup records the workrelay HEAD, and `rollback --workrelay-dir DIR` checks that exact HEAD out again; `gateway.pid` is signalled only after a `/proc/<pid>/cmdline` identity check; new backups are 0700/0600 and `--keep-backups N` (default 20) prunes only backups this tool marked. `scripts/deploy-live.sh` and `scripts/rollback-live.sh` run deploy/rollback from a clean environment with `--dry-run` support. 0.4.13: `rollback-live.sh` runs the `current` release's installer (the newest verified one only when current's has no `verify`) and prints which; a restore that itself fails exits 9 ("restore FAILED") and ignores further signals while it runs; a rollback without `--workrelay-dir` warns that workrelay was not rolled back. Details, exit codes and recovery: [MAINTENANCE-RECOVERY.md](docs/MAINTENANCE-RECOVERY.md#restart-safe-deploy-harness-manage-deploy).
-
-**Live rollback.** The service loads plugins and the bridge guard by resolved release path, so swapping the `current`/`previous` symlinks alone does not change what runs. The supported live rollback is to deploy the previous release:
-
-```sh
-harness-manage status                                   # shows current and previous
-harness-manage deploy <previous-release> --dry-run --restart
-harness-manage deploy <previous-release> --wait 1800 --restart
-```
-
-Since 0.4.4 `harness-manage rollback` does the same: when a bridge config, generated native config or gateway exists under `<root>`, it runs `deploy <previous>` with the options you pass (`--dry-run`, `--restart`, `--wait`, `--project`, ...), so `current`/`previous` swap, `guard_entry` and the native config are regenerated from the previous release, and with `--restart` the services restart and the warm check confirms every project loads it. Without `--restart` it prints restart guidance. Only a bare install with none of those swaps the pointers alone. Before 0.4.4, `rollback` only swapped the pointers: `status` showed the old release while the service kept running the new one. **`rollback` runs the *current* release's code** (`harness-manage` runs `current/install.py`): if `current` is older than 0.4.4, `rollback` only swaps pointers, so to go forward use `harness-manage deploy <release> --restart`, never `rollback`.
-
-To carry a built Claude OAuth adapter inside the release, add `--vendor-claude-auth DIR` to `stage`, `install` or `update` (0.4.1; see [CLAUDE-SUBSCRIPTION.md](docs/CLAUDE-SUBSCRIPTION.md#installing-the-artifact-and-generating-the-plugin-entry)). `harness-manage deploy --dry-run` runs the same release verification as a real deploy ([MAINTENANCE-RECOVERY.md](docs/MAINTENANCE-RECOVERY.md#restart-safe-deploy-harness-manage-deploy)).
-
-Updates use the new source's `VERSION`; changed content cannot replace an already-installed version. Files are staged, hashed, and activated through an atomic `current` symlink. `previous` retains a rollback target. State, OAuth credentials, project files, and active services are not updated or restarted. Source manifests detect local corruption; **they are not cryptographic publisher signatures**. Obtain releases from a trusted repository and verify release checksums.
-
-Agent profiles refer to the release from which they were generated. Updating toolkit code alone does not switch active plugin paths. At a planned idle point, back up state, regenerate/review the profile with the new release's `configure.py --replace`, and explicitly restart the compatible service. Rollback of code does not roll back profile or state: restore the corresponding profile backup too. Do not downgrade a database schema blindly.
-
-## Configuration and state
-
-| Setting | Meaning |
-|---|---|
-| `HARNESS_STATE_DIR` | Mutable state; default `~/.local/state/opencode-usage-harness` |
-| `HARNESS_OPENCODE_DB` | Required explicit compatible OpenCode SQLite database |
-| `HARNESS_CODEX_BIN` | Optional Codex CLI executable; OpenAI only |
-| `HARNESS_PYTHON` | Optional Python executable for plugin helpers |
-| `CODEX_HOME` | Optional Codex configuration directory; OpenAI only |
-
-Claude quota access resolves the selected OpenCode OAuth connection; it has no
-parallel API-key environment setting.
-
-Release code and state are separate. Never commit auth files, financial attestations, telemetry, chat histories, or state backups. See [security and limitations](SECURITY.md), [contributing](CONTRIBUTING.md), and [changelog](CHANGELOG.md).
+They use a temporary state directory and refuse to start if an inherited `HARNESS_STATE_DIR` or
+`HARNESS_OPENCODE_DB` points at a live one. Tests must never use a real subscription. In the pull
+request, describe the behavior change, how you validated it and any remaining limits. See
+[CONTRIBUTING.md](CONTRIBUTING.md) for test and release requirements and [SECURITY.md](SECURITY.md)
+before reporting anything sensitive.
 
 ## Acknowledgments
 
@@ -789,57 +1045,6 @@ Credit to Spotify for the approach of blocking broad reads of files over a 350-l
 
 Headroom inspired our recoverable tool-result compression: the V2 harness now automatically compacts eligible new JSON, search listings, and repeated test/build output before they enter model context. Conservative [diff previews](docs/DIFF-PREVIEWS.md) retain all changes while shortening unchanged context; [diagnostics](docs/COMPRESSION-DIAGNOSTICS.md) explain skipped results, and [passive cache monitoring](docs/CACHE-DRIFT.md) detects prepared-context changes without rewriting requests. Every JSON row/value remains represented; exact originals are retained privately and can be read in bounded chunks through OpenCode's normal read tool. Nested CodeMode values, source reads, errors, permissions, and existing conversation history stay intact. No extra inference or proxy is required. We independently implemented these ideas after examining Headroom's [log compressor](https://github.com/headroomlabs-ai/headroom/blob/976aa714ef3e19174dc0cb586cee7b20d064e4ef/crates/headroom-core/src/transforms/log_compressor.rs) and [compression store](https://github.com/headroomlabs-ai/headroom/blob/976aa714ef3e19174dc0cb586cee7b20d064e4ef/headroom/cache/compression_store.py). See [automatic compression and retrieval](docs/CONTEXT-COMPRESSION.md), including limits and the local snapshot security boundary. Existing [bounded check-log previews](docs/TELEMETRY.md#bounded-log-previews) remain available.
 
-
-### Complete JSON review without shell access
-
-Harness reviewers and other harness agents can use `large_file_json` when native
-line reads truncate a minified JSON file. It returns exact text in bounded,
-SHA-256-bound character pages, preserving large numbers, duplicate keys and
-escaped strings. Continue with `next` and `expectedSha256` until `complete` is
-true; a partial page is not a complete review. Native read permissions still
-apply. The helper adds no shell capability, model calls or provider-specific
-behavior. See [JSON reading](docs/STRUCTURED-JSON-READ.md) for limits and examples.
-
 ## License
 
 MIT. The OpenCode compatibility patch retains upstream attribution in `NOTICE` and `compat/LICENSE.opencode`.
-
-### Reviewing efficiency on real work
-
-Keep the default router and the native escape available while collecting ordinary
-work. Use `harness-metrics --help` to select the relevant root chats and time
-window, then compare direct-worker/native and routed tasks of similar scope.
-Track user-accepted outcomes, corrections, elapsed time and validation evidence
-alongside uncached input, cache reads and output. A reported completion is not
-user acceptance, and token shares are not subscription quota shares. Do not
-launch synthetic work just to evaluate routing. The provisional task-fit policy
-stays neutral until reviewed task evidence supports a preference.
-
-Anthropic usage-check failures now retain a sanitized reason (HTTP status, timeout,
-network failure or invalid response) and bounded retry-after seconds when available.
-Concurrent checks share the selected OAuth credential's private cache. Transient
-failures may reuse disabled-overage verification only until the original successful
-verification is 24 hours old; failures themselves never grant admission. Auth failures,
-known exhaustion and expired financial evidence
-remain blocking. This does not retry inference or switch accounts/providers. A stored expired
-OAuth token tested outside the runtime is not proof that runtime refresh is broken.
-
-Private runtime releases can be staged from public source with explicit,
-hash-checked local adapters using `scripts/stage_private_release.py`. Source,
-installed and verified-live are separate states. Configuration, policy, instructions
-and launchers must be included in the verification manifest; see
-[release procedure](docs/recovery-release.md). Historical telemetry directories
-remain retained; reports covering the migration must account for both locations.
-
-### Routine effort and measured compression
-
-The example multi-pool policy selects Sonnet 5.6 **medium** for ordinary new
-builder assignments, alongside the OpenAI medium-effort peer. High-effort roles
-remain available for concrete complexity or risk. Validate model variants against
-your own catalog. Existing worker routes and explicit overrides are preserved;
-this policy change does not downgrade an admitted worker.
-
-Compression reports distinguish deliberately protected tools from unsupported
-formats and report observed skipped characters. `savings_status=no_observed_savings`
-is a valid result: small outputs and source reads do not justify forced compression.
-Prepared character reductions are not measured subscription-credit savings.

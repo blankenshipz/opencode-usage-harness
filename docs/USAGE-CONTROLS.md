@@ -202,9 +202,10 @@ boundary. Unmarked old copies cannot be identified reliably from title alone.
 ## What remains
 
 Measure accepted outcomes and account-wide quota deltas over ordinary work before
-claiming savings. Multi-provider live adapters and quota reservations remain future
-work. Routing references are model-family-neutral, but the current live guard and
-quota adapter remain ChatGPT OAuth/Codex-only. Native API integration needs the
+claiming savings. The live guard and quota view support ChatGPT/Codex OAuth and the
+[Claude OAuth adapter](CLAUDE-SUBSCRIPTION.md), and
+[routing between them](NATIVE-AND-MULTI-POOL.md) is opt-in. Atomic quota reservations
+and adapters for other providers remain future work. Native API integration needs the
 required-plugin runtime patch; stock OpenCode is not certified by these unit tests.
 
 ## Capability validation and real denials
@@ -224,7 +225,7 @@ and continuing an existing child still requires its stored agent and parent.
 
 ## Shared quota gate
 
-`node <harness>/bin/subscription-quota.mjs --gate` prints exactly `ok`, `slow` or `hold` from the cached Claude quota snapshot (no network call) and always exits 0. `slow` = weekly usage projected over 100% at reset; `hold` = used at least 90%, or projected over 115% once at least 35% is used (0.4.12: before that, a busy first day projected from the 12-hour floor held new builders for days; it is now `slow`). A missing or stale snapshot fails open (`ok`) with a note on stderr. External launchers such as `cc` should call it before starting work. Each quota sample's projection, level and decision is logged to `state/telemetry/quota-throttle.jsonl`, at most one row per provider and minute. In the first 12 hours of a weekly window the projection uses the used percent averaged over at least 12 hours, so the gauge and the brake work right after a reset; a quota sample from before the reset is logged as the fresh window (`reason: window_expired`, rate source `fresh_window`). Those two values appear only in this telemetry: for such a snapshot the gate prints `ok`, and `--why` gives `ok (reason no_window)`, because the cache reader clears a reset that has passed.
+`node <prefix>/current/bin/subscription-quota.mjs --gate` prints exactly `ok`, `slow` or `hold` from the cached Claude quota snapshot (no network call) and always exits 0. `slow` = weekly usage projected over 100% at reset; `hold` = used at least 90%, or projected over 115% once at least 35% is used (0.4.12: before that, a busy first day projected from the 12-hour floor held new builders for days; it is now `slow`). A missing or stale snapshot fails open (`ok`) with a note on stderr. External launchers should call it before starting work. Each quota sample's projection, level and decision is logged to `<state>/telemetry/quota-throttle.jsonl`, at most one row per provider and minute. In the first 12 hours of a weekly window the projection uses the used percent averaged over at least 12 hours, so the gauge and the brake work right after a reset; a quota sample from before the reset is logged as the fresh window (`reason: window_expired`, rate source `fresh_window`). Those two values appear only in this telemetry: for such a snapshot the gate prints `ok`, and `--why` gives `ok (reason no_window)`, because the cache reader clears a reset that has passed.
 
 Add `--why` to see what the answer rests on. It prints one line on stderr, for example `quota gate: slow (used 42%, projected 108.3% at reset 2026-12-28T09:00:00.000Z, rate source trailing_burn)`; stdout and the exit code stay the same. The rate source is `provider` (reported burn rate), `week_average`, `trailing_burn` (last 3 hours, only in the first 12 hours of a window) or `fresh_window_floor` (the 12-hour floor). Without a usable weekly window, including when the snapshot predates the reset, the line gives only the reason (`no_window`).
 

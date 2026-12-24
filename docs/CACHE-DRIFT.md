@@ -8,8 +8,10 @@ cache headers, reorder tools, rewrite messages, or perform inference.
 Each session keeps a bounded in-memory baseline for instructions, ordered tool
 definitions and up to three early messages. The last message is excluded because
 it can still be growing. Append-only history is normal. Switching agent, model or
-variant, shortening history, or crossing an attempted compaction boundary resets
-the baseline with a separate reason instead of reporting unexplained drift.
+variant, shortening history, crossing an attempted compaction boundary, or an
+[observation-masking](../README.md#3-batched-observation-masking) batch resets
+the baseline with a separate reason (`route_changed`, `history_shortened`,
+`compaction_boundary`, `masking_boundary`) instead of reporting unexplained drift.
 Changes within comparable contexts identify `system`, `tools`, or
 `early_messages`. Instruction/tool changes may be legitimate configuration
 updates: **drift is not proof of a cache miss, excessive spending, or a bug**.

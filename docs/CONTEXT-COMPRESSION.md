@@ -43,18 +43,24 @@ See also [compression diagnostics](COMPRESSION-DIAGNOSTICS.md), [passive cache m
 
 - JSON whitespace removal preserves raw numbers, escaped strings and duplicate
   keys. Rectangular arrays become explicit columns + rows, retaining every row
-  and value in order. It never samples or summarizes away records.
+  and value in order. These two never drop a record. JSON with a status field can
+  instead get a `status-json` preview, which shortens long arrays and strings.
 - Plain grep/glob path lists can share a common directory prefix, retaining every
-  suffix and match. Large recognized native search output (at least 16KiB) can
-  instead receive a bounded preview: up to 24 files, 64 grep matching lines and
+  suffix and match. Recognized native search output (grep from 4 KiB, glob from
+  16 KiB) can instead receive a bounded preview: up to 24 files, 64 grep matching lines and
   three lines per file, within 12KiB of preview text. Exact omission counts and
   narrowing guidance make this explicitly incomplete; the exact original must
   be stored successfully before the preview is published. Narrow and unfamiliar
   formats retain their native output. These previews use no model inference.
 - Recognized simple test/build shell commands can collapse **exact consecutive**
   repeated lines with explicit counts and source line ranges. Distinct errors,
-  timestamps, paths and numbers are not normalized. Other shell results and the
-  outer CodeMode `execute` result are eligible only for JSON transformations.
+  timestamps, paths and numbers are not normalized.
+- A single `rg`, `grep` or `git grep` shell command can get matches grouped by file,
+  and Git summary commands (`git status`, `git log`, `git diff --stat`) a shortened
+  list with counts. Both are previews that omit entries; see
+  [structured projections](COMPRESSION-DIAGNOSTICS.md#structured-projections).
+- Other shell results and the outer CodeMode `execute` result are eligible only for
+  the JSON transformations.
 - Large plain Git diffs can omit surplus unchanged context with explicit markers, retaining every file, hunk and change. These are labeled non-applyable previews; originals remain available.
 - Only model-facing text changes. Structured `.output`, metadata/exit status,
   file/image blocks and nested CodeMode fallback text remain native. Direct
@@ -120,13 +126,40 @@ the first write after a start is the slowest. That first read happens before the
 writer lock is taken, 8 records at a time. `.pending-*` directories left by a
 crash are removed once they are over an hour old, at most 8 per write.
 
+A duplicate of a stored result reuses its record. A record that has lost its
+`metadata.json` is replaced. One with corrupt metadata is left alone, and the new
+result passes through (`snapshot_conflict`). Metadata is capped at 4 KiB; a result that
+would exceed it passes through (`metadata_over_budget`) before anything is evicted.
+
 Concurrent results in one process queue for the store, at most 32 including the one
-being written; beyond that they fall back to native output. Between processes, a
-nonblocking writer lock also falls back to native output while busy. A
-`.writer.lock` left by an unclean exit is removed automatically when its recorded
-PID is dead, or when it holds no readable PID and is more than 60 seconds old. If
-the PID has been reused by a live process, the lock stays: with the service
-stopped, remove it by hand.
+being written. A result waits at most 2 seconds; after that, or when the queue is full,
+it passes through as native output (`store_busy`). Between processes, a
+nonblocking writer lock also falls back to native output while busy.
+
+`.writer.lock` records the PID and the start identity of its owner. A lock left by an
+unclean exit is removed by a later write:
+
+- at once, when the process is dead or the PID now belongs to another process;
+- after 60 seconds, when the lock has no readable PID;
+- after 15 minutes, when the PID is alive but the lock records no start identity.
+
+Do not let 0.4.16 and 0.4.17 processes share one state directory: the older release can
+remove a newer lock after 60 seconds.
+
+## Observation masking and this store
+
+Compression shortens a new result once. [Observation masking](../README.md#3-batched-observation-masking)
+later clears old results from long sessions, and saves its own copy of each under
+`tool-output-store/masked/`. For a result that was already compressed, it **adopts** the
+original from the compression record: the record must match the text in the session exactly
+(`projected_chars`, and `projected_digest` when present), and the original must pass its
+digest check. Otherwise it saves the text it is replacing. An adopted original stays
+readable after the compression record is evicted.
+
+The masked store has its own 256 MiB limit and removes whole sessions that have been idle
+for more than 7 days. Above 75% of the limit it also removes sessions idle for at least 6 hours,
+least recently active first, until it is below 50%. The adoption counts are described in
+[compression diagnostics](COMPRESSION-DIAGNOSTICS.md#mask-adoption).
 
 ## History stability and measurement
 
@@ -151,9 +184,9 @@ remain outside this implementation.
 
 ## Compaction and the prompt cache (0.4.12)
 
-The Dec 8 cost review (b1 H3) found that native compactions write their whole input to the
-cache fresh (about 76k cache-write tokens each, 22% of all cache writes) and that the first step
-after a compaction rewrites the cache again. The harness **does not change the compaction
+In one measured installation, native compactions wrote their whole input to the
+cache fresh (about 76k cache-write tokens each, 22% of all cache writes), and the first step
+after a compaction rewrote the cache again. The harness **does not change the compaction
 request**, for these reasons:
 
 - **The runtime builds the request.** OpenCode 2.0.30 sends the summary request with the
@@ -180,5 +213,5 @@ What the harness does instead:
   `telemetry/token-saving.jsonl`: `phase: "request"` at the `compaction` hook (`estimatedTokens`,
   `messages`, `systemParts`) and `phase: "step"` for the next two completed steps of that session
   (`sequence`, `agent`, `input`, `cacheRead`, `cacheWrite`, `output`, `hitRate`,
-  `msSinceCompaction`). No message content is logged. These rows measure the cost the review
-  estimated and will show the effect of a future runtime fix.
+  `msSinceCompaction`). No message content is logged. These rows measure that cost and
+  will show the effect of a future runtime fix.

@@ -27,6 +27,21 @@ acceptance or attribute account-wide quota changes to a particular chat.
 `harness-metrics` continues reading the session database for workload-level metrics;
 it does not sum the legacy completion stream.
 
+The report is one JSON object:
+
+| Field | Meaning |
+|---|---|
+| `source`, `ledger` | The two paths that were read |
+| `rows`, `ledgerRows` | Records read from the JSONL file and from the ledger |
+| `unique`, `duplicates` | Completions after merging, and records that repeated one |
+| `malformed` | Lines and ledger rows that could not be decoded |
+| `tokens` | Token totals over the unique completions |
+
+The ledger reader works in pages of up to 1,000 rows, so a large ledger does not have
+to fit in one subprocess reply. Reads and writes have an 8-second default timeout. A
+writer waits for a locked database, but gives up 2 seconds before that timeout (or at
+half of a timeout shorter than 4 seconds), so it reports the lock instead of being killed.
+
 Telemetry is best effort: a failed write is retried once, then logged without raw
 provider or subprocess output. Later completions still record. A crash before a
 completion is persisted can leave a gap; uniqueness is not a promise of lossless
@@ -334,12 +349,13 @@ them, or raw commands, into reports.
 
 When counting it:
 
-- Cut stalled/parked counts at the 0.4.1 go-live (2026-11-22 17:50 America/New_York on the
-  live service), not at midnight. After go-live the log should be quiet except
-  `ask_hard_denied` / `ask_timeout_denied`. A stalled or parked line after that time is a
-  real ask that auto-approve did not decide and is worth investigating.
+- In [covered projects](SHELL-PERMISSIONS.md#which-projects-are-covered) the log should be quiet
+  except `ask_hard_denied` / `ask_timeout_denied`. A stalled or parked line there is a real ask
+  that auto-approve did not decide and is worth investigating.
+- If you upgraded from a release before 0.4.0, count stalled and parked lines only from the time
+  the service restarted on the new release. Earlier lines are from the old, asking profile.
 - Lines written before 0.4.3 repeat each ask once per loaded project's plugin instance (2 to 5
-  copies on the live service). Count distinct `requestID` + `outcome`. Since 0.4.3 the logger
+  copies). Count distinct `requestID` + `outcome`. Since 0.4.3 the logger
   writes each outcome once per process.
 - `ask_hard_denied` lines from the auto-permission hook carry `permissionID: null` (the hook
   runs before a permission ID exists) and are told apart by `callID`.
@@ -349,8 +365,7 @@ When counting it:
   value as `at`) and `source` (`shell_guard`, `auto_permission`, `permission_reevaluate`).
   `denyID` is the tool `callID` when there is one (so workrelay reports the deny once), else the
   permission ID, else a stable hash. Shell-guard denies in `execute.before` (force push, outside
-  delete, secret print, and the guard's other refusals) were not logged before 0.4.7 (Fable dec6
-  M3); they now appear with `source: "shell_guard"`, `action: "shell"` and `permissionID: null`.
+  delete, secret print, and the guard's other refusals) were not logged before 0.4.7; they now appear with `source: "shell_guard"`, `action: "shell"` and `permissionID: null`.
   Deny lines never carry command text. The parent session comes from a read-only session listing
   (`HARNESS_OPENCODE_DB`), cached per process; when it cannot be read the field is omitted.
   Workrelay reads this file as `session_notify.permission_park_log`.
@@ -436,8 +451,8 @@ labeled orchestration/delegation waits, not pure review. Unknown durations stay
 unknown. Loss diagnostics are service-wide; explicit 429 counts are scoped to the root. Missing endpoints, dropped records and partial coverage are surfaced;
 restarts and bounded deduplication mean this is best-effort observation, not a
 lossless profiler. New observations cannot reconstruct historical model latency.
-The append-only file has no automatic deletion policy; use an explicit retention
-or archival decision before removing private telemetry.
+The file rotates at 8 MiB and keeps one predecessor (see [File rotation](#file-rotation-0412)),
+so archive it if you need a longer history.
 
 Instructions use existing progress boundaries for a convergence checkpoint when
 small work expands or repeated repairs miss the same behavior. The agent identifies
