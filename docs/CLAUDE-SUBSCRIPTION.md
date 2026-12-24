@@ -20,13 +20,16 @@ Install the official Claude Code for the host architecture, and sign in with
 using **Import Claude Code subscription**. Never select the API-key method.
 The adapter checks the active connection is OAuth, its method ID is `claude-code`,
 and its metadata identifies the reviewed plugin. API-key credentials, custom
-provider packages, custom endpoints, and Anthropic credential environment overrides
-are rejected. The service must run with its clean managed environment.
+provider packages, custom endpoints, and the environment variables `ANTHROPIC_API_KEY`,
+`ANTHROPIC_AUTH_TOKEN` and `ANTHROPIC_BASE_URL` are rejected. The service must run with its clean managed environment.
 
 Before inference the guard queries Anthropic's native OAuth usage endpoint using
 the same selected access token. By default it requires `extra_usage.is_enabled`
-to be exactly false. Missing data, an enabled value, failed authentication, timeout or network
-failure blocks inference. Successful proof is cached briefly in memory. This is
+to be exactly false. Missing data, an enabled value or failed authentication blocks
+inference. A timeout, network failure, HTTP 429 or server failure also blocks it, unless a
+successful check less than 24 hours old already proved usage credits disabled. Successful
+proof is kept in a private on-disk cache (`$HARNESS_STATE_DIR/quota-cache`) and is fresh for
+60 seconds; see [Shared telemetry and bounded recovery](#shared-telemetry-and-bounded-recovery). This is
 an internal account endpoint, not a guaranteed public API; a schema change fails
 closed and may require an adapter update. The provider's included-usage limits
 remain the final hard stop. This admission check is separate from the advisory
@@ -68,7 +71,8 @@ accounting and does not infer a credit balance or units.
 
 Generated profiles deny edits to this policy file through their native permission
 rules. That is an application permission control, not an operating-system sandbox:
-shell access remains subject to native command approval and local host controls.
+shell commands are [auto-approved in covered projects](SHELL-PERMISSIONS.md), so protect the
+file with operating-system controls if agents must not be able to change it.
 
 ## Managed plugin artifact
 

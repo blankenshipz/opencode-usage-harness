@@ -6,7 +6,12 @@ The project is organized to support independent subscription pools. The first
 provider-neutral component is the offline planner in `src/subscription_pools.py`.
 It plans parallel assignments from explicit pool definitions and normalized
 quota snapshots. It does not authenticate, reserve capacity, launch agents, or
-change the live OpenCode profile. The supported runtime remains Codex-only.
+change the live OpenCode profile.
+
+Live use of two pools is separate from this planner. The runtime supports ChatGPT/Codex
+OAuth and the [Claude OAuth adapter](CLAUDE-SUBSCRIPTION.md), alone or together, and
+[routing between them](NATIVE-AND-MULTI-POOL.md) is opt-in. This page describes the
+planner and the contract for further adapters.
 
 Claude, Codex, and other subscriptions are potential separate pools, not assumed
 interchangeable authentication methods. Each adapter must verify that the
@@ -61,7 +66,7 @@ admission. Independent groups can contribute workers concurrently; shared groups
 consume one shared concurrency budget.
 
 The offline planner checks tier capability only; tool access, data residency, and
-task-specific provider eligibility must also be filtered by the future dispatcher.
+task-specific provider eligibility must also be filtered by whatever dispatches the plan.
 Group quota eligibility does not authenticate each pool route. A live adapter must
 validate each route separately even when several routes share quota telemetry.
 
@@ -72,7 +77,7 @@ output directly to inference without the reservation layer described below.
 ## Offline planning example
 
 Run from the checkout root. These are synthetic routes and allowance snapshots,
-not working Claude or Codex adapters. The two assignments demonstrate independent
+not the live Claude or Codex adapters. The two assignments demonstrate independent
 pools contributing one worker each; no inference is performed.
 
 ```python
@@ -124,9 +129,9 @@ An adapter must implement and validate these boundaries:
 5. Normalize usage and errors while preserving source-specific units and the
    observation timestamp. Keep raw secrets and account identifiers out of logs.
 
-The existing Codex guard and `codex-quota` are the reference runtime integration.
-Their OpenAI-specific checks must move behind a tested adapter when the runtime
-becomes multi-provider; simply widening `enabled_providers` is insufficient.
+The Codex guard with `codex-quota` and the Claude guard with its OAuth adapter are the
+reference integrations. Each provider has its own admission checks; simply widening
+`enabled_providers` for another provider is insufficient.
 
 Tool-result compression is already provider-neutral shared middleware. New
 adapters should reuse it once, preserve retrieval and permission semantics, and
@@ -135,6 +140,8 @@ Its character-count metrics must not be treated as equivalent tokens or credits
 across families. See the [model-family integration contract](CONTEXT-COMPRESSION.md#model-family-independence).
 
 ## Runtime work still required
+
+The planner and any further provider still need:
 
 - A registry of tested adapters and explicit per-pool opt-in configuration.
 - Atomic task leases in a shared local store, enforcing both pool and quota-group

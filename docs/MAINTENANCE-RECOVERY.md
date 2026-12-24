@@ -1,60 +1,49 @@
-# Completion evidence after operator maintenance
+# Deploy, rollback and maintenance recovery
 
-A worker can finish useful work after an approved maintenance pause while its
-original background-dispatch receipt remains unavailable. The receipt reader
-correctly rejects an aborted assistant, interrupted idle and later user message
-as an uninterrupted completion chain. Idle status, preserved commits and passing
-tests alone do not repair that binding. Do not rerun implementation to manufacture
-a receipt, clear the failure flag or mark the worker completed without evidence.
+This page covers a live OpenCode service. For a toolkit-only install, see
+[Update, deploy and roll back](../README.md#update-deploy-and-roll-back) in the README.
 
-Maintenance operators should preserve the exact current assignment and completion
-binding before interrupting a worker, together with interruption acknowledgements
-and stable continuation IDs. Prefer a normal same-worker harness continuation
-with a new admission binding when that is supported; do not replay an uncertain
-control or invent continuation authority.
+## Quick start
 
-For already completed work after an explicitly authorized maintenance continuation,
-a narrowly audited **administrative maintenance reassociation** is possible:
+```sh
+# 1. Stage the reviewed source. Nothing live changes.
+harness-manage stage --source <path>/new-release
 
-1. Verify the exact root, parent, child, task, work key, generation, current intent,
-   role and model. Require no admission in flight, prior completion receipt,
-   active child/descendant, pending input or current compaction.
-2. Verify the unique original prompt by marker and full hash. Follow native
-   evidence through the exact aborted assistant, interrupted idle and exact
-   maintenance continuation ID/hash, without another user prompt, compaction or
-   identity switch. Match the independent operator pause/resume receipts.
-3. Pin the resumed final assistant and successful idle IDs/sequences. Require
-   the unchanged strict completion reader to validate the maintenance prompt
-   through that final answer. Missing evidence requires investigation, not repair.
-4. Under the existing registry lock, compare the original binding and assignment
-   again. Back up state; retain the full original binding, original prompt and
-   interruption IDs, continuation ID/hash and operator evidence in a recovery
-   audit. Rebind only the completion boundary to the actual maintenance prompt.
-   The ownership admission generation can stay unchanged.
-5. Collect through the ordinary parent tool. If an operator also records
-   collection, reproduce every collection guard and store only the native
-   reader's receipt. Recheck the native boundary immediately before saving and
-   revalidate afterward. Preserve ownership, scopes, models, permissions,
-   financial settings and native messages. Never restore delivered-operation
-   ledgers during rollback.
+# 2. Check the staged files against their manifest.
+python3 <path>/new-release/install.py verify <release>
 
-This receipt proves the **maintenance continuation → final answer → successful
-idle** leg. The original bridge is administrative evidence, not an uninterrupted
-native chain. Registry locking does not make native execution and registry state
-atomic. An identical completed repair should be inspected and revalidated rather
-than blindly reapplied; changed evidence must fail closed.
+# 3. Preview. This runs the preflight, prints the plan and changes nothing.
+harness-manage deploy <release> --project <path>/<project> --restart --dry-run
 
-This is an operator procedure, not a model-callable grant writer or a new review
-waiver. The independent review remains outstanding until it actually runs.
+# 4. Deploy when idle, waiting up to 30 minutes.
+harness-manage deploy <release> --project <path>/<project> --restart --wait 1800
+
+# Go back to the previous release, through the same steps.
+harness-manage rollback --project <path>/<project> --restart --wait 1800
+```
+
+With a custom prefix, pass `--prefix <prefix>` to `install.py` before the command. When a provider
+adapter is vendored in the release, add `--vendor-claude-auth <path>/built-adapter` to `stage`.
+
+**What proves that a release is the reviewed one.** The installer has no `attest` command. It offers
+these checks instead:
+
+| Check | What it shows |
+|---|---|
+| `install.py verify <release>` | The installed files match the release manifest. It also prints the recorded `source_commit`, or `unrecorded`. |
+| Guard pin check (deploy preflight and warm check) | The guard files match the hashes pinned in `workrelay-bridge.json`. These are the pins that workrelay's own attestor checks before each managed session. A reviewed change needs `--repin-guard`. |
+| Warm check (after the switch) | Every project loaded the release and has exactly one active `subscription.guard`. |
+
+None of these is a publisher signature. Get the source from a trusted place and verify its checksums.
 
 ## Restart-safe deploy (`harness-manage deploy`)
 
 `harness-manage deploy <release>` switches to an already staged release under
 `<prefix>/releases/` only when nothing is running:
 
-```
-harness-manage deploy 0.4.0 --project /path/a --project /path/b --wait 1800 --restart
-harness-manage deploy 0.4.0 --dry-run --restart     # verify, print the plan, change nothing
+```sh
+harness-manage deploy <release> --project <path>/<project> --project <path>/<project-2> --wait 1800 --restart
+harness-manage deploy <release> --dry-run --restart     # verify, print the plan, change nothing
 ```
 
 0. Preflight, shared by `--dry-run` and a real deploy (since 0.4.1): the project
@@ -62,7 +51,8 @@ harness-manage deploy 0.4.0 --dry-run --restart     # verify, print the plan, ch
    adapter, see [CLAUDE-SUBSCRIPTION.md](CLAUDE-SUBSCRIPTION.md#installing-the-artifact-and-generating-the-plugin-entry)),
    and verification of the `current` and `previous` releases. If the dry run
    passes, the real deploy cannot fail verification later. `--skip-validate`
-   skips this step, and the dry run says so.
+   skips only this manifest verification, not the checks below, and the dry run
+   says so. A dry run does not check whether the service is idle.
    Since 0.4.4 the preflight also checks the gateway's private paths, and since
    0.4.5 it mirrors the gateway's own check. Only when the gateway is configured
    (the gateway directory exists or `--gateway-dir` is given); with no gateway
@@ -76,7 +66,7 @@ harness-manage deploy 0.4.0 --dry-run --restart     # verify, print the plan, ch
    - `<root>/gateway/managed` (the managed-control capability) and the bridge
      `state_dir` (from `workrelay-bridge.json`, default `<root>/workrelay-state`)
      must be 0700 too, when they exist. At 0755 the gateway reports "Managed
-     control unavailable or denied" (the Dec 2 restore reset them as well).
+     control unavailable or denied".
      Since 0.4.7 only an absolute `state_dir` is used (a relative one falls back
      to `<root>/workrelay-state`), and the capability file named by
      `managed_supervisor_file` in the bridge config, when present, must be a
@@ -88,7 +78,7 @@ harness-manage deploy 0.4.0 --dry-run --restart     # verify, print the plan, ch
      must be owned by root. This is the gateway's own rule, not 0700. Since
      0.4.7 `<root>` and the gateway's parent are walked as ancestors too, so a
      symlinked `<root>` not owned by root is refused, as the gateway does.
-   The Dec 2 box restore reset these to 0755 and the gateway stayed down for days.
+   Restoring a machine from a backup can reset these to 0755, and the gateway then stays down.
    A problem exits 7, names each path and prints the fix. The check only uses
    `stat`/`lstat`: it never changes a mode and never opens a file under these
    paths (the bridge `state_dir` is read from `workrelay-bridge.json` beforehand).
@@ -107,7 +97,7 @@ harness-manage deploy 0.4.0 --dry-run --restart     # verify, print the plan, ch
    never automatic, because the pins exist to detect tampering. A missing release file
    or one not owned by you is refused even with `--repin-guard`.
 
-   After 0.4.16 the preflight also runs the target release's `configure.py --check` with
+   Since 0.4.17 the preflight also runs the target release's `configure.py --check` with
    the arguments of step 4. It validates `models.json`, the installed routing policy,
    `configure-choices.json` and the persisted Claude auth plugin, and writes nothing. If it
    fails, deploy, `rollback` and `--dry-run` exit 7 with its message and nothing is
@@ -256,7 +246,7 @@ harness-manage deploy 0.4.0 --dry-run --restart     # verify, print the plan, ch
    command by hand with the same `--restart-id` (idempotent per root).
    Correction: the 0.4.1/0.4.3 hook exit 2 was not "service not up yet". Workrelay
    before 0.6.0 refused the child-list request (`GET /api/session?parentID=...`)
-   in its guarded transport as soon as one owned root existed (Fable dec6 M1);
+   in its guarded transport as soon as one owned root existed;
    workrelay 0.6.0 allows the scoped resume requests.
 
 `<root>` defaults to the parent of the prefix; commands run with `<root>/env.sh`
@@ -268,16 +258,17 @@ With `--force` and no projects the warm check verifies nothing and says so on st
 
 Exit codes: 0 deployed and loaded in every project; 1 error (bad release,
 verification); 3 busy, idle state unknown (since 0.4.7) or no projects; 4 a
-project does not load the release after the warm check (not rolled back; takes
-precedence over 6); 5 configure, workrelay update or restart failed (switch
+project does not load the release after the warm check, or the guard check failed
+(not rolled back; takes precedence over 6); 5 configure, workrelay update or restart failed (switch
 restored; after a restart failure the restored release was restarted); 6 deployed
 and loaded, but the post-restart resume hook failed or was unavailable (since
-0.4.7; nothing reverted, re-run the printed hook command); 7 gateway
-directory permissions (preflight: `<root>`, `<root>/gateway` and its private
-subdirectories, the bridge state directory or an ancestor have the wrong owner or
-mode; nothing changed, apply the printed `chmod`; since 0.4.12 also an unreadable
-bridge config or `--workrelay-dir` HEAD, and a rollback with `--workrelay-dir`
-but no recorded workrelay HEAD; after 0.4.16 also a failed `configure.py --check`);
+0.4.7; nothing reverted, re-run the printed hook command); 7 the preflight refused, and no release, link or config was changed: gateway
+permissions (`<root>`, `<root>/gateway` and its private subdirectories, the bridge
+state directory or an ancestor have the wrong owner or mode; apply the printed
+`chmod`), a guard pin mismatch without `--repin-guard`, a configured model missing
+from the running service, an unreadable bridge config or `--workrelay-dir` HEAD, a
+rollback with `--workrelay-dir` but no recorded workrelay HEAD, or (since 0.4.17) a
+failed `configure.py --check`;
 8 (0.4.12) a restart failed, the switch was
 restored, and restarting the restored release failed too: the OpenCode service
 and/or gateway are down, restart by hand (`harness-manage deploy <old> --restart`);
@@ -288,12 +279,12 @@ message also says that the service or gateway may be stopped; restart after
 putting the files back);
 128+n deploy was interrupted by signal n (switch restored).
 
-0.4.7 in short: restarts (`--restart`, and the `opencode api` calls deploy makes)
+In short: restarts (`--restart`, and the `opencode api` calls deploy makes)
 run under a clean environment (step 6); deploy exit 6 means the resume hook
-failed after a successful deploy (step 8); deploy exit 7 means gateway directory
-permissions (step 0).
+failed after a successful deploy (step 8); deploy exit 7 means that the preflight
+refused (steps 0 and 2), and the message names the cause.
 
-**Prefix lock (after 0.4.16).** `install`, `update`, `stage`, `activate`, `deploy` and
+**Prefix lock (since 0.4.17).** `install`, `update`, `stage`, `activate`, `deploy` and
 `rollback` take `<prefix>/.install.lock`. When another `harness-manage` holds it, the
 command prints that process's PID and command, waits up to 300 seconds and then exits 1
 without changing a release, link or config. `HARNESS_INSTALL_LOCK_WAIT=SECONDS` changes
@@ -326,7 +317,7 @@ restart). Exit 4 means the switch happened but not every project loads the
 previous release; nothing is reverted. Only when there is no bridge config, generated native
 config or gateway under `<root>` (a bare install) does it swap the pointers
 alone. Before 0.4.4 `rollback` only swapped the pointers, so `status` reported
-the old release while the service kept loading the new one (Fable review H3).
+the old release while the service kept loading the new one.
 
 **`rollback` behaves as the *current* release's version.** The `harness-manage`
 wrapper runs `current/install.py`, so after rolling back to a release older than
@@ -356,7 +347,7 @@ exits 7 until you pass `--repin-guard`.
 
 The running release can be the broken one: when its provider fails to load, `/api/model`
 no longer lists the tiers in `models.json`. A normal `deploy` refuses that with exit 7.
-After 0.4.14, `rollback` (and `rollback-live.sh`) only warns and continues, and
+Since 0.4.15, `rollback` (and `rollback-live.sh`) only warns and continues, and
 `recover-live.sh` passes `--allow-missing-models` to its same-release deploy. Use that
 flag by hand only to deploy a release that fixes the catalog.
 
@@ -467,3 +458,52 @@ trailers are not duplicated, and author and committer are never changed. An
 existing different hook is kept as `prepare-commit-msg.harness-chained` and run
 first. `plugins/v2/agent-attribution.mjs` sets those variables for harness shells
 (OpenCode `shell` `create.before` hook); values already in the environment win.
+
+## Completion evidence after operator maintenance
+
+A worker can finish useful work after an approved maintenance pause while its
+original background-dispatch receipt remains unavailable. The receipt reader
+correctly rejects an aborted assistant, interrupted idle and later user message
+as an uninterrupted completion chain. Idle status, preserved commits and passing
+tests alone do not repair that binding. Do not rerun implementation to manufacture
+a receipt, clear the failure flag or mark the worker completed without evidence.
+
+Maintenance operators should preserve the exact current assignment and completion
+binding before interrupting a worker, together with interruption acknowledgements
+and stable continuation IDs. Prefer a normal same-worker harness continuation
+with a new admission binding when that is supported; do not replay an uncertain
+control or invent continuation authority.
+
+For already completed work after an explicitly authorized maintenance continuation,
+a narrowly audited **administrative maintenance reassociation** is possible:
+
+1. Verify the exact root, parent, child, task, work key, generation, current intent,
+   role and model. Require no admission in flight, prior completion receipt,
+   active child/descendant, pending input or current compaction.
+2. Verify the unique original prompt by marker and full hash. Follow native
+   evidence through the exact aborted assistant, interrupted idle and exact
+   maintenance continuation ID/hash, without another user prompt, compaction or
+   identity switch. Match the independent operator pause/resume receipts.
+3. Pin the resumed final assistant and successful idle IDs/sequences. Require
+   the unchanged strict completion reader to validate the maintenance prompt
+   through that final answer. Missing evidence requires investigation, not repair.
+4. Under the existing registry lock, compare the original binding and assignment
+   again. Back up state; retain the full original binding, original prompt and
+   interruption IDs, continuation ID/hash and operator evidence in a recovery
+   audit. Rebind only the completion boundary to the actual maintenance prompt.
+   The ownership admission generation can stay unchanged.
+5. Collect through the ordinary parent tool. If an operator also records
+   collection, reproduce every collection guard and store only the native
+   reader's receipt. Recheck the native boundary immediately before saving and
+   revalidate afterward. Preserve ownership, scopes, models, permissions,
+   financial settings and native messages. Never restore delivered-operation
+   ledgers during rollback.
+
+This receipt proves the **maintenance continuation → final answer → successful
+idle** leg. The original bridge is administrative evidence, not an uninterrupted
+native chain. Registry locking does not make native execution and registry state
+atomic. An identical completed repair should be inspected and revalidated rather
+than blindly reapplied; changed evidence must fail closed.
+
+This is an operator procedure, not a model-callable grant writer or a new review
+waiver. The independent review remains outstanding until it actually runs.

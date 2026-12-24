@@ -8,7 +8,7 @@ an owner-only `0600` regular JSON file at:
 
 The file and its config-path components must not be symlinks. It contains a
 versioned list of exact, canonical bindings. This synthetic example shows every
-required field:
+required field; unknown fields are refused. Replace `/<path>/…` with real absolute paths:
 
 ```json
 {
@@ -16,7 +16,7 @@ required field:
   "grants": [{
     "version": 1,
     "grantID": "migration-grant-20261031",
-    "workspace": "/workspace/source",
+    "workspace": "/<path>/source",
     "rootID": "ses_root",
     "parentID": "ses_root",
     "childID": "ses_existing_builder",
@@ -26,12 +26,22 @@ required field:
     "checkIds": ["copy", "verify"],
     "agent": "builder",
     "operation": "implement",
-    "externalRoot": "/workspace/destination",
+    "externalRoot": "/<path>/destination",
     "expiresAt": "2026-11-01T00:00:00.000Z",
     "revoked": false
   }]
 }
 ```
+
+Create the file with owner-only access before you edit it:
+
+```sh
+install -d -m 700 "$HARNESS_STATE_DIR/config"
+[ -e "$HARNESS_STATE_DIR/config/external-write-grants.json" ] ||
+  install -m 600 /dev/null "$HARNESS_STATE_DIR/config/external-write-grants.json"
+```
+
+`operation` must be `implement`. To withdraw a grant, set `revoked` to `true`.
 
 Use the exact existing child ID and canonical absolute paths. A new child cannot
 use a grant. Dispatch supplies `externalWriteGrantID` and an explicit absolute
@@ -42,7 +52,7 @@ outside `externalRoot` stop the continuation before native dispatch.
 
 Grant records are operator evidence, not a new tool or agent-editable state.
 Generated agent policy denies editing the grant file. Native permissions still
-apply. This coordinates dispatcher admissions and does not claim syscall-level
+apply, and so does the [shell guard](SHELL-PERMISSIONS.md). This coordinates dispatcher admissions and does not claim syscall-level
 filesystem confinement or relocate native session directories.
 
 Global path leases serialize harness-managed writer admissions across workspaces.

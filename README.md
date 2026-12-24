@@ -285,8 +285,11 @@ histories or state backups.
 
 ## Permissions and hard-deny v2
 
-In harness profiles, every project is **auto-approved by default**, including ordinary pushes,
-deploys, `sudo` and service changes. The guard never prompts. It refuses these classes at once:
+In harness profiles, projects below your home directory or `/tmp` are **auto-approved by default**,
+including ordinary pushes, deploys, `sudo` and service changes. There the guard never prompts. A project
+elsewhere, such as `/srv/<project>`, must be listed with `configure.py --full-auto-project DIR`; until
+then its unfamiliar commands ask. See
+[which projects are covered](docs/SHELL-PERMISSIONS.md#which-projects-are-covered). The guard refuses these classes at once:
 
 | Refused | Examples |
 |---|---|
@@ -320,8 +323,9 @@ Other behavior to know about:
   docker loads it into the containers. A built-in operator rule also permits read-only access
   (`cat`, `less`, `grep`, `stat`, `readlink`) to one specific `.env` file of one `<project>` over
   `ssh <host>`. Copies, writes, other hosts and local reads of that file are refused.
-- **Compatibility flags.** `configure.py --full-auto-project` and `--full-auto-no-deploy` are still
-  accepted but no longer change approvals. `--shell-policy allowlist|permissive` still selects the native rule set.
+- **Configuration flags.** `configure.py --full-auto-no-deploy` is still accepted but no longer changes
+  approvals. `--shell-policy allowlist|permissive` selects the native rules, which decide only outside
+  covered projects.
 - **Log.** Refusals and timeouts are written to `<state>/telemetry/permission-park.jsonl` as
   `ask_hard_denied` and `ask_timeout_denied`; see [telemetry](docs/TELEMETRY.md#permission-park-log).
 
@@ -879,7 +883,7 @@ A batch is applied only when it frees at least `minBatchTokens`. The masked set 
 - Simple observation masking matched LLM summarization's solve rate at about 52% lower cost ([JetBrains Research, arXiv 2508.21433](https://arxiv.org/abs/2508.21433)).
 - Clearing on every turn would break the cache each time ([write-up](https://abhimanyuaryan.github.io/ai-bytes/2026-04-11-why-i-dont-like-opencode)), which is why masking works in large batches.
 
-**Telemetry:** each batch logs `observation_mask_batch` with `session`, `agent`, `results` (results masked), `charsRemoved`, `tokensRemoved` (estimated at 4 chars per token; `tokensCleared` is the same value under its 0.3.0 name), `tokensBefore` (the context size that triggered it), `tokenBasis` (`observed_usage` or `calibrated_estimate`), `estimatedTokens` (the raw chars/4 estimate) and the thresholds in effect (`triggerTokens` is the effective trigger, `configuredTriggerTokens` the configured one, `minBatchTokens`, `keepRecentTurns`). For results that were already compressed it also logs `adopted` (originals copied from the compression record), `adoptedChars` (their total length), `adoptedForeignSession` (adopted from a record of another session, for example after a fork), `adoptFallback` (the replaced text was saved instead) and `adoptFallbackReasons` (counts by `missing`, `unsafe`, `metadata`, `length`, `projection` or `digest`). `harness-token-saving-report.mjs` sums `adopted` and `adoptFallback` per day. When masking stops for a session it logs `observation_mask_stopped` once per session: `reason: "id_cap"` means the session has 5000 masked results, and `reason: "store_cap"` means the store reached 256 MiB.
+**Telemetry:** each batch logs `observation_mask_batch` with `session`, `agent`, `results` (results masked), `charsRemoved`, `tokensRemoved` (estimated at 4 chars per token; `tokensCleared` is the same value under its 0.3.0 name), `tokensBefore` (the context size that triggered it), `tokenBasis` (`observed_usage` or `calibrated_estimate`), `estimatedTokens` (the raw chars/4 estimate) and the thresholds in effect (`triggerTokens` is the effective trigger, `configuredTriggerTokens` the configured one, `minBatchTokens`, `keepRecentTurns`). For results that were already compressed it also logs `adopted` (originals copied from the compression record), `adoptedChars` (their total length), `adoptedForeignSession` (adopted from a record of another session, for example after a fork), `adoptedLegacy` (adopted from a record without `projected_digest`), `adoptFallback` (the replaced text was saved instead) and `adoptFallbackReasons` (counts by `missing`, `unsafe`, `io`, `metadata`, `length`, `projection` or `digest`). `harness-token-saving-report.mjs` sums `adopted` and `adoptFallback` per day. When masking stops for a session it logs `observation_mask_stopped` once per session: `reason: "id_cap"` means the session has 5000 masked results, and `reason: "store_cap"` means the store reached 256 MiB.
 
 **Pruning:** whole sessions are evicted, meaning the state file plus all of the session's originals, so a placeholder in a live context never loses its original. Pruning runs at startup, at most every 6 hours, and early (at most once per 10 minutes) when the store is full. It evicts:
 - sessions idle for more than 7 days (the state file mtime is refreshed while a session is in use);

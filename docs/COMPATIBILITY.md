@@ -39,6 +39,8 @@ The patch was checked against pristine files from the checksum-pinned source arc
 
 Before enabling inference in a new installation, verify that absent/failed required plugins block a model request, that only the intended subscription providers are available, and that authentication
 uses their guarded subscription OAuth paths with no API-key/base-URL override.
+Unset `OPENAI_API_KEY`, `OPENAI_BASE_URL`, `ANTHROPIC_API_KEY`, `ANTHROPIC_AUTH_TOKEN` and
+`ANTHROPIC_BASE_URL` in the service environment; the guard for each provider refuses to run with them.
 OpenAI requires matching Codex account and financial/quota verification; Claude
 requires the reviewed adapter and disabled usage credits. `configure.py` adds the
 vendored adapter to the generated `plugins` list when Anthropic is enabled (see
@@ -50,7 +52,7 @@ OpenChamber is an optional UI. Install and configure it separately against the s
 ## Known 2.0.30 permission and reload gaps
 
 - Shell parser: redirects after `&&`/`|` lose their command, and a bare `> f` has no
-  permission check. The harness shell guard covers this. See [SHELL-PERMISSIONS.md](SHELL-PERMISSIONS.md).
+  permission check. The harness shell guard inspects the raw command to cover this. See [SHELL-PERMISSIONS.md](SHELL-PERMISSIONS.md).
 - Pending asks are not re-evaluated on config reload. The harness re-checks them after
   `config.updated`/`agent.updated` and replies `once` only for requests that are now allowed.
 - Agent registry after a config write: `GET /api/agent/<name>` was observed to return 404 for about
