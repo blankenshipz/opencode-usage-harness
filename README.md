@@ -216,6 +216,11 @@ harness-manage deploy <release> --project <path>/<project> --restart --dry-run  
 harness-manage deploy <release> --project <path>/<project> --restart --wait 1800   # waits up to 30 minutes for idle
 ```
 
+`deploy` and live `rollback` do not read `HARNESS_STATE_DIR` or `HARNESS_OPENCODE_DB`. They expect `models.json`,
+`state/`, `env.sh` and `xdg/data/opencode/opencode.db` in the parent of the prefix (`~/.local/share` by default). If you
+followed [setup](docs/SETUP.md), also pass `--models <path>/models.json --state-dir ~/.local/state/opencode-usage-harness
+--opencode-db <path>/opencode.db`; see [where deploy looks](docs/MAINTENANCE-RECOVERY.md#where-deploy-looks).
+
 A deploy runs in this order:
 
 1. **Preflight.** Verifies the release manifest, the configuration, the model tiers, gateway file
@@ -918,7 +923,7 @@ The variant changes only when the current catalog lists it for that model. Compl
 - strict task-fit floors;
 - continuations.
 
-The decision is recorded in `routing.effortMap {from, to, basis, applied, reason}`. Anthropic calls effort "your primary control for token usage" ([effort docs](https://platform.claude.com/docs/en/build-with-claude/effort); [Claude blog on effort in Claude Code](https://www.claude.com/blog/claude-model-and-effort-level-in-claude-code)). On the 5.5 models, changing effort keeps the cache and changing the model does not ([Claude Code prompt caching](https://code.claude.com/docs/en/prompt-caching)).
+The decision is recorded in `routing.effortMap {from, to, basis, applied, reason}`. Anthropic calls effort "your primary control for token usage" ([effort docs](https://platform.claude.com/docs/en/build-with-claude/effort); [Claude blog on effort in Claude Code](https://www.claude.com/blog/claude-model-and-effort-level-in-claude-code)). On recent Claude models (Haiku 5.5, Sonnet 5.5, Opus 5.5 and Fable 5.1, or later), changing effort keeps the cache and changing the model does not ([Claude Code prompt caching](https://code.claude.com/docs/en/prompt-caching)).
 
 **Configure:** `effort.roles`, `effort.tiers` and `effort.complexity` (values: `minimal`, `low`, `medium`, `high`, `xhigh`, `max`). Turn it off with `HARNESS_EFFORT_MAP=off`.
 

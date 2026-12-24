@@ -55,7 +55,7 @@ Model request admission applies provider-specific checks: OpenAI OAuth/account m
 2. Edit your local tier mapping: `"STRONG": "<provider>/<new-model-id>#<variant>"`, and the same for any other tier that changes.
 3. If you use a routing policy, update its `ref` and profile `model` values and pass the file once with `configure.py --replace --routing-policy <policy.json>`.
 4. If a workrelay bridge is configured, update `model` (`providerID`, `id`, `variant`) in `<root>/workrelay-bridge.json`. Deploy does not change it and warns when it is not one of the four tier references.
-5. Run `harness-manage deploy <release> --dry-run`. With the service running, a tier missing from `/api/model` is refused with exit 7; with the service stopped the check is skipped with a warning, and `rollback` or `--allow-missing-models` turns the refusal into a warning. A provider that the current profile does not enable is absent from the catalog: run `configure.py --replace` with the new mapping and restart the service first.
+5. Run `harness-manage deploy <release> --dry-run`, with `--models`, `--state-dir` and `--opencode-db` when your files are not in the [default deploy layout](MAINTENANCE-RECOVERY.md#where-deploy-looks). With the service running, a tier missing from `/api/model` is refused with exit 7; with the service stopped the check is skipped with a warning, and `rollback` or `--allow-missing-models` turns the refusal into a warning. A provider that the current profile does not enable is absent from the catalog: run `configure.py --replace` with the new mapping and restart the service first.
 6. Deploy with `--restart`, then run one small task per changed tier.
 
 ### Preserve GitHub CLI login in isolated launchers

@@ -25,6 +25,22 @@ harness-manage rollback --project <path>/<project> --restart --wait 1800
 With a custom prefix, pass `--prefix <prefix>` to `install.py` before the command. When a provider
 adapter is vendored in the release, add `--vendor-claude-auth <path>/built-adapter` to `stage`.
 
+### Where deploy looks
+
+`deploy` and live `rollback` ignore `HARNESS_STATE_DIR` and `HARNESS_OPENCODE_DB`. By default they use a deployment
+root, `<root>`, which is the parent of the prefix (`~/.local/share` for the default prefix):
+
+| Default path | Option |
+|---|---|
+| `<prefix>/../models.json` | `--models FILE` |
+| `<prefix>/../state` | `--state-dir DIR` |
+| `<root>/xdg/data/opencode/opencode.db` | `--opencode-db FILE` |
+| `<root>/env.sh`, sourced for `opencode` commands | `--env-file FILE` |
+
+A profile made by following [SETUP.md](SETUP.md) has its state in `~/.local/state/opencode-usage-harness`, so
+pass the first three options, for `rollback` too. Without them the preflight refuses with exit 7 when it finds no
+`models.json`. The `scripts/*-live.sh` wrappers do not accept these options and need the default layout.
+
 **What proves that a release is the reviewed one.** The installer has no `attest` command. It offers
 these checks instead:
 
