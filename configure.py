@@ -93,9 +93,20 @@ ROUTER_REVIEW_GUIDANCE = ('\nWhen dispatching a review or verification, tell the
 CANCEL_GUIDANCE = ("\nTo stop a child you dispatched (e.g. after a rule change), call task_dispatch_cancel "
     "{taskId, workKey, reason}; it interrupts it and releases its locks.")
 
-NAMESPACED_ROLES = ('router','coordinator','scout','quick-builder','builder','builder-high','senior-builder','deep-debugger','deep-debugger-high','architect','reviewer','verifier','maximum','maximum-max')
+NAMESPACED_ROLES = ('router','router-high','coordinator','scout','quick-builder','builder','builder-high','senior-builder','deep-debugger','deep-debugger-high','architect','reviewer','verifier','maximum','maximum-max')
+# The root router's tier (--router-tier, persisted as router_tier). Routing a well-specified task is
+# BALANCED work, and a router's long context makes it the most expensive session on STRONG.
+# harness-router-high is the same role on STRONG, chosen per session when a task needs it.
+ROUTER_TIERS = ('BALANCED','STRONG')
+DEFAULT_ROUTER_TIER = 'BALANCED'
+ROUTER_ROLES = ('router','router-high')
+ROUTER_ESCALATION_GUIDANCE = ('\nYou run on the BALANCED tier, which suits well-specified work. Do not work through hard judgment calls yourself: '
+    'dispatch harness-architect for ambiguous requirements, consequential design or decomposition you are unsure of, and harness-deep-debugger for failures without a clear cause, then act on their result. '
+    'If orchestration itself stays unclear after that (conflicting evidence, or repeated re-planning), say so and recommend that the user continue on harness-router-high, the same role on the STRONG tier. '
+    'You cannot change your own model.')
 ROLES = {
-    'router': ('STRONG', True, True),
+    'router': (DEFAULT_ROUTER_TIER, True, True),
+    'router-high': ('STRONG', True, True),
     'coordinator': ('BALANCED', True, True),
     'scout': ('FAST', False, True),
     'quick-builder': ('FAST', False, False),
@@ -307,7 +318,9 @@ def default_state_dir():
 def check_receipts_rule(state_dir):
     return {'action':'external_directory','resource':str(Path(state_dir).expanduser().resolve()/'check-receipts')+'/*','effect':'allow'}
 
-def profile(models, package_root=ROOT, routing_policy=None, shell_policy=DEFAULT_SHELL_POLICY, claude_auth_plugin=None, tmp_scratch=False, state_dir=None):
+def profile(models, package_root=ROOT, routing_policy=None, shell_policy=DEFAULT_SHELL_POLICY, claude_auth_plugin=None, tmp_scratch=False, state_dir=None, router_tier=DEFAULT_ROUTER_TIER):
+    if router_tier not in ROUTER_TIERS:
+        raise ValueError(f'router_tier must be one of {", ".join(ROUTER_TIERS)}')
     shell_permissions = shell_rules(shell_policy)
     if not isinstance(models, dict):
         raise ValueError('models must be a tier-reference object')
@@ -331,13 +344,14 @@ def profile(models, package_root=ROOT, routing_policy=None, shell_policy=DEFAULT
     prompts = json.loads((package_root/'config/instructions.json').read_text())
     agents = {}
     for role, (tier, delegate, readonly) in ROLES.items():
+        if role == 'router': tier = router_tier
         rules = [{'action':'subagent','resource':'*','effect':'deny'},
                  {'action':'large_file_summary','resource':'*','effect':'allow' if delegate else 'deny'},
                  {'action':'large_file_allow_direct','resource':'*','effect':'deny' if readonly else 'allow'},
                  {'action':'task_dispatch','resource':'*','effect':'allow' if delegate else 'deny'},
                  {'action':'task_dispatch_cancel','resource':'*','effect':'allow' if delegate else 'deny'}]
         if delegate:
-            children = [child for child in ROLES if child != 'router' and (role == 'router' or child != 'coordinator')]
+            children = [child for child in ROLES if child not in ROUTER_ROLES and (role in ROUTER_ROLES or child != 'coordinator')]
             rules += [{'action':'subagent','resource':child_id,'effect':'allow'}
                       for child in children for child_id in (child, visible_role(child))]
         if readonly:
@@ -357,7 +371,7 @@ def profile(models, package_root=ROOT, routing_policy=None, shell_policy=DEFAULT
 
         identity_guidance = ('\nUse visible harness-* IDs for new handoffs. When continuing an existing worker, '
                              'pass its exact stored agent ID and sessionID; never rename or adopt it.')
-        definition = {'description':f'harness {role.replace("-", " ")}', 'mode':'primary' if role == 'router' else 'all',
+        definition = {'description':f'harness {role.replace("-", " ")}', 'mode':'primary' if role in ROUTER_ROLES else 'all',
             'model':models[tier], 'system':prompts['common']+'\n'+prompts['routing' if delegate else 'leaf']+identity_guidance+(INTENT_FIRST_GUIDANCE+CANCEL_GUIDANCE+ROLE_CHOICE_GUIDANCE if delegate else ''), 'permissions':rules}
         if 'builder' in role:
             definition['system'] += BUILDER_FILE_WRITE_GUIDANCE
@@ -367,6 +381,8 @@ def profile(models, package_root=ROOT, routing_policy=None, shell_policy=DEFAULT
             definition['system'] += REVIEW_VERDICT_GUIDANCE
         if delegate:
             definition['system'] += ROUTER_REVIEW_GUIDANCE
+        if role == 'router' and tier == 'BALANCED':
+            definition['system'] += ROUTER_ESCALATION_GUIDANCE
         if role == 'verifier':
             definition['system'] += '\nExecute the assigned checks and report commands, exit codes and findings. Do not implement production repairs. Create verification scripts and fixtures only in the explicitly assigned .artifacts directory; reserve that directory in writePaths before writing. Never use artifact paths or symlinks to evade a production edit denial. Shell execution can write artifacts; retain declared workspace ownership and all native approvals. This role is not a read-only sandbox.'
         agents[visible_role(role)] = definition
@@ -420,12 +436,16 @@ def compaction_tokens_arg(text):
 # allows native shell asks it inspected and found safe, and external_directory/read/edit asks inside
 # the project or its data dirs. Force pushes, history rewrites, branch deletes, deletes outside the
 # project, disk writes and secret paths still ask; deny rules are unchanged. See docs/SHELL-PERMISSIONS.md.
+# Optional flags per entry, enforced since 0.4.18: no_push_deploy refuses every push, publish and deploy;
+# no_push_main_or_deploy refuses deploys, sudo, ssh and pushes to main/master but allows feature branches.
+PUSH_FLAGS = ('no_push_deploy','no_push_main_or_deploy')
 def valid_full_auto_projects(value):
     return isinstance(value,list) and all(isinstance(entry,dict) and isinstance(entry.get('directory'),str) and os.path.isabs(entry['directory'])
         and Path(entry['directory']).resolve()!=Path('/') and isinstance(entry.get('data_dirs',[]),list)
-        and all(isinstance(d,str) and os.path.isabs(d) for d in entry.get('data_dirs',[])) for entry in value)
+        and all(isinstance(d,str) and os.path.isabs(d) for d in entry.get('data_dirs',[]))
+        and all(isinstance(entry.get(flag,False),bool) for flag in PUSH_FLAGS) for entry in value)
 
-def update_full_auto_projects(current,add=(),remove=(),no_deploy=(),allow_deploy=()):
+def update_full_auto_projects(current,add=(),remove=(),no_deploy=(),allow_deploy=(),no_push_main=()):
     projects=[dict(entry) for entry in current]
     for directory in remove:
         resolved=str(Path(directory).expanduser().resolve())
@@ -436,14 +456,15 @@ def update_full_auto_projects(current,add=(),remove=(),no_deploy=(),allow_deploy
             raise ValueError(f'--full-auto-project {directory}: not an existing project directory')
         if not any(entry['directory']==str(resolved) for entry in projects):
             projects.append({'directory':str(resolved),'data_dirs':[]})
-    # no_push_deploy (0.3.3): pushes, publishes and deploys always ask in that full-auto project.
-    for directories,value in ((no_deploy,True),(allow_deploy,False)):
+    # Removing comes first, so --full-auto-allow-deploy with a new flag replaces the old restriction.
+    for directories,flag in ((allow_deploy,None),(no_deploy,'no_push_deploy'),(no_push_main,'no_push_main_or_deploy')):
         for directory in directories:
             resolved=str(Path(directory).expanduser().resolve())
             entry=next((entry for entry in projects if entry['directory']==resolved),None)
             if entry is None: raise ValueError(f'{directory}: not a full-auto project')
-            if value: entry['no_push_deploy']=True
-            else: entry.pop('no_push_deploy',None)
+            if flag: entry[flag]=True
+            else:
+                for name in PUSH_FLAGS: entry.pop(name,None)
     return projects
 
 def load_choices(path):
@@ -453,6 +474,7 @@ def load_choices(path):
         return {}
     if not isinstance(value,dict) or value.get('shell_policy',DEFAULT_SHELL_POLICY) not in SHELL_POLICIES or not isinstance(value.get('tmp_scratch',False),bool) \
             or not valid_compaction_tokens(value.get('compaction_tokens',DEFAULT_COMPACTION_TOKENS)) \
+            or value.get('router_tier',DEFAULT_ROUTER_TIER) not in ROUTER_TIERS \
             or not valid_full_auto_projects(value.get('full_auto_projects',[])):
         raise ValueError('invalid persisted configure choices')
     return value
@@ -510,8 +532,10 @@ def main():
     p.add_argument('--compaction-tokens',type=compaction_tokens_arg,default=None,metavar='N',help=f'Absolute context tokens that mark a session high-pressure and eligible for compaction, even when a larger model window is known (effective trigger: min(N, 80%% of the window)); persisted. HARNESS_COMPACTION_TOKENS overrides it at runtime. Default: previously persisted choice, else {DEFAULT_COMPACTION_TOKENS}')
     p.add_argument('--full-auto-project',action='append',default=[],metavar='DIR',help='Enable the full-auto permission profile for this project directory (repeatable; persisted in full_auto_projects): shell, external_directory, read and edit asks inside it are allowed except force pushes, history rewrites, branch deletes, deletes outside the project, disk writes and secret paths')
     p.add_argument('--no-full-auto-project',action='append',default=[],metavar='DIR',help='Remove a directory from the persisted full-auto projects (repeatable)')
-    p.add_argument('--full-auto-no-deploy',action='append',default=[],metavar='DIR',help='No-op since 0.4.0 (auto-approve: pushes and deploys are allowed in every project). Still accepted and persisted as no_push_deploy for back-compat')
-    p.add_argument('--full-auto-allow-deploy',action='append',default=[],metavar='DIR',help='Remove no_push_deploy from a full-auto project')
+    p.add_argument('--full-auto-no-deploy',action='append',default=[],metavar='DIR',help='Refuse every git push, publish and deploy command in this full-auto project (repeatable; persisted as no_push_deploy; enforced again since 0.4.18)')
+    p.add_argument('--full-auto-no-push-main',action='append',default=[],metavar='DIR',help='Refuse deploys, sudo, ssh and pushes to main/master in this full-auto project, but allow pushes of feature branches (repeatable; persisted as no_push_main_or_deploy)')
+    p.add_argument('--full-auto-allow-deploy',action='append',default=[],metavar='DIR',help='Remove no_push_deploy and no_push_main_or_deploy from a full-auto project')
+    p.add_argument('--router-tier',choices=ROUTER_TIERS,help=f'Model tier of harness-router (persisted as router_tier). harness-router-high always uses STRONG. Default: previously persisted choice, else {DEFAULT_ROUTER_TIER}')
     a=p.parse_args(); routing=None
     if a.routing_policy:
         try: routing=load_routing_policy(a.routing_policy)
@@ -530,8 +554,9 @@ def main():
     except INPUT_ERRORS as error: p.error(f'{choices_path} is invalid ({describe_error(error)}); nothing was changed')
     shell_policy=a.shell_policy or choices.get('shell_policy') or DEFAULT_SHELL_POLICY
     tmp_scratch=a.allow_tmp_scratch if a.allow_tmp_scratch is not None else choices.get('tmp_scratch',False)
+    router_tier=a.router_tier or choices.get('router_tier',DEFAULT_ROUTER_TIER)
     compaction_tokens=a.compaction_tokens if a.compaction_tokens is not None else choices.get('compaction_tokens',DEFAULT_COMPACTION_TOKENS)
-    try: full_auto=update_full_auto_projects(choices.get('full_auto_projects',[]),a.full_auto_project,a.no_full_auto_project,a.full_auto_no_deploy,a.full_auto_allow_deploy)
+    try: full_auto=update_full_auto_projects(choices.get('full_auto_projects',[]),a.full_auto_project,a.no_full_auto_project,a.full_auto_no_deploy,a.full_auto_allow_deploy,a.full_auto_no_push_main)
     except ValueError as error: p.error(str(error))
     claude_auth=None
     if a.claude_auth_plugin is not None:
@@ -546,7 +571,7 @@ def main():
         claude_auth=find_claude_auth_plugin() or previous_claude_auth_plugin(target)
     try: models=json.loads(a.models.read_text())
     except INPUT_ERRORS as error: p.error(f'--models {a.models} is not readable JSON ({describe_error(error)}); nothing was changed')
-    try: result=profile(models,routing_policy=routing,shell_policy=shell_policy,claude_auth_plugin=claude_auth,tmp_scratch=tmp_scratch,state_dir=state_dir)
+    try: result=profile(models,routing_policy=routing,shell_policy=shell_policy,claude_auth_plugin=claude_auth,tmp_scratch=tmp_scratch,state_dir=state_dir,router_tier=router_tier)
     except ValueError as error: p.error(f'{error}; nothing was changed')
     replacing = target.exists()
     if replacing and not a.replace:
@@ -560,6 +585,7 @@ def main():
     atomic_write_text(target,json.dumps(result,indent=2)+'\n')
     new_choices={**choices,'shell_policy':shell_policy,'tmp_scratch':tmp_scratch}
     if a.compaction_tokens is not None or 'compaction_tokens' in choices: new_choices['compaction_tokens']=compaction_tokens
+    if a.router_tier is not None: new_choices['router_tier']=router_tier
     if full_auto or 'full_auto_projects' in choices: new_choices['full_auto_projects']=full_auto
     if a.claude_auth_plugin is not None: new_choices['claude_auth_plugin']=str(claude_auth)
     atomic_write_text(choices_path,json.dumps(new_choices,indent=2)+'\n')
@@ -584,7 +610,11 @@ def main():
     print(f'/tmp scratch (external_directory /tmp/*): {"allowed" if tmp_scratch else "ask"}.')
     print(f'Check receipts (external_directory {state_dir}/check-receipts/*): allowed.')
     print(f'Routing policy: {"kept (re-validated)" if preserve_policy else "installed" if routing is not None else "none"}.')
+    print(f'Router tier: {router_tier} ({models[router_tier]}); harness-router-high: STRONG ({models["STRONG"]}).')
     print(f'Full-auto projects: {", ".join(entry["directory"] for entry in full_auto) or "none"}.')
+    for entry in full_auto:
+        flags=[flag for flag in PUSH_FLAGS if entry.get(flag)]
+        if flags: print(f'Push/deploy restrictions: {entry["directory"]}: {", ".join(flags)}.')
     print(f'Compaction token threshold: {compaction_tokens} (or 80% of a smaller known window).')
     if 'anthropic' in result['enabled_providers']:
         if claude_auth is not None: print(f'Claude auth plugin: {claude_auth}.')

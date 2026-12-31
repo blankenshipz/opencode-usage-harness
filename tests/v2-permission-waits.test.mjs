@@ -51,9 +51,9 @@ test('sudo and system service changes ask under full-auto, reads do not', () => 
   assert.equal(serviceDanger(['git', 'log']), undefined);
 });
 
-test('0.4.0: no_push_deploy is a no-op; pushes and deploys are allowed', () => {
+test('0.4.18: no_push_deploy refuses pushes and deploys; without it they are allowed', () => {
   for (const command of ['git push', 'git push origin feature', 'git -C . push -u origin x', 'gh pr create --fill', 'railway up', 'vercel --prod', 'eas submit -p ios', 'docker push img', 'npm publish', 'rsync -a dist/ host:/srv/app', 'fly deploy'])
-    assert.deepEqual(check(command, P, noDeploy), [], command);
+    { assert.notDeepEqual(check(command, P, noDeploy), [], command); assert.deepEqual(check(command), [], command); }
   for (const command of ['git commit -m x', 'git fetch', 'gh pr view 1', 'railway logs', 'docker build .', 'npm test'])
     assert.deepEqual(check(command, P, noDeploy), [], command);
   assert.deepEqual(check('git push origin feature'), []);

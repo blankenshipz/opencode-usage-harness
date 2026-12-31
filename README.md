@@ -9,7 +9,7 @@ work to smaller models, keeps context small, and stops destructive shell command
 [Use cases](#use-cases) · [Architecture](#architecture) · [Documentation](#documentation) ·
 [Contributing](#get-involved)
 
-> **Status: experimental (v0.4.17).** The command-line toolkit installs on its own. The agent
+> **Status: experimental (v0.4.18).** The command-line toolkit installs on its own. The agent
 > integration needs a compatible, patched OpenCode build; see [what works today](#what-works-today).
 
 ## Why adopt opencode-usage-harness?
@@ -32,13 +32,13 @@ You need macOS or Linux, Git, Python 3.10+, and Node 22.12+ for the Node tools. 
 dependencies, and installing does not touch your OpenCode profile, shell files or services.
 
 ```sh
-git clone --branch v0.4.17 https://github.com/blankenshipz/opencode-usage-harness.git
+git clone --branch v0.4.18 https://github.com/blankenshipz/opencode-usage-harness.git
 cd opencode-usage-harness
 python3 install.py install --source "$PWD"
 
 export PATH="$HOME/.local/share/opencode-usage-harness/bin:$PATH"
 harness-manage status            # current and previous release
-harness-manage verify 0.4.17     # check the installed files against the manifest
+harness-manage verify 0.4.18     # check the installed files against the manifest
 ```
 
 Then try a tool:
@@ -294,7 +294,8 @@ histories or state backups.
 
 In harness profiles, projects strictly below your home directory (at least three path
 components) or under `/tmp` or `/workspace` are **auto-approved by default**,
-including ordinary pushes, deploys, `sudo` and service changes. There the guard never prompts. A project
+including ordinary pushes, deploys, `sudo` and service changes, unless the project
+[restricts pushes and deploys](docs/SHELL-PERMISSIONS.md#push-and-deploy-restrictions). There the guard never prompts. A project
 elsewhere, such as `/srv/<project>`, must be listed with `configure.py --full-auto-project DIR`; until
 then its unfamiliar commands ask. See
 [which projects are covered](docs/SHELL-PERMISSIONS.md#which-projects-are-covered). The guard refuses these classes at once:
@@ -331,8 +332,11 @@ Other behavior to know about:
   docker loads it into the containers. A built-in operator rule also permits read-only access
   (`cat`, `less`, `grep`, `stat`, `readlink`) to one specific `.env` file of one `<project>` over
   `ssh <host>`. Copies, writes, other hosts and local reads of that file are refused.
-- **Configuration flags.** `configure.py --full-auto-no-deploy` is still accepted but no longer changes
-  approvals. `--shell-policy allowlist|permissive` selects the native rules, which decide only outside
+- **Push and deploy flags.** `configure.py --full-auto-no-deploy DIR` refuses every push, publish and
+  deploy in a project. `--full-auto-no-push-main DIR` refuses deploys, `sudo`, `ssh` and pushes to
+  `main`/`master` but allows feature branches. Both are enforced since 0.4.18; see
+  [push and deploy restrictions](docs/SHELL-PERMISSIONS.md#push-and-deploy-restrictions).
+- **Native rules.** `--shell-policy allowlist|permissive` selects the native rules, which decide only outside
   covered projects.
 - **Log.** Refusals and timeouts are written to `<state>/telemetry/permission-park.jsonl` as
   `ask_hard_denied` and `ask_timeout_denied`; see [telemetry](docs/TELEMETRY.md#permission-park-log).
@@ -341,7 +345,7 @@ Other behavior to know about:
 
 ### Hard-deny known limits
 
-The classifier guards against plausible accidents. It is not a sandbox. In v0.4.17:
+The classifier guards against plausible accidents. It is not a sandbox. In v0.4.18:
 
 - Programs that do their work from a script file (`python3 tool.py`, `npm run x`, `make`,
   `bash deploy.sh`) are not inspected. Only inline code (`-c`, `-e`, heredocs) is.
@@ -432,7 +436,8 @@ The generated profile in [configure.py](configure.py) maps roles as follows:
 
 | Agent | Configured tier | Intended work and capabilities |
 |---|---|---|
-| `harness-router` | STRONG | Own the goal, choose workers, integrate evidence; no shell or edits (read-only `repo_identity` for cwd/branch/HEAD). |
+| `harness-router` | BALANCED (`--router-tier`) | Own the goal, choose workers, integrate evidence; no shell or edits (read-only `repo_identity` for cwd/branch/HEAD). |
+| `harness-router-high` | STRONG | The same role on the STRONG tier, for sessions whose orchestration needs it. See [router tier](#router-tier-and-escalation). |
 | `harness-coordinator` | BALANCED | Coordinate multiple sustained lanes through terminal workers; no shell or edits. |
 | `harness-scout` | FAST | Focused repository exploration and summaries; no shell, edits or delegation. |
 | `harness-quick-builder` | FAST | Mechanical fixes, small localized changes and straightforward tests. |
@@ -472,8 +477,26 @@ provenance. It never changes a running, failed, denied, cross-family-review, or
 explicitly/manual-model-overridden worker; unavailable medium variants retain the
 admitted route with an explicit reason. Customize role references explicitly when
 different efforts are appropriate. The
-public generator selects STRONG for the router; it does not dynamically demote the
-primary router. An existing private profile may have different role assignments.
+public generator selects BALANCED for the router; it never changes the model of the
+primary router at run time. An existing private profile may have different role assignments.
+
+#### Router tier and escalation
+
+A router reads every result and keeps the longest context, so on STRONG it can cost more than the
+builders it directs. Since 0.4.18 `harness-router` uses BALANCED, which suits standard,
+well-specified tasks. There are three ways to put more capacity where it is needed:
+
+| Need | What to do |
+|---|---|
+| One hard decision | Nothing. The BALANCED router is told to send ambiguous requirements and consequential design to `harness-architect`, and unclear failures to `harness-deep-debugger`. Both run on STRONG. |
+| One hard session | Select `harness-router-high` instead of `harness-router` (or pass it as `agent`). It has the same permissions and workers on the STRONG model. |
+| Every session | `configure.py --models <path>/models.json --replace --router-tier STRONG`. The choice is saved as `router_tier` in `configure-choices.json` and kept by later `--replace` runs and deploys; `--router-tier BALANCED` reverts it. |
+
+The tiers are the ones in your `models.json`; no new key is needed. Nothing escalates by itself: the
+router cannot change its own model, and recommends `harness-router-high` when orchestration stays
+unclear. Prefer to choose at the start of a session. Each model has its own prompt cache, so
+switching a long session reads its whole context again uncached. Restart the service after
+changing the tier, as for any profile change.
 
 Every admitted worker dispatch, including a continuation, passes the effective
 model reference to OpenCode so an old child does not silently retain an obsolete

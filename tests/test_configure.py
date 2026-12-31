@@ -58,13 +58,15 @@ class ConfigureTests(unittest.TestCase):
         a=profile({k:f'anthropic/{k.lower()}#medium' for k in tiers})['agents']
         self.assertEqual(a['harness-senior-builder']['model'], 'anthropic/strong#medium')
 
-    def test_router_and_deep_roles_on_strong_quick_builder_on_fast(self):
+    def test_default_role_tiers(self):
         tiers=('FAST','BALANCED','STRONG','MAXIMUM')
         p=profile({k:f'anthropic/{k.lower()}#medium' for k in tiers})
         a=p['agents']
         for role in ('coordinator','builder'):
             self.assertEqual(a[role]['model'], 'anthropic/balanced#medium', role)
         for role in ('router','harness-router'):
+            self.assertEqual(a[role]['model'], 'anthropic/balanced#medium', role)
+        for role in ('router-high','harness-router-high'):
             self.assertEqual(a[role]['model'], 'anthropic/strong#medium', role)
         for role in ('deep-debugger','verifier','reviewer','architect'):
             self.assertEqual(a[f'harness-{role}']['model'], 'anthropic/strong#medium', role)
@@ -567,6 +569,70 @@ class ConfigureTests(unittest.TestCase):
                 self.assertNotEqual(run('--replace','--full-auto-project',bad,check=False).returncode,0)
             (config/'configure-choices.json').write_text(json.dumps({'shell_policy':'permissive','full_auto_projects':[{'directory':'relative'}]}))
             self.assertIn('invalid persisted configure choices',run('--replace',check=False).stderr)
+
+    def test_push_flags_are_persisted_validated_and_removable(self):
+        tiers=('FAST','BALANCED','STRONG','MAXIMUM')
+        with tempfile.TemporaryDirectory() as tmp:
+            root=Path(tmp).resolve(); models=root/'models.json'; models.write_text(json.dumps({k:'anthropic/fixture#medium' for k in tiers}))
+            state=root/'state'; choices=state/'config/configure-choices.json'; a=root/'a'; b=root/'b'; a.mkdir(); b.mkdir()
+            run=lambda *extra: subprocess.run([sys.executable,'configure.py','--models',str(models),'--state-dir',str(state),*extra],capture_output=True,text=True)
+            saved=lambda: {Path(e['directory']).name:{k:v for k,v in e.items() if k.startswith('no_')} for e in json.loads(choices.read_text())['full_auto_projects']}
+            out=run('--full-auto-project',str(a),'--full-auto-project',str(b),'--full-auto-no-deploy',str(a),'--full-auto-no-push-main',str(b))
+            self.assertEqual(out.returncode,0,out.stderr)
+            self.assertIn(f'Push/deploy restrictions: {a}: no_push_deploy.',out.stdout)
+            self.assertIn(f'Push/deploy restrictions: {b}: no_push_main_or_deploy.',out.stdout)
+            expected={'a':{'no_push_deploy':True},'b':{'no_push_main_or_deploy':True}}
+            self.assertEqual(saved(),expected)
+            self.assertEqual(run('--replace','--full-auto-project',str(a)).returncode,0)  # kept
+            self.assertEqual(saved(),expected)
+            run('--replace','--full-auto-allow-deploy',str(a),'--full-auto-no-push-main',str(a),'--full-auto-allow-deploy',str(b))
+            self.assertEqual(saved(),{'a':{'no_push_main_or_deploy':True},'b':{}})
+            self.assertIn('not a full-auto project',run('--replace','--full-auto-no-push-main',str(root/'c')).stderr)
+            for flag in ('no_push_deploy','no_push_main_or_deploy'):
+                choices.write_text(json.dumps({'full_auto_projects':[{'directory':str(a),flag:'yes'}]}))
+                self.assertIn('invalid persisted configure choices',run('--replace').stderr)
+
+    def test_router_tier_choice_escalation_role_and_persistence(self):
+        import configure
+        models={k:f'anthropic/{k.lower()}#medium' for k in ('FAST','BALANCED','STRONG','MAXIMUM')}
+        usual,strong=(profile(models,router_tier=tier)['agents'] for tier in ('BALANCED','STRONG'))
+        self.assertEqual(profile(models)['agents'],usual)
+        self.assertEqual(usual['harness-router']['model'],'anthropic/balanced#medium')
+        self.assertEqual(strong['harness-router']['model'],'anthropic/strong#medium')
+        for agents in (usual,strong):
+            high=agents['harness-router-high']
+            self.assertEqual((high['model'],high['mode'],high.get('hidden',False)),('anthropic/strong#medium','primary',False))
+            self.assertTrue(agents['router-high']['hidden'])
+            # Same role: only the model, description and escalation advice differ.
+            self.assertEqual(high['permissions'],agents['harness-router']['permissions'])
+            self.assertIn({'action':'shell','resource':'*','effect':'deny'},high['permissions'])
+            self.assertNotIn(configure.ROUTER_ESCALATION_GUIDANCE,high['system'])
+            # A router is a root: no role may dispatch one.
+            for agent in agents.values():
+                for rule in agent['permissions']:
+                    if rule['action']=='subagent' and rule['effect']=='allow': self.assertNotIn('router',rule['resource'])
+            # Nothing else moves with the router tier.
+            self.assertEqual(agents['harness-coordinator']['model'],'anthropic/balanced#medium')
+            self.assertEqual(agents['harness-reviewer']['model'],'anthropic/strong#medium')
+        self.assertIn('harness-router-high',usual['harness-router']['system'])
+        self.assertEqual(strong['harness-router']['system'],strong['harness-router-high']['system'])
+        for bad in ('FAST','MAXIMUM','opus',None):
+            with self.assertRaises(ValueError): profile(models,router_tier=bad)
+        with tempfile.TemporaryDirectory() as tmp:
+            root=Path(tmp); path=root/'models.json'; path.write_text(json.dumps(models)); config=root/'state/config'
+            run=lambda *extra: subprocess.run([sys.executable,'configure.py','--models',str(path),'--state-dir',str(root/'state'),*extra],capture_output=True,text=True)
+            router=lambda: json.loads((config/'opencode.json').read_text())['agents']['harness-router']['model']
+            self.assertIn('Router tier: BALANCED (anthropic/balanced#medium)',run().stdout)
+            self.assertNotIn('router_tier',json.loads((config/'configure-choices.json').read_text()))
+            self.assertEqual(run('--replace','--router-tier','STRONG').returncode,0)
+            self.assertEqual(router(),'anthropic/strong#medium')
+            run('--replace')  # a deploy passes no tier: the choice stays
+            self.assertEqual(router(),'anthropic/strong#medium')
+            run('--replace','--router-tier','BALANCED')
+            self.assertEqual(router(),'anthropic/balanced#medium')
+            self.assertNotEqual(run('--replace','--router-tier','FAST').returncode,0)
+            (config/'configure-choices.json').write_text(json.dumps({'router_tier':'MAXIMUM'}))
+            self.assertIn('invalid persisted configure choices',run('--replace').stderr)
 
     def test_shell_policy_choice_is_persisted_across_replace(self):
         tiers=('FAST','BALANCED','STRONG','MAXIMUM')

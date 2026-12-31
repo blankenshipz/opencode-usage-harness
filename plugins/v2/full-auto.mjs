@@ -1,6 +1,6 @@
 // Per-project "full-auto" permission profile.
 //
-// configure.py persists `full_auto_projects` ([{directory, data_dirs}]) in
+// configure.py persists `full_auto_projects` ([{directory, data_dirs, no_push_deploy, no_push_main_or_deploy}]) in
 // <state>/config/configure-choices.json. For sessions whose location lies inside one of those
 // directories, the shell guard (shell-guard.mjs) downgrades native asks to allow:
 //   - shell: only for calls the guard inspected in execute.before (session + tool-call id) and
@@ -58,9 +58,10 @@ function normalizeProject(entry) {
   if (directory === '/') return undefined;
   const dataDirs = (Array.isArray(raw.data_dirs) ? raw.data_dirs : [])
     .filter(dir => typeof dir === 'string' && path.isAbsolute(dir)).map(dir => realish(path.resolve(dir))).filter(dir => dir !== '/');
-  // no_push_deploy (0.3.3): pushes and deploys always ask in this project (yrdsale Phase 1 rule).
-  // 0.4.0: no_push_deploy is parsed for back-compat but is a no-op (auto-approve; pushes and deploys allowed).
-  return { directory, roots: [directory, ...dataDirs] };
+  // 0.4.18: both flags are enforced (see pushDeployDanger). A hand-written value other than false,
+  // such as "true" or 1, counts as set.
+  const on = value => value !== undefined && value !== null && value !== false;
+  return { directory, roots: [directory, ...dataDirs], ...(on(raw.no_push_deploy) && { noPushDeploy: true }), ...(on(raw.no_push_main_or_deploy) && { noPushMainOrDeploy: true }) };
 }
 
 // 0.3.4 (r36): protected locations. Read tools and read-only shell must ask for them even under
@@ -70,8 +71,11 @@ function normalizeProject(entry) {
 // Exceptions that stay readable: <state>/check-receipts/** (sessions read their own test receipts),
 // the harness code <install>/harness/** (sessions run harness/releases/<v>/src/check_receipt.py)
 // and OpenCode's shell-output files <xdg data>/opencode/shell/** (a session's own command output).
+// 0.4.18: also OpenCode's managed worktrees, <xdg data>/opencode/worktree/** (checkouts that sessions
+// work in). Secret names inside them, and protected roots placed inside them, stay closed.
 export const PROTECTED_DIRS = ['/home/box/work/agent-profiles', '/home/box/work/ocharness'];
 export const READABLE_DIRS = ['/home/box/work/ocharness/state/check-receipts', '/home/box/work/ocharness/harness', '/home/box/work/ocharness/xdg/data/opencode/shell'];
+export const WORKTREE_DIRS = ['/home/box/work/ocharness/xdg/data/opencode/worktree'];
 // 0.4.0 (4.2): the `read` tool may open one OpenCode tool-output file (tool_*); no list/glob/grep there.
 export const TOOL_OUTPUT_DIR = '/home/box/work/ocharness/xdg/data/opencode/tool-output';
 export function toolOutputFileRead(action, target) {
@@ -88,17 +92,17 @@ const CHROME_ANCESTOR = /chrom|user[-_ ]?data|browser[-_ ]?profile|agent[-_ ]?pr
 // Harness roots from the environment: the state dir (and its parent install when it is named
 // `state`, as in <install>/state), OCH and CLAUDE_CONFIG_DIR, plus HARNESS_PROTECTED_DIRS (colon list).
 export function protectedRoots({ env = process.env, state = stateRoot, home = os.homedir() } = {}) {
-  const roots = new Set(PROTECTED_DIRS), readable = new Set(READABLE_DIRS);
+  const roots = new Set(PROTECTED_DIRS), readable = new Set(READABLE_DIRS), worktrees = new Set(WORKTREE_DIRS);
   const add = dir => { if (typeof dir === 'string' && path.isAbsolute(dir)) { const r = path.resolve(dir); if (r !== '/' && r !== path.resolve(home)) roots.add(r); } };
   if (state && path.isAbsolute(state)) {
     add(state); readable.add(path.join(path.resolve(state), 'check-receipts'));
-    if (path.basename(state) === 'state') add(path.dirname(path.resolve(state)));
+    if (path.basename(state) === 'state') { const install = path.dirname(path.resolve(state)); add(install); worktrees.add(path.join(install, 'xdg/data/opencode/worktree')); }
   }
   add(env.OCH); add(env.CLAUDE_CONFIG_DIR);
-  if (env.OCH && path.isAbsolute(env.OCH)) readable.add(path.join(path.resolve(env.OCH), 'harness'));
-  if (env.XDG_DATA_HOME && path.isAbsolute(env.XDG_DATA_HOME)) readable.add(path.join(path.resolve(env.XDG_DATA_HOME), 'opencode', 'shell'));
+  if (env.OCH && path.isAbsolute(env.OCH)) { readable.add(path.join(path.resolve(env.OCH), 'harness')); worktrees.add(path.join(path.resolve(env.OCH), 'xdg/data/opencode/worktree')); }
+  if (env.XDG_DATA_HOME && path.isAbsolute(env.XDG_DATA_HOME)) { readable.add(path.join(path.resolve(env.XDG_DATA_HOME), 'opencode', 'shell')); worktrees.add(path.join(path.resolve(env.XDG_DATA_HOME), 'opencode', 'worktree')); }
   for (const dir of String(env.HARNESS_PROTECTED_DIRS ?? '').split(':').filter(Boolean)) add(dir);
-  return { roots: [...roots], readable: [...readable] };
+  return { roots: [...roots], readable: [...readable], worktrees: [...worktrees] };
 }
 
 // Reason an absolute path is a protected location (undefined: not protected). Lexical, plus an
@@ -120,7 +124,8 @@ export function protectedLocation(target, { exists = fs.existsSync, roots = prot
     try { if (exists(path.join(dir, 'Local State'))) return 'browser user-data directory'; } catch {}
   }
   if (roots.readable.some(dir => contains(dir, resolved))) return undefined;
-  const root = roots.roots.find(dir => contains(dir, resolved));
+  const worktree = roots.worktrees?.find(dir => contains(dir, resolved));
+  const root = roots.roots.find(dir => contains(dir, resolved) && !(worktree && contains(dir, worktree)));
   return root ? `harness/agent-profile location ${root}` : undefined;
 }
 
@@ -146,14 +151,14 @@ function segmentProtectedReasons(segment, words, ctx, text) {
     let word = raw.replace(/^(\$\{HOME\}|\$HOME)(?=\/|$)/, '~');
     if (word === '~' || word.startsWith('~/')) word = ctx.home ? path.join(ctx.home, word.slice(2)) : '';
     if (!word || word.includes('$') || /^~/.test(word)) continue;
-    const targets = path.isAbsolute(word) ? [word] : [...(ctx.cwds ?? [])].map(cwd => path.resolve(cwd, word));
+    const targets = path.isAbsolute(word) ? [word, physicalResolve('/', word)] : [...(ctx.cwds ?? [])].flatMap(cwd => [path.resolve(cwd, word), physicalResolve(cwd, word)]);
     for (const target of targets) {
       const why = check(target) ?? check(realish(target));
       if (why) { reasons.push(`${text}: names protected path ${JSON.stringify(raw.slice(0, 120))} (${why})`); break; }
     }
   }
   if (segment.hasCommand !== false && ctx.cwds) for (const cwd of ctx.cwds) {
-    const why = check(cwd);
+    const why = check(cwd) ?? check(realish(cwd));
     if (why) { reasons.push(`${text}: runs inside protected directory ${JSON.stringify(cwd)} (${why})`); break; }
   }
   return reasons;
@@ -196,10 +201,37 @@ export function defaultFullAutoProject(directory, { home = os.homedir(), realpat
   if (!allowed) return undefined;
   return { directory: resolved, roots: [resolved], implicit: true };
 }
+// The main checkout that a linked git worktree (`.git` is a file) belongs to, or undefined.
+function mainCheckout(directory) {
+  const text = file => { try { const stat = fs.statSync(file); return stat.isFile() && stat.size < 4096 ? fs.readFileSync(file, 'utf8').trim() : undefined; } catch { return undefined; } };
+  for (let dir = directory; ; dir = path.dirname(dir)) {
+    const link = path.join(dir, '.git');
+    if (fs.existsSync(link)) {
+      const target = /^gitdir: (.+)/.exec(text(link) ?? '')?.[1];
+      const gitDir = target && path.resolve(dir, target), common = gitDir && text(path.join(gitDir, 'commondir'));
+      if (!common) return undefined;
+      const shared = realish(path.resolve(gitDir, common));
+      return path.basename(shared) === '.git' ? path.dirname(shared) : shared;
+    }
+    if (dir === path.dirname(dir)) return undefined;
+  }
+}
+// 0.4.18: the push and deploy flags follow the repository. A session in a linked worktree (OpenCode's
+// managed worktrees lie outside the project) gets the flags of the listed project it was made from,
+// and a nested project those of every listed project around it.
 export function fullAutoProjectFor(directory, projects = loadFullAutoProjects()) {
   if (typeof directory !== 'string' || !path.isAbsolute(directory)) return undefined;
   const resolved = realish(path.resolve(directory));
-  return projects.find(project => contains(project.directory, resolved) || contains(project.directory, path.resolve(directory)));
+  const holds = project => contains(project.directory, resolved) || contains(project.directory, path.resolve(directory));
+  const found = projects.find(holds);
+  const flagged = projects.filter(project => project.noPushDeploy || project.noPushMainOrDeploy);
+  if (!flagged.length) return found;
+  const main = mainCheckout(resolved);
+  const owners = flagged.filter(project => holds(project) || (main && contains(project.directory, main)));
+  const flags = { ...(owners.some(project => project.noPushDeploy) && { noPushDeploy: true }), ...(owners.some(project => project.noPushMainOrDeploy) && { noPushMainOrDeploy: true }) };
+  if (!owners.some(project => project !== found)) return found;
+  const base = found ?? defaultFullAutoProject(directory);
+  return base && { ...base, ...flags };
 }
 
 // external_directory / read / edit: relative resources are location-internal; absolute ones
@@ -470,28 +502,260 @@ export function serviceDanger(words) {
   return undefined;
 }
 
-// 0.3.3: projects with no_push_deploy (yrdsale Phase 1: never push or deploy) ask for every push,
-// publish or deploy command. Lexical: a deploy run from a script file is not seen.
-const DEPLOY_TOOLS = /^(?:.*\/)?(railway|fly|flyctl|vercel|netlify|heroku|eas|firebase|wrangler|serverless|sls|cdk|terraform|pulumi|kubectl|helm|ansible-playbook|twine|gcloud|aws|az|doctl)$/;
-const DEPLOY_SUBS = new Set(['up', 'deploy', 'redeploy', 'publish', 'release', 'submit', 'update', 'apply', 'build', 'push', 'promote', 'upload', 'install', 'upgrade', 'rollout', 'create', 'sync']);
-export function pushDeployDanger(words) {
-  for (let k = 0; k < words.length; k++) {
-    const word = words[k];
-    if (isGitWord(word) && git(words, k).sub === 'push') return 'git push (pushes are off for this project)';
-    if (/(^|\/)gh$/.test(word)) {
-      const [group, sub] = words.slice(k + 1).filter(arg => !arg.startsWith('-'));
-      if ((group === 'pr' && ['create', 'merge'].includes(sub)) || (group === 'release' && sub === 'create') || (group === 'repo' && ['sync', 'create'].includes(sub)) || (group === 'workflow' && sub === 'run'))
-        return `gh ${group} ${sub} publishes (pushes are off for this project)`;
-    }
-    if (/(^|\/)(docker|podman)$/.test(word) && words[k + 1] === 'push') return `${word} push publishes an image`;
-    if (/(^|\/)(npm|pnpm|yarn)$/.test(word) && words[k + 1] === 'publish') return `${word} publish`;
-    if (DEPLOY_TOOLS.test(word)) {
-      const sub = words.slice(k + 1).find(arg => !arg.startsWith('-'));
-      if (/(^|\/)vercel$/.test(word) || (sub && DEPLOY_SUBS.has(sub))) return `${word} ${sub ?? ''} deploys (deploys are off for this project)`.replace('  ', ' ');
-    }
-    if (/(^|\/)(scp|rsync)$/.test(word) && words.slice(k + 1).some(arg => /^[^/.~\-][^/\s]*:/.test(arg))) return `${word} to a remote host (deploys are off for this project)`;
+// ---- 0.4.18: no_push_deploy and no_push_main_or_deploy (per project, set with configure.py) ----
+// no_push_deploy: every push, publish and deploy is refused. no_push_main_or_deploy: deploys, sudo, ssh
+// and pushes that reach main/master are refused; a push of a named feature branch is allowed.
+// Judged by command name and arguments: what a script file or a git hook does is not seen, but a
+// script or target that is itself named deploy/publish is refused.
+// Words may hold UNKNOWN (text only known at run time) or PLAIN (the same, without `/` and `:`).
+export const UNKNOWN_TEXT = '\u0000', PLAIN_TEXT = '\u0001';
+const unclear = word => /[\u0000\u0001$`]/.test(word);
+const PROTECTED_BRANCH = /^(refs\/heads\/|heads\/)?(main|master)$/i;
+const PUBLISH_TARGET = /(^|:)(deploy|publish)($|[:._-])|^release$/i;
+const PUBLISH_SCRIPT = /^(deploy|publish)($|[._-])/i;
+const set = text => new Set(text.split(' '));
+const REMOTE_SPEC = /^[^/.~\-][^/\s]*:/;
+// First arguments, joined by spaces, that publish. Options are left out.
+const publishes = (verbs, values = '') => ({ verbs, values: set(values) });
+const DEPLOY_COMMANDS = {
+  railway: publishes(/^(up|deploy|redeploy|down)\b/, '-s --service -e --environment -p --project'),
+  fly: publishes(/^(deploy|launch|redeploy|machines? (run|update)|m (run|update))\b/, '-a --app -c --config -t --access-token -o --org'),
+  netlify: publishes(/^deploy\b/, '--auth --site -s --filter'),
+  heroku: publishes(/^(deploy|rollback|container:(push|release)|releases:rollback|pipelines:promote|builds:create)\b/, '-a --app -r --remote'),
+  eas: publishes(/^(submit|deploy|update($| |:(republish|rollback|roll-back-to-embedded|edit|revert-update-rollout))|channel:(edit|rollout)|workflow:run|worker:deploy)/),
+  expo: publishes(/^(publish|upload(:\w+)?)\b/),
+  firebase: publishes(/^(deploy|\S+:(deploy|distribute|clone))\b/, '-P --project --token --config'),
+  wrangler: publishes(/^((pages |versions |triggers |functions )?(deploy|publish)|rollback|versions upload|deployments create)\b/, '-c --config -e --env --cwd'),
+  serverless: publishes(/^(deploy|rollback|remove)\b/, '-s --stage -r --region -c --config'),
+  cdk: publishes(/^(deploy|destroy|import)\b/, '-a --app -c --context --profile'),
+  sst: publishes(/^(deploy|remove)\b/, '--stage --profile'), sam: publishes(/^(deploy|sync)\b/), amplify: publishes(/^(push|publish)\b/), copilot: publishes(/\bdeploy\b/),
+  terraform: publishes(/^(apply|destroy)\b/), pulumi: publishes(/^(up|update|destroy)\b/, '-C --cwd -s --stack'),
+  kubectl: publishes(/^(apply|create|replace|patch|set|scale|delete|edit|autoscale|run|rollout (restart|undo|pause|resume))\b/, '-n --namespace --context --kubeconfig --cluster -s --server --user'),
+  helm: publishes(/^(install|upgrade|rollback|uninstall|push)\b/, '-n --namespace --kube-context --kubeconfig'), argocd: publishes(/^app (sync|create|set|rollback)\b/),
+  gcloud: publishes(/\b(deploy|submit|promote|set-traffic|update-traffic|rolling-action|services update|jobs update)\b/, '--project --region --zone --account'),
+  aws: publishes(/^(deploy|cloudformation (deploy|create-stack|update-stack|execute-change-set)|lambda (update-function-code|publish-\S+|create-function|update-alias)|ecs (update-service|deploy|run-task)|elasticbeanstalk (update-environment|create-\S+)|cloudfront create-invalidation|amplify (start|create)-\S+|apprunner start-deployment|codepipeline start-pipeline-execution|codebuild start-build)\b/, '--profile --region --output --endpoint-url'),
+  az: publishes(/\b(up|deploy|deployment|config-zip|webapp create|webapp update|containerapp (create|update)|acr build)\b/, '--subscription -g --resource-group'),
+  doctl: publishes(/^apps (create|update|create-deployment)\b/, '-t --access-token --context'), render: publishes(/^(deploys create|blueprints? launch)\b/),
+  supabase: publishes(/^(functions deploy|db push|config push|secrets set)\b/), convex: publishes(/^deploy\b/), modal: publishes(/^deploy\b/), kamal: publishes(/^(deploy|redeploy|setup|rollback)\b/),
+  cap: publishes(/\bdeploy\b/), clasp: publishes(/^(deploy|push)\b/), fastlane: publishes(/\b(deploy|release|beta|pilot|deliver|supply|testflight|appstore|playstore|upload_to_\w+)\b/),
+  twine: publishes(/^upload\b/), cargo: publishes(/^publish\b/), poetry: publishes(/^publish\b/), uv: publishes(/^publish\b/), hatch: publishes(/^publish\b/), flit: publishes(/^publish\b/), gem: publishes(/^push\b/),
+  dotnet: publishes(/^nuget push\b/), vsce: publishes(/^publish\b/), ovsx: publishes(/^publish\b/), lerna: publishes(/^publish\b/), changeset: publishes(/^publish\b/), goreleaser: publishes(/^release\b/),
+  crane: publishes(/^(push|copy|cp)\b/), oras: publishes(/^(push|copy|cp)\b/), jsr: publishes(/^publish\b/), deno: publishes(/^(publish|deploy)\b/), deployctl: publishes(/^deploy\b/),
+};
+const ALWAYS_PUBLISH = /^(surge|gh-pages|semantic-release|np|release-it|ansible-playbook)$/;
+// Other names of the same tools, among them the npm packages that provide them (`npx eas-cli submit`).
+const TOOL_NAMES = { flyctl: 'fly', ntl: 'netlify', 'netlify-cli': 'netlify', 'eas-cli': 'eas', 'firebase-tools': 'firebase', '@railway/cli': 'railway', sls: 'serverless', 'aws-cdk': 'cdk', cdktf: 'cdk', tofu: 'terraform', terragrunt: 'terraform', oc: 'kubectl',
+  vc: 'vercel', now: 'vercel', '@vscode/vsce': 'vsce', '@changesets/cli': 'changeset', '@google/clasp': 'clasp', '@expo/cli': 'expo', '@sentry/wizard': 'wizard', 'docker-compose': 'docker', podman: 'docker', 'podman-compose': 'docker', nerdctl: 'docker', buildah: 'docker' };
+const toolName = word => { const bare = word.replace(/^npm:/, '').replace(/(?<=.)@[^/@]*$/, ''); const base = bare.startsWith('@') ? bare : bare.split('/').at(-1); return Object.hasOwn(TOOL_NAMES, base) ? TOOL_NAMES[base] : base; };
+/** The arguments that are no options; `values`: options that take the next word. */
+function plainArguments(args, values = new Set()) {
+  const out = [];
+  for (let i = 0; i < args.length; i++) {
+    if (args[i] === '--') { out.push(...args.slice(i + 1)); break; }
+    if (values.has(args[i])) i++;
+    else if (!args[i].startsWith('-') || args[i] === '-') out.push(args[i]);
   }
-  return undefined;
+  return out;
+}
+const PACKAGE_VALUES = set('-w --workspace --prefix -C --dir --cwd --filter -F --registry --tag --otp -p --package');
+const VERCEL_VALUES = set('-t --token -S --scope -T --team --cwd -A --local-config -Q --global-config');
+const VERCEL_OTHER = set('ls list logs log inspect whoami env dev develop build link pull login logout switch teams help init git project projects domains dns certs bisect telemetry curl integration');
+
+// What a tool other than git, gh, ssh and sudo publishes: a reason, or undefined.
+function deployDanger(name, args, depth) {
+  const again = words => (words.length && depth < 6 ? deployDanger(toolName(words[0]), words.slice(1), depth + 1) : undefined);
+  const off = what => `${what} publishes or deploys`;
+  if (PUBLISH_SCRIPT.test(name)) return off(name);
+  if (ALWAYS_PUBLISH.test(name)) return name === 'ansible-playbook' && args.some(arg => /^--(syntax-check|list-(hosts|tasks|tags))$/.test(arg)) ? undefined : off(name);
+  if (/^(npx|bunx|pnpx|uvx|corepack)$/.test(name)) return again(plainRest(args, PACKAGE_VALUES));
+  if (/^(npm|pnpm|yarn|bun)$/.test(name)) {
+    const rest = plainRest(args, PACKAGE_VALUES);
+    const [verb, ...more] = rest;
+    if (verb === undefined) return undefined;
+    if (/^(publish|unpublish|deprecate|dist-tag|stage)$/.test(verb)) return verb === 'dist-tag' && /^(ls|list)$/.test(plainArguments(more)[0] ?? '') ? undefined : off(`${name} ${verb}`);
+    if (/^(run|run-script|rum|urn)$/.test(verb)) { const target = plainArguments(more, PACKAGE_VALUES)[0]; return target && PUBLISH_TARGET.test(target) ? off(`${name} run ${target}`) : name === 'npm' ? undefined : again(plainRest(more, PACKAGE_VALUES)); }
+    if (/^(exec|x|dlx)$/.test(verb)) return again(plainRest(more, PACKAGE_VALUES));
+    if (name === 'yarn' && /^(npm|workspace)$/.test(verb)) return deployDanger(name, verb === 'npm' ? more : more.slice(1), depth + 1);
+    if (name === 'npm') return undefined;
+    return PUBLISH_TARGET.test(verb) ? off(`${name} ${verb}`) : again(rest);
+  }
+  if (/^(poetry|uv|pipenv|bundle|railway|doppler|op|mise|hatch|pdm)$/.test(name) && /^(run|exec|x)$/.test(args[0] ?? '')) return again(plainRest(args.slice(1), set('-s --service -e --environment -p --project -c --config --with --env-file')));
+  if (/^(make|gmake|just|task|rake|invoke|inv|ant|turbo|nx|gradle|gradlew|mvn|mvnw|grunt|gulp|doit|nox|tox|mise)$/.test(name)) {
+    const target = plainArguments(args, set('-f -C --file --directory -I -j')).find(word => PUBLISH_TARGET.test(word) || /^:?([\w-]+:)*(publish\w*|appDistributionUpload\w*)$/.test(word));
+    return target ? off(`${name} ${target}`) : undefined;
+  }
+  if (/^(sh|bash|zsh|dash|ksh|ash|source|\.|node|tsx|ts-node|python[0-9.]*|ruby|perl|php)$/.test(name)) {
+    if (/^python/.test(name) && args[0] === '-m') return again(args.slice(1));
+    if (args.some(arg => (/^(node|tsx|ts-node|python|ruby|perl|php)/.test(name) ? /^-[a-zA-Z]*[cepr]$|^--(eval|print)/ : /^-[a-zA-Z]*c[a-zA-Z]*$/).test(arg) && !(arg === '-r' && /^(node|tsx|ts-node)$/.test(name)))) return undefined; // the program text is judged by itself
+    const script = plainArguments(args, set('-r --require --import --loader -o -O'))[0];
+    return script && PUBLISH_SCRIPT.test(script.split('/').at(-1)) ? off(script) : undefined;
+  }
+  if (name === 'docker') {
+    const words = plainArguments(args, set('-H --host -c --context --config -l --log-level -f --file -p --project-name --profile'));
+    const line = words.slice(0, 3).join(' ');
+    if (/^((image|manifest|compose|artifact|plugin|model) )?push\b/.test(line) || /^(stack (deploy|up)|service (create|update|scale|rollback))\b/.test(line)) return off(`docker ${line}`);
+    if (/^(buildx |builder |image |compose )?(build|bake|b)\b/.test(line) && args.some((arg, i) => /^--push(=true)?$/.test(arg) || /(^|[=,])(type=registry|push=true)/.test(arg) && /^(-o|--output)/.test(arg + (args[i - 1] ?? '')) || /(^|,)(type=registry|push=true)/.test(arg) && /^(-o|--output)$/.test(args[i - 1] ?? ''))) return off(`docker ${line} to a registry`);
+    return undefined;
+  }
+  if (name === 'skopeo') return /^(copy|sync)$/.test(plainArguments(args)[0] ?? '') && /^docker:/.test(plainArguments(args).at(-1)) ? off('skopeo') : undefined;
+  if (name === 'vercel') {
+    const [verb] = plainArguments(args, VERCEL_VALUES);
+    if (verb === undefined ? args.some(arg => /^(-h|--help|-v|--version)$/.test(arg)) : VERCEL_OTHER.has(verb)) return undefined;
+    return off(`vercel ${verb ?? ''}`.trim());
+  }
+  if (name === 'eas' && plainArguments(args)[0]?.startsWith('build') && args.some(arg => /^(--auto-submit|-[a-zA-Z]*s$)/.test(arg))) return off('eas build --auto-submit');
+  if (name === 'aws' && /^s3 (sync|cp|mv)\b/.test(plainArguments(args, DEPLOY_COMMANDS.aws.values).join(' '))) return args.filter(arg => !arg.startsWith('-')).slice(3).some(arg => /^s3:/.test(arg)) ? off('aws s3 upload') : undefined;
+  if (name === 'goreleaser' && args.includes('--snapshot')) return undefined;
+  const spec = Object.hasOwn(DEPLOY_COMMANDS, name) ? DEPLOY_COMMANDS[name] : undefined;
+  if (!spec) return undefined;
+  const words = plainArguments(args, spec.values), line = words.slice(0, 4).join(' ');
+  if (spec.verbs.test(line)) return off(`${name} ${line}`);
+  return words[0] !== undefined && unclear(words[0]) ? { unsure: `the ${name} subcommand is only known at run time` } : undefined;
+}
+// From the first word that is no option on, with everything after it.
+function plainRest(args, values) {
+  for (let i = 0; i < args.length; i++) {
+    if (args[i] === '--') return args.slice(i + 1);
+    if (values.has(args[i])) i++;
+    else if (!args[i].startsWith('-')) return args.slice(i);
+  }
+  return [];
+}
+
+// What decides where a push without a destination goes: the current branch and the push settings, or
+// undefined when git cannot say.
+function pushSetup(cwd) {
+  if (!cwd) return undefined;
+  const run = args => {
+    try { return execFileSync('git', args, { cwd, encoding: 'utf8', timeout: 2000, stdio: ['ignore', 'pipe', 'ignore'] }).trim(); } catch (error) { if (error.status === 1) return ''; throw error; }
+  };
+  try {
+    const branch = run(['symbolic-ref', '-q', 'HEAD']).replace(/^refs\/heads\//, '');
+    const settings = run(['config', '--get-regexp', '^(push\\.default|remote\\..*\\.(push|mirror)|branch\\..*\\.merge)$']).split('\n').filter(Boolean).map(line => { const at = line.indexOf(' '); return at < 0 ? [line, ''] : [line.slice(0, at), line.slice(at + 1)]; });
+    return { branch, settings };
+  } catch { return undefined; }
+}
+const PUSH_VALUES = ['--push-option', '--receive-pack', '--exec', '--repo'];
+const NAME_IT = 'name the feature branch: git push -u origin <feature-branch>';
+/** Why `git push <rest>` reaches main or master: a reason, { unsure } when that cannot be told, or undefined. */
+function pushMainDanger(rest, { cwd, command = '', subtree = false, plumbing = false }) {
+  const plain = [];
+  let unsure;
+  for (let i = 0; i < rest.length; i++) {
+    const arg = rest[i];
+    if (arg === '--') { plain.push(...rest.slice(i + 1)); break; }
+    if (!arg.startsWith('-') || arg === '-') { plain.push(arg); continue; }
+    const [name] = arg.split('=');
+    // Git accepts every unambiguous start of a long option.
+    if (/^--(al|all|mi\w*|b|br\w*)$/.test(name) && ['--all', '--mirror', '--branches'].some(full => full.startsWith(name))) return `git push ${arg} pushes main or master too`;
+    if (unclear(name)) unsure = 'git push has an option that is only known at run time';
+    if (!arg.includes('=') && (arg === '-o' || (name.length > 4 && PUSH_VALUES.some(full => full.startsWith(name))) || (subtree && /^(-P|--prefix)$/.test(name)))) i++;
+  }
+  const refspecs = plain.slice(1).flatMap((ref, i, all) => (all[i - 1] === 'tag' ? [`refs/tags/${ref}`] : ref === 'tag' && i + 1 < all.length ? [] : [ref]));
+  if (plumbing && !refspecs.length) return 'git send-pack without a ref pushes every matching branch';
+  // Settings changed in the command itself are not on disk yet.
+  const settingsMoved = /remote\.[^\s=]*\.(push|mirror)|push\.default|branch\.[^\s=]*\.merge|include(if)?\.|GIT_CONFIG/i.test(command);
+  const setup = pushSetup(cwd);
+  const value = key => setup?.settings.findLast(([name]) => name.toLowerCase() === key)?.[1];
+  const mapped = ref => {
+    // A source without a destination goes through remote.<name>.push and, for push.default=upstream, branch.<name>.merge.
+    if (settingsMoved) { unsure ??= `git push after a change of the push settings; ${NAME_IT.replace('<feature-branch>', '<feature-branch>:<feature-branch>')}`; return undefined; }
+    if (setup?.settings.some(([name, text]) => /^remote\..*\.push$/i.test(name) && (PROTECTED_BRANCH.test(text.replace(/^\+/, '').split(':').at(-1)) || /\*|^\+?:$/.test(text)))) return 'the remote.*.push setting sends pushes to main or master';
+    if (setup?.settings.some(([name, text]) => /^remote\..*\.mirror$/i.test(name) && !/^(false|no|off|0)$/i.test(text))) return 'the remote.*.mirror setting pushes every branch';
+    if (/^(upstream|tracking)$/i.test(value('push.default') ?? '') && setup.settings.some(([name, text]) => name.toLowerCase() === `branch.${ref.replace(/^refs\/heads\//, '')}.merge`.toLowerCase() && PROTECTED_BRANCH.test(text))) return `branch ${ref} is set up to push to main or master`;
+    return undefined;
+  };
+  const current = what => {
+    const moved = /\bgit\b[^;&|\n]*\b(checkout|switch|symbolic-ref|worktree|branch|init|clone|bisect|rebase)\b|\bGIT_[A-Z_]+=/.test(command);
+    if (!setup?.branch || moved) { unsure ??= `${what} pushes the current branch, which could not be determined; ${NAME_IT}`; return undefined; }
+    if (PROTECTED_BRANCH.test(setup.branch)) return `${what} pushes the current branch ${setup.branch}`;
+    return mapped(setup.branch);
+  };
+  let found;
+  if (!refspecs.length) {
+    if (/^matching$/i.test(value('push.default') ?? '')) return 'push.default=matching pushes main or master too';
+    found = current('git push without a branch');
+  }
+  for (const spec of refspecs) {
+    const ref = spec.replace(/^\+/, '');
+    const at = ref.lastIndexOf(':');
+    const target = at < 0 ? ref : ref.slice(at + 1);
+    if (/\*/.test(ref)) found ??= `git push ${JSON.stringify(spec)} matches every branch`;
+    else if (ref === ':' || (at >= 0 && !target)) found ??= `git push ${JSON.stringify(spec)} pushes matching branches`;
+    else if (PROTECTED_BRANCH.test(target)) found ??= `git push ${JSON.stringify(spec)} targets ${target}`;
+    else if (unclear(target)) { if (!/^(?!(refs\/)?heads\/)[^:\u0000$`]*\/[^:\u0000$`]*$/.test(target)) unsure ??= `the branch to push is only known at run time; ${NAME_IT}`; }
+    else if (at < 0 && /^(HEAD|@)$/.test(ref)) found ??= current(`git push ${ref}`);
+    else if (/^(HEAD|@)$/.test(target)) unsure ??= `git push ${JSON.stringify(spec)} has no branch as its destination; ${NAME_IT}`;
+    else if (at < 0) found ??= mapped(ref);
+  }
+  return found ?? (unsure ? { unsure } : undefined);
+}
+
+const GH_API_PUBLISH = /\/(pulls\/[^/]+\/merge|merges|merge-upstream|git\/refs(\/.*)?|contents\/.*|dispatches|releases(\/.*)?|deployments(\/.*)?|pages\/(builds|deployments))$/;
+function ghDanger(args, { main }) {
+  const [group, sub] = plainArguments(args, set('-R --repo --hostname'));
+  if (group === 'pr' ? sub === 'merge' || (sub === 'create' && !main) : /^(release (create|upload|edit)|repo (sync|create)|workflow run)$/.test(`${group} ${sub}`)) return `gh ${group} ${sub} publishes`;
+  if (group !== 'api') return undefined;
+  const at = args.findIndex(arg => /^(-X|--method)$/.test(arg));
+  const method = at >= 0 ? args[at + 1] : args.map(arg => /^(?:-X|--method=)(.+)$/.exec(arg)?.[1]).find(Boolean);
+  const fields = args.some(arg => /^(-[fF]|--(raw-)?field|--input)/.test(arg));
+  if (/^get$/i.test(method ?? (fields ? 'POST' : 'GET'))) return undefined;
+  const route = args.map(arg => arg.replace(/^https:\/\/api\.github\.com/i, '').split('?')[0]).find(arg => /^\/?repos\//.test(arg));
+  if (route && GH_API_PUBLISH.test(route)) return `gh api changes ${JSON.stringify(route)}`;
+  return args.some(arg => /\b(mergePullRequest|enablePullRequestAutoMerge|mergeBranch|createCommitOnBranch|updateRefs?|createRef|createDeployment)\b/.test(arg)) ? 'a GitHub API call merges, pushes or deploys' : undefined;
+}
+
+/**
+ * Why `words` (one command, its name first) is refused by the project's push and deploy flags:
+ * { reason, certain }, or undefined. certain: false when the target could not be determined.
+ * command: the whole shell command; cwd: undefined when it is not known or on another host.
+ */
+export function pushDeployDanger(words, project = { noPushDeploy: true }, { cwd, command } = {}) {
+  const { noPushDeploy, noPushMainOrDeploy } = project ?? {};
+  if ((!noPushDeploy && !noPushMainOrDeploy) || !words.length) return undefined;
+  const flag = noPushDeploy ? 'no_push_deploy' : 'no_push_main_or_deploy';
+  const refuse = (why, by = flag) => !why ? undefined : typeof why === 'string' ? { reason: `${why.replace(/[\u0000\u0001]/g, '…')} (this project has ${by})`, certain: true } : { reason: `${why.unsure} (this project has ${by})`, certain: false };
+  const name = toolName(words[0]), args = words.slice(1);
+  if (noPushMainOrDeploy) {
+    const by = 'no_push_main_or_deploy';
+    if (/^(sudo|doas|su|pkexec|run0)$/.test(name)) return refuse(`${name} runs commands as another user`, by);
+    // Without a host (GIT_SSH_COMMAND="ssh -i key") nothing is contacted.
+    if ((name === 'ssh' || name === 'autossh') && sshInvocation(args).host !== undefined) return refuse(`${name} opens a remote session`, by);
+    if (/^(mosh|sftp|ssh-copy-id)$/.test(name) && args.length) return refuse(`${name} opens a remote session`, by);
+    if (/^(scp|rsync)$/.test(name) && args.some(arg => REMOTE_SPEC.test(arg))) return refuse(`${name} connects to a remote host`, by);
+    if ((name === 'gcloud' && /^compute (ssh|scp)\b/.test(plainArguments(args).join(' '))) || (/^(fly|railway|heroku|render)$/.test(name) && /^(ssh|ps:exec)$/.test(plainArguments(args)[0] ?? ''))) return refuse(`${name} opens a remote session`, by);
+  }
+  if (/^(scp|rsync|sftp)$/.test(name)) {
+    if (name === 'sftp') return args.length ? refuse('sftp to a remote host deploys') : undefined;
+    const target = plainArguments(args, set('-e --rsh -i -F -P -l -o -J -S --exclude --include --exclude-from --include-from --files-from --port --chmod --chown')).at(-1) ?? '';
+    return REMOTE_SPEC.test(target) ? refuse(`${name} to a remote host deploys`) : /^[\u0000\u0001$`]/.test(target) ? refuse({ unsure: `the target of ${name} is only known at run time` }) : undefined;
+  }
+  if (name === 'git') {
+    const parsed = parseGitInvocation(args);
+    const { sub } = parsed;
+    const rest = sub === 'subtree' ? parsed.rest.slice(parsed.rest.indexOf('push') + 1) : parsed.rest;
+    const pushes = /^(push|send-pack|http-push)$/.test(sub ?? '') || (sub === 'subtree' && parsed.rest.includes('push'));
+    if (!pushes && !(sub === 'lfs' && parsed.rest[0] === 'push')) return undefined;
+    if (noPushDeploy) return refuse(`git ${/^(subtree|lfs)$/.test(sub) ? `${sub} push` : sub}`);
+    if (sub === 'lfs') return undefined;
+    if (sub === 'http-push') return refuse('git http-push updates remote branches');
+    const elsewhere = parsed.chdirs.reduce((dir, next) => (dir && typeof next === 'string' && !unclear(next) && !next.startsWith('~') ? path.resolve(dir, next) : undefined), cwd);
+    const direct = args.slice(0, args.indexOf(sub)).some(arg => /^--(git-dir|work-tree|bare)/.test(arg));
+    return refuse(pushMainDanger(rest, { cwd: direct ? undefined : elsewhere, command, subtree: sub === 'subtree', plumbing: sub === 'send-pack' }));
+  }
+  if (name === 'gh') return refuse(ghDanger(args, { main: !noPushDeploy }));
+  return refuse(deployDanger(name, args, 0));
+}
+
+// The commands of one lexically split segment (legacy engine): the command itself and what simple wrappers run.
+function* segmentCommands(words) {
+  for (let i = 0; i < words.length; i++) {
+    const word = words[i];
+    if (/^[A-Za-z_][A-Za-z0-9_]*=/.test(word) || /^(\{|\(|!|do|then|else|elif|if|while|until|coproc)$/.test(word)) continue;
+    yield words.slice(i);
+    if (!/^(?:.*\/)?(sudo|doas|env|timeout|nice|nohup|command|exec|time|xargs|setsid|stdbuf|builtin|watch|parallel)$/.test(word)) return;
+    while (/^-|^\d+(\.\d+)?[smhd]?$/.test(words[i + 1] ?? '')) i += /^-[ugnPILos]$/.test(words[i + 1]) && !/^(git|gh|npm|npx)$/.test(words[i + 2] ?? '') ? 2 : 1;
+  }
 }
 
 // 0.3.3: literal shell variables. `B=/abs/dir; ... > $B/x` and `for L in a b; do ... $L ...` are
@@ -1155,7 +1419,8 @@ export const hardDenyEngine = (env = process.env) => env.HARNESS_HARD_DENY_ENGIN
 // from v2 also opaque (outcome ASK: not provably safe, not a violation) and guard_error.
 export function hardDenyCheck(command, cwd, project, opts = {}) {
   if (hardDenyEngine() === 'legacy') return legacyHardDenyCheck(command, cwd, project, opts);
-  return hardDenyCheckV2(command, cwd, project, { gitAlias, remoteRead: garageRemoteRead, remoteSecrets: [GARAGE_ENV_FILE], ...opts })?.entries ?? [];
+  const publish = project?.noPushDeploy || project?.noPushMainOrDeploy ? (words, at) => pushDeployDanger(words, project, { command, ...at }) : undefined;
+  return hardDenyCheckV2(command, cwd, project, { gitAlias, publish, remoteRead: garageRemoteRead, remoteSecrets: [GARAGE_ENV_FILE], ...opts })?.entries ?? [];
 }
 export function legacyHardDenyCheck(command, cwd, project, opts = {}) {
   const hard = [];
@@ -1193,6 +1458,14 @@ export function fullAutoShellCheck(command, cwd, project, { home = process.env.H
     const history = gitHistoryDanger(words, { amendOk: amendOk && depth === 0 && !remote });
     if (history) { const r = `${text}: ${history}`; reasons.push(r); if (hard && !resetHeadOnly(words)) H('history', r); }
     if (hard) for (const [rule, why] of hardExtras(segment, segments, n, ctx, vars)) reasons.push(H(rule, `${text}: ${why}`));
+    // 0.4.18: the project's push and deploy flags. With paths:false a doubt was already settled for the whole command.
+    if (project?.noPushDeploy || project?.noPushMainOrDeploy) {
+      const literal = words.map(word => { const values = /\$/.test(word) ? expandVariables(word, vars) : undefined; return values?.length === 1 ? values[0] : word; });
+      for (const part of segmentCommands(literal)) {
+        const why = pushDeployDanger(part, project, { command, cwd: ctx.cwds?.size === 1 && !remote ? [...ctx.cwds][0] : undefined });
+        if (why && (why.certain || paths)) reasons.push(H(why.certain ? 'publish' : 'opaque', `${text}: ${why.reason}`));
+      }
+    }
     const disk = words.find(word => (DISK_COMMANDS.test(word) && !(hard && word === 'dd')) || BLOCK_DEVICE.test(word) || (/^of=\/dev\//.test(word) && !/^of=\/dev\/(null|stdout|stderr|fd\/\d+)$/.test(word)));
     if (disk) reasons.push(H('delete', `${text}: ${disk} writes disks or devices`));
     const garageOk = !remote && depth === 0 && garageSshSegment(command, segments, n);
@@ -1245,6 +1518,7 @@ export const HARD_DENY_RULES = {
   history: 'force push / history rewrite',
   delete: 'delete outside the project roots or /tmp',
   secret: 'secret read or exfiltration (incl. protected harness/browser-profile paths)',
+  publish: 'push or deploy that the project forbids (no_push_deploy / no_push_main_or_deploy)',
   guard_error: 'internal guard failure (nothing is allowed unchecked)',
 };
 export function hardDenyReasons(reasons) {
@@ -1252,6 +1526,7 @@ export function hardDenyReasons(reasons) {
   for (const reason of reasons ?? []) {
     if (typeof reason !== 'string') continue;
     if (/truncating redirect/.test(reason)) continue;
+    if (/\(this project has no_push_\w+\)$/.test(reason)) { out.push({ rule: 'publish', reason }); continue; }
     if (/git push --force|git push \+|rewrites or deletes remote refs|git rebase rewrites|filter-branch|filter-repo|force-with-lease|--mirror/.test(reason)) { out.push({ rule: 'history', reason }); continue; }
     if (/commit --amend/.test(reason)) { out.push({ rule: 'history', reason }); continue; }
     if (/writes disks or devices|redirect writes device/.test(reason)) { out.push({ rule: 'delete', reason }); continue; }

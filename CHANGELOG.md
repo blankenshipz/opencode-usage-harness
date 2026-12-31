@@ -1,5 +1,29 @@
 # Changelog
 
+## 0.4.18 - 2026-12-30
+
+### Behavior changes to check before upgrading
+
+- **`no_push_deploy` is enforced again.** From 0.4.0 to 0.4.17 the flag was saved but ignored. A project that still has it now refuses every push, publish and deploy. Remove it with `configure.py --replace --full-auto-allow-deploy DIR` if that is not wanted.
+- **`harness-router` moves from STRONG to BALANCED** with the next `configure.py --replace`, which a deploy runs. `--router-tier STRONG` keeps the previous model.
+
+### Shell permissions
+
+- **`no_push_deploy`** (`--full-auto-no-deploy DIR`): `git push` in any form, `gh pr create|merge`, releases, package and image publishing, and deploy commands are denied under the new rule `publish`, also when chained, wrapped, aliased or run through `sh -c`.
+- **`no_push_main_or_deploy`** (`--full-auto-no-push-main DIR`), new: refuses deploys, `sudo`, `ssh` and pushes that reach `main` or `master`, and allows pushes of feature branches. A push without a branch is judged by the current branch and the push settings; when these cannot be determined it does not run, and the agent is asked to name the branch.
+- **Flags follow the repository.** A session in a linked git worktree has the flags of the listed project it was created from. `--full-auto-allow-deploy` removes both flags.
+- **Managed worktrees.** OpenCode's worktrees in `<xdg data>/opencode/worktree/` are no longer blocked as part of the protected install, so `git status`, tests and builds work there. The rest of the install stays closed, also through `..` and symlinks.
+- **Legacy engine.** Protected paths are also resolved the way the kernel does it (`link/../x`). Both flags work on this engine too.
+
+### Tests
+
+- The public source audit passes again: a test fixture used a private LAN address.
+
+### Router tier
+
+- **`--router-tier BALANCED|STRONG`**, saved as `router_tier`. The default is BALANCED: routers on STRONG cost more than the builders they directed.
+- **`harness-router-high`**, new: the same role on STRONG, selected per session. A BALANCED router is told to send hard judgment calls to STRONG roles and to recommend this agent when orchestration itself stays unclear.
+
 ## 0.4.17 - 2026-12-23
 
 ### Token savings

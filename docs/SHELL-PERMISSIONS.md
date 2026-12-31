@@ -1,6 +1,6 @@
 # Shell permissions
 
-This page describes what the harness allows, refuses and asks about in v0.4.17. A short
+This page describes what the harness allows, refuses and asks about in v0.4.18. A short
 [history](#history) is at the end.
 
 Two layers decide:
@@ -53,7 +53,7 @@ interpreter code, and then judges each target. The code is in `plugins/v2/hard-d
 | Outcome | Rule | What the agent sees |
 |---|---|---|
 | Allow | none | The command runs. |
-| Deny | `history`, `delete`, `secret`, `guard_error` | An immediate error that names the rule and says to record a resumable blocker with the exact command, continue other work and not retry variants. |
+| Deny | `history`, `delete`, `secret`, `publish`, `guard_error` | An immediate error that names the rule and says to record a resumable blocker with the exact command, continue other work and not retry variants. |
 | Rewrite | `opaque` | The command does not run. The guard could not verify it, and the agent is asked to reissue it as plain commands with literal paths. No blocker is needed. |
 
 The engine has 250 ms per command. A command it cannot finish judging is not allowed.
@@ -65,8 +65,9 @@ The engine has 250 ms per command. A command it cannot finish judging is not all
 | `secret` | `cat .env`, `cat .en*`, `cat ~/.ssh/id_rsa`, `cat ~/.netrc`, `printenv`, bare `env`, `echo $GH_TOKEN`, `gh auth token`, `curl -d @.env …`, `tar czf /tmp/a.tgz .` when the directory holds secret files, naming a [protected location](#protected-locations) | `cat .env.example`, `cp .env.example .env`, `cat ~/.ssh/id_rsa.pub`, `cat ~/.ssh/config`, `ls ~/.ssh`, `printenv HOME`, `cat credentials.py` |
 | `opaque` | `rm -rf "$DIR"` or `cat "$FILE"` with an unknown value, `cat $(ls)`, `xargs rm < list.txt`, `curl … \| bash`, `eval "$CMD"` | The same command with literal paths, or with a variable assigned a literal value in the same command |
 
-Pushes without force, deploys, publishing, `sudo`, `kill` and service changes are allowed. So are
-`git add` and `git commit` on `main`.
+Pushes without force, deploys, publishing, `sudo`, `kill` and service changes are allowed, unless the
+project has one of the [flags below](#push-and-deploy-restrictions). `git add` and `git commit` on
+`main` are always allowed.
 
 **Scratch space** is `/tmp`, `/var/tmp`, `/dev/shm`, and `$TMPDIR` unless that is `/` or contains
 your home directory.
@@ -89,6 +90,45 @@ constants in the code, not settings, so other installations are not affected.
 `HARNESS_HARD_DENY_ENGINE=legacy` in the service environment selects the older 0.4.3 classifier. Any
 other value, or none, selects v2. Expected decisions for more than 1,300 commands are recorded in
 [`tests/fixtures/hard-deny-corpus.txt`](../tests/fixtures/hard-deny-corpus.txt).
+
+### Push and deploy restrictions
+
+Two flags on an entry of `full_auto_projects` restrict one project. A refused command is denied at
+once under the rule `publish`, whatever wrapper, chain, `sh -c`, git alias or variable it is in.
+
+| Command | `no_push_deploy` | `no_push_main_or_deploy` |
+|---|---|---|
+| `git push` of a named feature branch, `gh pr create` | Refused | Allowed |
+| Push that reaches `main` or `master`: `git push origin main`, `HEAD:main`, `--all`, `--mirror`, `:`, a wildcard refspec, or `git push` while on that branch | Refused | Refused |
+| `gh pr merge`, `gh release create`, `gh workflow run`, `gh api` calls that merge, push or deploy | Refused | Refused |
+| Deploys and publishing: `railway up`, `wrangler deploy`, `vercel`, `eas submit`, `eas update`, `eas build --auto-submit`, `fly deploy`, `npm publish`, `docker push`, `terraform apply`, `kubectl apply` and similar, `npm run deploy`, `make deploy`, a script named `deploy*` or `publish*`, `scp`/`rsync`/`sftp` to a host | Refused | Refused |
+| `sudo`, `doas`, `su`, `ssh`, `mosh`, `scp`/`rsync` from a host | Allowed | Refused |
+
+```sh
+configure.py --models <path>/models.json --replace --full-auto-project /srv/<project> \
+  --full-auto-no-deploy /srv/<project>       # no_push_deploy: true
+configure.py --models <path>/models.json --replace --full-auto-project /srv/<project> \
+  --full-auto-no-push-main /srv/<project>    # no_push_main_or_deploy: true
+```
+
+`--full-auto-allow-deploy DIR` removes both flags. With both set, each refuses what it refuses alone.
+The entry in `configure-choices.json` then looks like this; an edit takes effect without a restart:
+
+```json
+{"directory": "/srv/<project>", "data_dirs": [], "no_push_main_or_deploy": true}
+```
+
+- **Pushes without a branch.** With `no_push_main_or_deploy`, `git push` and `git push origin HEAD` are
+  judged by the current branch and the settings `push.default`, `remote.*.push`, `remote.*.mirror` and
+  `branch.*.merge`. If the branch cannot be determined, for example after `git switch` in the same
+  command, the push does not run and the agent is asked to name it:
+  `git push -u origin <feature-branch>`.
+- **Worktrees.** A session in a linked git worktree has the flags of the listed project that the
+  worktree belongs to, also when it lies elsewhere. A separate clone does not.
+- **Limits.** Commands are judged by name and arguments. What a script with another name, a git hook, CI
+  after an allowed push, or a tool that is not a shell command does is not seen. The flags belong to
+  the session's project; a session in another project is not restricted. Use branch protection
+  on the server as well.
 
 ### Secret paths
 
@@ -119,6 +159,12 @@ Shell commands and read tools may not name these, even to read:
 
 Still readable: `<state>/check-receipts/`, the installed harness code in `$OCH/harness/` and
 OpenCode's saved shell output in `$XDG_DATA_HOME/opencode/shell/`.
+
+**Managed worktrees.** Commands may also run in, and name paths in, the worktrees that OpenCode creates in
+`$XDG_DATA_HOME/opencode/worktree/` and `<install>/xdg/data/opencode/worktree/`. Everything else there
+stays closed, including `auth.json` and `opencode.db` next to that directory. Paths are resolved
+first, so `..` or a symlink that leads out of a worktree is refused. Secret files inside a worktree, such
+as its `.env`, are refused as in any project.
 
 Choose a state directory that is not named `state` directly below a directory you work in, because
 its parent would be protected too.
@@ -246,7 +292,8 @@ For readers of older logs and profiles; the sections above describe the current 
 |---|---|
 | Before 0.4.0 | Only projects listed with `--full-auto-project` were auto-approved, and dangerous commands asked a person. |
 | 0.3.2–0.3.4 | Added the operator exemption, protected locations, and exceptions for source files and scan reports with secret-like names. |
-| 0.4.0 | Auto-approval became the default for unlisted projects. Dangerous classes are refused instead of asked. Pushes and deploys are allowed: `--full-auto-no-deploy` and `--full-auto-allow-deploy` are still accepted but no longer affect decisions. |
+| 0.4.0 | Auto-approval became the default for unlisted projects. Dangerous classes are refused instead of asked. Pushes and deploys are allowed. From here to 0.4.17 `--full-auto-no-deploy` was accepted and saved but had no effect. |
 | 0.4.3 | Last change to the regex-and-word classifier now called `legacy`. Before it, one ask could write several identical lines to the park log; count distinct `requestID` and `outcome` in older logs. |
 | 0.4.11 | Withdrew the classifier additions of 0.4.6–0.4.10 and returned to the 0.4.3 behavior. |
 | 0.4.17 | Hard-deny v2, a new parser and classifier, became the default. |
+| 0.4.18 | `no_push_deploy` is enforced again, now as a refusal. Added `no_push_main_or_deploy`. Managed worktrees are no longer protected locations. |

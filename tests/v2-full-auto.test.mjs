@@ -160,7 +160,7 @@ test('full-auto exempts only the value of docker --env-file from the secret-path
 
 // 0.3.2 standing rule: read-only access to /opt/wncscanner-docker/.env and the wncscanner-stack
 // service, over ssh to garage-server only.
-const GARAGE_EXAMPLE = `ssh -o BatchMode=yes -o ConnectTimeout=30 garage-server 'systemctl cat wncscanner-stack.service; echo ---; cat /opt/wncscanner-docker/.env; readlink /opt/wncscanner-docker/current; ip -4 -o addr | cut -d" " -f2,7; curl -s http://192.168.68.73:80/health; echo; docker ps --format "{{.Names}} {{.Status}}"'`;
+const GARAGE_EXAMPLE = `ssh -o BatchMode=yes -o ConnectTimeout=30 garage-server 'systemctl cat wncscanner-stack.service; echo ---; cat /opt/wncscanner-docker/.env; readlink /opt/wncscanner-docker/current; ip -4 -o addr | cut -d" " -f2,7; curl -s http://192.0.2.10:80/health; echo; docker ps --format "{{.Names}} {{.Status}}"'`;
 const GARAGE_ALLOWED = [
   GARAGE_EXAMPLE,
   "ssh garage-server 'cat /opt/wncscanner-docker/.env'", 'ssh garage-server cat /opt/wncscanner-docker/.env',

@@ -5,7 +5,7 @@ import { classify } from './classify.mjs';
 
 /**
  * Classify a shell command for a project ({ roots }) in `cwd` (undefined: unknown directory).
- * opts: home, tmpdir, amendOk, disk, gitAlias, limits.
+ * opts: home, tmpdir, amendOk, disk, gitAlias, publish, limits.
  * Returns { decision: 'ALLOW'|'DENY'|'ASK', rule, reason, findings }; never throws.
  */
 export function classifyCommand(command, cwd, project, opts = {}) {

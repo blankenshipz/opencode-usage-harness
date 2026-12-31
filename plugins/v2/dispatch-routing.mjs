@@ -287,7 +287,7 @@ function selectDispatchModelBase({input,agent,agents,record,child,quota,hasActiv
 // r30 token saving (K, C). Each model has its own prompt cache, so changing the
 // model of a warm or running child re-reads its whole prefix uncached; effort
 // changes keep the cache on 5.5 models. See README "Token-saving strategies".
-export const ROLE_TIERS = Object.freeze({ router:'STRONG', coordinator:'BALANCED', scout:'FAST', 'quick-builder':'FAST', builder:'BALANCED', 'senior-builder':'STRONG',
+export const ROLE_TIERS = Object.freeze({ router:'BALANCED', coordinator:'BALANCED', scout:'FAST', 'quick-builder':'FAST', builder:'BALANCED', 'senior-builder':'STRONG',
   'deep-debugger':'STRONG', architect:'STRONG', reviewer:'STRONG', verifier:'STRONG', maximum:'MAXIMUM' });
 const EFFORT_RANK = { minimal:0, low:1, medium:2, high:3, xhigh:4, max:5 };
 const baseModel = ref => modelReference(ref)?.split('#')[0];

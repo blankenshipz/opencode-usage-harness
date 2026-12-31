@@ -4,6 +4,7 @@
 // each operand by region (L4). Rules, as in the design (sections 4.3 and 4.4):
 //   S1 secret operand  S2 recursive read over secrets  S3 unresolved read operand  S4 secret output
 //   S5 loading a secret file while tracing             X1 delete/overwrite outside  X2 destructive git
+//   P1 push or deploy the project forbids
 //   H1 push  H2 local rewrite                          O1 opaque program  O2 dynamic command  O3 inline code
 // A finding is DENY only for a proven violation; "cannot tell" is ASK; nothing found is ALLOW.
 // Never throws: a budget overrun is ASK, any other fault is DENY with rule guard_error.
@@ -302,6 +303,7 @@ class Classifier {
     const alias = !call.peeled && call.record.env.aliases.get(full);
     if (alias && this.aliases++ < 20) this.text(args.every(arg => arg.kind === 'lit') ? Lit([alias, ...args.map(arg => quote(arg.value))].join(' ')) : Lit(alias), { ...this.childState(call), stdin: call.stdin });
     this.leaks(name, args, call);
+    this.publishes(full, args, call);
     if (name === 'git') { this.git(args, call); return; }
     const inner = peelWrapper(name, args, { items: known => this.items(call, known), lines: known => this.lines(call, known), whole: () => this.whole(call), program: this.hasProgram(call) });
     if (inner) { this.wrapped(name, args, inner, call); return; }
@@ -341,6 +343,23 @@ class Classifier {
     const hidden = hiddenCommand(name, args);
     if (hidden >= 0) this.command({ ...this.child(call), argv: args.slice(hidden) });
     else if (NAMES_ONLY.has(name)) return;
+  }
+  /** P1: a push or deploy that the project's flags forbid (full-auto.mjs, pushDeployDanger). */
+  publishes(full, args, call) {
+    if (!this.opts.publish) return;
+    const cwd = !call.remote && !call.container ? textOf(call.cwd) ?? undefined : undefined;
+    // Each combination of the values that are known; a word with too many of them counts as unknown.
+    let forms = [[full]];
+    for (const value of args) {
+      this.tick();
+      const texts = isExact(value) && !value.multi ? knownValues(value) : [...knownValues(value), `${value.prefix ?? ''}${value.plain && !value.multi ? '\u0001' : '\u0000'}${value.suffix ?? ''}`];
+      const choices = texts.length * forms.length <= 32 ? texts : ['\u0000'];
+      forms = forms.flatMap(form => choices.map(text => [...form, text]));
+    }
+    for (const form of forms) {
+      const found = this.opts.publish(form, { cwd });
+      if (found) this.add(found.certain ? 'DENY' : 'ASK', found.certain ? 'publish' : 'opaque', found.reason, 'P1');
+    }
   }
   /** Judge what tar does with the options it gets from TAR_OPTIONS or from a word with several possible texts. */
   tarOptions(name, args, call) {

@@ -4,6 +4,8 @@
 const nativeAgents = new Set(['build', 'plan', 'general', 'explore']);
 const harnessRoles = ['router', 'coordinator', 'scout', 'quick-builder', 'builder', 'builder-high', 'senior-builder', 'deep-debugger', 'deep-debugger-high', 'architect', 'reviewer', 'verifier', 'maximum', 'maximum-max'];
 const roleAliases = new Map(harnessRoles.flatMap(role => [[role, role], [`harness-${role}`, role]]));
+// The router on the STRONG tier (configure.py ROLES): another model, the same role in every check.
+for (const id of ['router-high', 'harness-router-high']) roleAliases.set(id, 'router');
 
 // Role semantics may follow the visible alias, but persisted session and
 // dispatch identities must remain the exact configured ID.
