@@ -34,6 +34,8 @@ const runtimeRead = async (args = []) => {
 };
 export const runtimeSessions = () => runtimeRead();
 export const runtimeIntentSources = rootID => runtimeRead(['--intent-sources', rootID]);
+// { messageID, userPriority }: whether the root's latest user message asks for user priority.
+export const runtimeUserPriority = rootID => runtimeRead(['--user-priority', rootID]);
 export const runtimeCompletionReceipt = ({ sessionID, marker, promptHash }) => runtimeRead(['--completion-receipt', sessionID, marker, promptHash]);
 export const runtimeFinalText = ({ sessionID, assistantID }) => runtimeRead(['--final-text', sessionID, assistantID]);
 export const runtimeTerminalReceipt = ({ sessionID, marker, promptHash }) => runtimeRead(['--terminal-receipt', sessionID, marker, promptHash]);

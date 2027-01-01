@@ -1,6 +1,6 @@
 # Shell permissions
 
-This page describes what the harness allows, refuses and asks about in v0.4.18. A short
+This page describes what the harness allows, refuses and asks about in v0.4.19. A short
 [history](#history) is at the end.
 
 Two layers decide:
@@ -297,3 +297,4 @@ For readers of older logs and profiles; the sections above describe the current 
 | 0.4.11 | Withdrew the classifier additions of 0.4.6–0.4.10 and returned to the 0.4.3 behavior. |
 | 0.4.17 | Hard-deny v2, a new parser and classifier, became the default. |
 | 0.4.18 | `no_push_deploy` is enforced again, now as a refusal. Added `no_push_main_or_deploy`. Managed worktrees are no longer protected locations. |
+| 0.4.19 | In simple inline Python and Node programs only the files they change are judged as delete targets, no longer every string with a slash. |

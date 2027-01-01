@@ -7,7 +7,7 @@ import unittest
 from pathlib import Path
 from unittest.mock import patch
 
-from src.dispatch_runtime import completion_receipt, final_text, intent_sources, main, sessions
+from src.dispatch_runtime import completion_receipt, final_text, intent_sources, main, sessions, user_priority
 from src.paths import opencode_db, ownership_dir, quota_cache_path, state_dir
 
 
@@ -57,6 +57,31 @@ class DispatchRuntimeTest(unittest.TestCase):
         with sqlite3.connect(db) as connection:
             connection.execute("update session_v2 set time_suspended=123")
         self.assertTrue(sessions(db_path=db)[0]["active"])
+
+    def test_user_priority_needs_its_own_line_in_the_latest_user_message(self):
+        db = self.fixture()
+        self.assertEqual(user_priority("root", db_path=db), {"messageID": "source", "userPriority": False})
+        self.assertEqual(user_priority("missing", db_path=db), {"messageID": None, "userPriority": False})
+        cases = [
+            ("user", "Fix the login form.\nrouting.priority: user", True),
+            ("user", '  Routing.Priority = "user"  \nFix the login form.', True),
+            ("user", "Continue with the next step.", False),  # an older request does not cover newer work
+            ("user", "Why was routing.priority: user ignored?", False),
+            ("user", "> routing.priority: user\nwhat does this mean?", False),
+            ("user", "```\nrouting.priority: user\n```\nexplain", False),
+            ("user", "````\n```\nrouting.priority: user\n````", False),
+            ("user", "```\nx\n```\nrouting.priority: user", True),
+            ("user", "routing.priority: background", False),
+            ("synthetic", "routing.priority: user", False),
+            ("assistant", "routing.priority: user", False),
+        ]
+        for seq, (kind, text, expected) in enumerate(cases, 10):
+            with self.subTest(text=text, kind=kind), sqlite3.connect(db) as connection:
+                connection.execute("insert into session_message values (?, 'root', ?, ?, ?)", (f"m{seq}", kind, seq, json.dumps({"text": text})))
+                connection.commit()
+                result = user_priority("root", db_path=db)
+                self.assertEqual(result["userPriority"], expected)
+                self.assertEqual(set(result), {"messageID", "userPriority"})
 
     def test_runtime_projection_retains_only_model_context_and_canonical_identity(self):
         db = self.fixture()

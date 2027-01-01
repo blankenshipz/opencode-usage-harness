@@ -1,5 +1,21 @@
 # Changelog
 
+## 0.4.19 - 2026-12-31
+
+### Behavior change to check before upgrading
+
+- **`routing.priority: "user"` needs the user.** A router could set it and pass the weekly brake. It now counts only when the latest user message has its own line `routing.priority: user`. Launchers that relied on the router setting the field must add that line to the prompt they submit.
+
+### Weekly brake
+
+- **Refusals are remembered.** After a brake refusal, a dispatch the brake has no quota reading for (no `routing`, or a failed quota read) is refused too, for ten minutes per root and provider. A fresh reading below the brake admits work at once.
+- **Ignored claims are visible**: in the refusal text, in the demotion note, and as `unverifiedPriority` in `quota-throttle.jsonl`.
+
+### Shell permissions
+
+- **Fewer false refusals of inline Python and Node code.** A program that changed any file had every string with a slash judged as a delete target, so a script that searched for a route (`"/refinish"`) or an import (`"../components/..."`) was refused. When every call in the program is known and every changed file is a plain literal, only those files are judged. Any doubt (aliases, computed names, unknown calls, shell commands, other languages) is judged as before. Secret reads are checked as before. Both engines.
+- **`shutil.rmtree("..")` in inline code is refused.** A target without a slash was not judged before; in a program of that simple kind it is now.
+
 ## 0.4.18 - 2026-12-30
 
 ### Behavior changes to check before upgrading

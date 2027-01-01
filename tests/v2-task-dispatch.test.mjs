@@ -1348,8 +1348,8 @@ const dec10Agents = async h => {
 const anthropicWeek = (used, rate) => { const now = Date.now(); return { version:1, checked_at:new Date(now).toISOString(), pools:{ anthropic:{ checked_at:new Date(now).toISOString(),
  windows:[{ scope:'account', used_percent:used, duration_minutes:10080, burn_rate_per_hour:rate, resets_at:new Date(now + 48 * 3600_000).toISOString() }] } } }; };
 test('dec10 #4: brake level 1 demotes a new senior-builder to the builder model and tells the router; continuations keep their model', async t => {
- const logs = [];
- const h = await harness(t, undefined, undefined, { loadQuota: async () => anthropicWeek(20, 2), logThrottle: r => logs.push(r) }); // 20 + 2*48 = 116% projected, used < 35 -> level 1
+ const logs = []; let asked = false;
+ const h = await harness(t, undefined, undefined, { loadQuota: async () => anthropicWeek(20, 2), logThrottle: r => logs.push(r), loadUserPriority: async () => ({ messageID:'msg_user', userPriority:asked }) }); // 20 + 2*48 = 116% projected, used < 35 -> level 1
  await dec10Agents(h);
  const result = await h.call({ ...base, agent:'senior-builder', routing:{ complexity:'standard', risk:'normal' } });
  assert.equal(h.calls[0].model, 'anthropic/fixture-sonnet#medium');
@@ -1360,7 +1360,10 @@ test('dec10 #4: brake level 1 demotes a new senior-builder to the builder model 
  // Continuing the same child: no new demotion (the running session is never touched).
  await h.call({ ...base, agent:'senior-builder', sessionID:h.calls[0].sessionID ?? 'ses_1', routing:{ complexity:'standard', risk:'normal' } });
  assert.equal(logs.filter(r => r.event === 'demoted').length, 1);
- // Explicit model and user priority keep the configured tier.
+ // A self-asserted user priority is demoted too and says why; one the user wrote keeps the configured tier.
+ const claimed = await h.call({ ...base, agent:'senior-builder', workKey:'k1', writePaths:['k1'], routing:{ complexity:'standard', risk:'normal', priority:'user' } });
+ assert.equal(h.calls.at(-1).model, 'anthropic/fixture-sonnet#medium'); assert.match(claimed.content, /routing\.priority 'user' was ignored/);
+ asked = true;
  await h.call({ ...base, agent:'senior-builder', workKey:'k2', writePaths:['k2'], routing:{ complexity:'standard', risk:'normal', priority:'user' } });
  assert.equal(h.calls.at(-1).model, 'anthropic/fixture-opus#high');
 });
@@ -1391,6 +1394,59 @@ test('dec10 #3: brake and pace refusals are logged with distinct codes', async t
  await p.call({ ...base, background:true, routing, workKey:'two', writePaths:['two'] });
  await assert.rejects(p.call({ ...base, background:true, routing, workKey:'three', writePaths:['three'] }), e => e.code === 'QUOTA_PACE_THROTTLED');
  assert.deepEqual(plogs.map(r => [r.event, r.reason, r.code, r.level, r.active, r.maxActive, r.taskId, r.rootID]), [['denied', 'quota_pace_ahead', 'QUOTA_PACE_THROTTLED', null, 2, 2, 'release', 'root']]);
+});
+
+// 0.4.19: routing.priority 'user' needs the user's own message, and a refusal is remembered.
+const braked = async (t, options = {}) => {
+ const logs = [], asked = [], state = { user: false, quota: () => anthropicWeek(92, 0.1), at: Date.now() };
+ const h = await harness(t, undefined, undefined, { now: () => state.at, loadQuota: async () => state.quota(), logThrottle: r => logs.push(r),
+  loadUserPriority: async rootID => { asked.push(rootID); return { messageID: 'msg_user', userPriority: state.user }; }, ...options });
+ await dec10Agents(h);
+ return { h, logs, asked, state };
+};
+const plain = { complexity: 'standard', risk: 'normal' }, userRouting = { ...plain, priority: 'user' };
+const isBrake = e => e.code === 'QUOTA_BUDGET_BRAKE';
+test('0.4.19: a self-asserted user priority is ignored under the level 2 brake', async t => {
+ const { h, logs, asked } = await braked(t);
+ await assert.rejects(h.call({ ...base, routing: userRouting }), e => isBrake(e) && /routing\.priority "user" was ignored/.test(e.message));
+ assert.equal(h.calls.length, 0); assert.deepEqual(asked, ['root']);
+ assert.equal(logs[0].unverifiedPriority, true);
+ // A lookup that fails or answers anything but true is not a yes.
+ for (const loadUserPriority of [async () => { throw new Error('db'); }, async () => undefined, async () => ({ userPriority: 'true' })]) {
+  const other = await braked(t, { loadUserPriority });
+  await assert.rejects(other.h.call({ ...base, routing: userRouting }), isBrake); assert.equal(other.h.calls.length, 0);
+ }
+});
+test('0.4.19: after a refusal the same work cannot be reissued with user priority, without routing or without a quota reading', async t => {
+ const { h, state } = await braked(t);
+ await assert.rejects(h.call({ ...base, routing: plain }), e => isBrake(e) && /Do not reissue this work/.test(e.message));
+ await h.registry('/project', async saved => {
+  assert.deepEqual(saved.brakeRefusals.map(r => [r.rootID, r.provider, r.taskId, r.workKey, r.level]), [['root', 'anthropic', 'release', 'backend', 2]]);
+  assert.deepEqual(saved.records, [], 'the refused admission itself is not saved');
+ });
+ await assert.rejects(h.call({ ...base, routing: userRouting }), isBrake);
+ await assert.rejects(h.call({ ...base, workKey: 'renamed', routing: userRouting }), isBrake);
+ await assert.rejects(h.call({ ...base }), isBrake, 'no routing metadata, so no quota reading');
+ state.quota = () => { throw new Error('unavailable'); };
+ await assert.rejects(h.call({ ...base, routing: userRouting }), isBrake);
+ assert.equal(h.calls.length, 0);
+ // Remembered refusals do not extend themselves: it ends ten minutes after the last real reading.
+ state.at += 10 * 60_000;
+ await h.call({ ...base, routing: plain }); assert.equal(h.calls.length, 1);
+});
+test('0.4.19: a fresh reading below the brake ends a refusal at once', async t => {
+ const { h, state } = await braked(t);
+ await assert.rejects(h.call({ ...base, routing: plain }), isBrake);
+ state.quota = () => anthropicWeek(20, 0.1);
+ await h.call({ ...base, routing: plain }); assert.equal(h.calls.length, 1);
+});
+test('0.4.19: user priority from the user\'s own message is honored, also after a refusal', async t => {
+ const { h, state } = await braked(t);
+ state.user = true;
+ // The user's line exempts the work the router marks with it, not everything else.
+ await assert.rejects(h.call({ ...base, routing: plain }), isBrake);
+ await h.call({ ...base, routing: userRouting });
+ assert.equal(h.calls.length, 1); assert.equal(h.calls[0].model, 'anthropic/fixture-sonnet#medium', 'not demoted');
 });
 
 // dec10 item 8: identical reruns of a failed or timed-out prompt get a warning, never a block.

@@ -9,7 +9,7 @@ work to smaller models, keeps context small, and stops destructive shell command
 [Use cases](#use-cases) · [Architecture](#architecture) · [Documentation](#documentation) ·
 [Contributing](#get-involved)
 
-> **Status: experimental (v0.4.18).** The command-line toolkit installs on its own. The agent
+> **Status: experimental (v0.4.19).** The command-line toolkit installs on its own. The agent
 > integration needs a compatible, patched OpenCode build; see [what works today](#what-works-today).
 
 ## Why adopt opencode-usage-harness?
@@ -32,13 +32,13 @@ You need macOS or Linux, Git, Python 3.10+, and Node 22.12+ for the Node tools. 
 dependencies, and installing does not touch your OpenCode profile, shell files or services.
 
 ```sh
-git clone --branch v0.4.18 https://github.com/blankenshipz/opencode-usage-harness.git
+git clone --branch v0.4.19 https://github.com/blankenshipz/opencode-usage-harness.git
 cd opencode-usage-harness
 python3 install.py install --source "$PWD"
 
 export PATH="$HOME/.local/share/opencode-usage-harness/bin:$PATH"
 harness-manage status            # current and previous release
-harness-manage verify 0.4.18     # check the installed files against the manifest
+harness-manage verify 0.4.19     # check the installed files against the manifest
 ```
 
 Then try a tool:
@@ -345,7 +345,7 @@ Other behavior to know about:
 
 ### Hard-deny known limits
 
-The classifier guards against plausible accidents. It is not a sandbox. In v0.4.18:
+The classifier guards against plausible accidents. It is not a sandbox. In v0.4.19:
 
 - Programs that do their work from a script file (`python3 tool.py`, `npm run x`, `make`,
   `bash deploy.sh`) are not inspected. Only inline code (`-c`, `-e`, heredocs) is.
@@ -729,7 +729,18 @@ and reviews are not affected:
 | Level | Trigger | Effect |
 |---|---|---|
 | 1 (`slow`) | Projected over 100% at the reset | One active builder per root task. New senior builders use the builder model, and new builders the quick-builder model unless the work is complex or high risk. |
-| 2 (`hold`) | At least 90% used, or projected over 115% with at least 35% used | New builders are refused unless the work has `routing.priority: "user"`. |
+| 2 (`hold`) | At least 90% used, or projected over 115% with at least 35% used | New builders are refused unless the user asked for user priority (below). |
+
+To exempt work from both levels, put this on its own line in your prompt, or in the prompt a launcher
+submits for you:
+
+```text
+routing.priority: user
+```
+
+It counts for the work the router marks with `routing.priority: "user"`, and only while it is in your
+latest message. A router that sets the field without your line is ignored. After a refusal the brake
+also holds for ten minutes for dispatches it has no quota reading for.
 
 Demotion stays within one provider and never replaces an explicitly chosen model. Weekly burn samples
 are saved, so the guard keeps working after a restart. See [usage controls](docs/USAGE-CONTROLS.md#shared-quota-gate).

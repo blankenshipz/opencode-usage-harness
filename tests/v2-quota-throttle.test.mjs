@@ -47,14 +47,16 @@ test('weekly projection and fail-open on missing data', () => {
   const hot = { pools: { openai: { windows: [{ scope: 'account', duration_minutes: 10080, used_percent: 30, resets_at: NOW + 24 * 3600_000 }] } } };
   assert.equal(budgetBrake({ quota: { pools: { openai: { windows: [{ ...hot.pools.openai.windows[0], used_percent: 99.8 }] } } }, now: NOW, newChild: true, env, agent: 'builder' }).level, 2);
 });
-test('level 1 caps builders to one active child per root; user priority allowed', () => {
+test('level 1 caps builders to one active child per root; verified user requests allowed', () => {
   const base = { quota: q(60, 2), now: NOW, newChild: true, rootID: 'root', records, sessions, env, agent: 'builder' }; // 108%
   const hit = budgetBrake(base);
   assert.equal(hit.level, 1); assert.match(hit.message, /pacing for weekly quota/); assert.match(hit.message, /108%/);
   assert.match(hit.message, /2026-11-21T00:00:00.000Z/); assert.match(hit.message, /not a permission denial/);
   assert.equal(budgetBrake({ ...base, records: [] }), undefined);
   assert.equal(budgetBrake({ ...base, userRequested: true }), undefined);
-  assert.equal(dispatchThrottle({ ...base, pace: 'normal', priority: 'user' }), undefined);
+  assert.equal(dispatchThrottle({ ...base, pace: 'normal', userRequested: true }), undefined);
+  // 0.4.19: a bare claim is not enough.
+  assert.equal(dispatchThrottle({ ...base, pace: 'normal', priority: 'user' })?.reason, 'weekly_budget_brake');
   assert.equal(dispatchThrottle({ ...base, pace: 'normal' }).reason, 'weekly_budget_brake');
 });
 test('level 2 refuses builders unless user-requested; exemptions and env override', () => {

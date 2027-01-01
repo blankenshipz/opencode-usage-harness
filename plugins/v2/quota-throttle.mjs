@@ -12,7 +12,8 @@
 // Budget brake (r25): projects the weekly used percent at reset from the observed trailing burn
 // (burn-pacing windowBurn). Projected > 100%: level 1 caps builder children to 1 active per root;
 // level 2 (used >= 90%, or projected > 115% with at least MIN_USED_FOR_PROJECTED_HOLD used) refuses
-// new builder children unless user-requested. dec10 (a3 H3): at level >= 1, new senior-builder and
+// new builder children unless user-requested (0.4.19: verified by the caller, never the router's own
+// claim). dec10 (a3 H3): at level >= 1, new senior-builder and
 // builder children are also demoted one tier within the provider (throttleDemotion).
 // Required reviews, verifier/reviewer agents, continuations and compaction are never braked.
 // Missing data fails open (0.4.7: a missing burn rate does not; see weeklyStatus). HARNESS_BUDGET_BRAKE=off disables it.
@@ -111,35 +112,59 @@ export const levelOf = s => {
 };
 
 export function budgetBrake({ quota, provider = 'openai', now = Date.now(), agent, newChild, compact = false, review = false, userRequested = false,
-  rootID, records, sessions, callerID, env = process.env, burn } = {}) {
+  rootID, records, sessions, callerID, env = process.env, burn, refusal } = {}) {
   if (String(env?.HARNESS_BUDGET_BRAKE ?? '').toLowerCase() === 'off') return undefined;
   // Builders only: reviews, verifiers, routers and other roles are never braked.
   if (!newChild || compact || review || /verif|review/i.test(String(agent ?? '')) || !/build|debug|implement/i.test(String(agent ?? ''))) return undefined;
   let p;
-  try { p = weeklyStatus(quota, provider, now, burn ?? windowBurn); } catch { return undefined; }
+  try { p = weeklyStatus(quota, provider, now, burn ?? windowBurn); } catch { /* as unknown */ }
+  // 0.4.19: without a reading (no routing metadata, failed read) a recent refusal still counts.
+  const remembered = !p && refusal?.provider === provider;
+  if (remembered) p = refusal;
   const level = levelOf(p);
   if (!level) return undefined;
+  const fact = { reason: 'weekly_budget_brake', level, provider, used: p.used, projected: p.projected, resetsAt: p.resetsAt, ...(remembered ? { remembered } : {}) };
   const projection = Number.isFinite(p.projected) ? `projected ${Math.round(p.projected)}% of the weekly allowance` : 'no burn rate yet; weekly allowance nearly used';
   const head = `task-dispatch: QUOTA_BUDGET_BRAKE: pacing for weekly quota (level ${level}): ${projection} at reset ${p.resetsAt} (used ${Math.round(p.used)}% now).`;
   const tail = 'No child was launched; this is pacing, not a permission denial.';
   if (userRequested) return undefined;
   if (level === 2)
-    return { reason: 'weekly_budget_brake', level, projected: p.projected, resetsAt: p.resetsAt,
+    return { ...fact,
       message: `${head} New builder children are paused until the projection drops or the quota resets; continue an existing child or run reviews/verification instead. ${tail}` };
   const active = activeChildren({ rootID, records, sessions, callerID });
   if (active.length < 1) return undefined;
-  return { reason: 'weekly_budget_brake', level, projected: p.projected, resetsAt: p.resetsAt, active, maxActive: 1,
+  return { ...fact, active, maxActive: 1,
     message: `${head} Limit is 1 active builder child per root; ${active.length} active. Wait for it to finish or continue it. ${tail}` };
+}
+
+// 0.4.19: brake refusals are kept in the ownership state (brakeRefusals), one per root and provider,
+// so a refused router cannot reissue the work in a form the brake has no reading for. A refusal made
+// from a remembered one does not extend it.
+export const BRAKE_REFUSAL_MS = 10 * 60_000;
+const MAX_REFUSALS = 50;
+const refusalActive = (r, now) => Number.isFinite(r?.at) && now >= r.at && now - r.at < BRAKE_REFUSAL_MS && !(msOf(r.resetsAt) <= now);
+export function activeRefusal(state, { rootID, provider = 'openai', now = Date.now() } = {}) {
+  const found = (Array.isArray(state?.brakeRefusals) ? state.brakeRefusals : []).find(r => r?.rootID === rootID && r.provider === provider);
+  return refusalActive(found, now) ? found : undefined;
+}
+export function recordRefusal(state, throttled, { rootID, taskId, workKey, now = Date.now() } = {}) {
+  if (throttled?.reason !== 'weekly_budget_brake' || throttled.remembered) return false;
+  const { provider, level, used, projected, resetsAt } = throttled;
+  state.brakeRefusals = [...(Array.isArray(state.brakeRefusals) ? state.brakeRefusals : []).filter(r => refusalActive(r, now) && !(r.rootID === rootID && r.provider === provider)),
+    { rootID, provider, taskId, workKey, level, used, projected, resetsAt, at: now }].slice(-MAX_REFUSALS);
+  return true;
 }
 
 // Counts same-root children that are active natively or still being admitted (inFlight, possibly
 // without a childID yet). Excludes the caller and its own ancestors, and parked children.
-// Optional quota/agent/userRequested/priority/provider enable the weekly budget brake (fails open without them).
+// Optional quota/agent/userRequested/provider enable the weekly budget brake (fails open without them).
+// userRequested must come from the user's own message (task-dispatch checks it), not from routing.priority.
+// refusal: an activeRefusal() of this root and provider.
 export function dispatchThrottle({ pace, newChild, compact = false, review = false, rootID, records, sessions, callerID, maxActive = THROTTLE_MAX_ACTIVE,
-  quota, provider, agent, userRequested, priority, now, env, burn }) {
+  quota, provider, agent, userRequested, now, env, burn, refusal }) {
   if (quota) {
-    const brake = budgetBrake({ quota, provider, agent, newChild, compact, review, userRequested: userRequested === true || priority === 'user',
-      rootID, records, sessions, callerID, now, env, burn });
+    const brake = budgetBrake({ quota, provider, agent, newChild, compact, review, userRequested: userRequested === true,
+      rootID, records, sessions, callerID, now, env, burn, refusal });
     if (brake) return brake;
   }
   if (pace !== 'ahead' || !newChild || compact || review) return undefined;
@@ -173,10 +198,10 @@ export function gateLevel(quota, provider = 'anthropic', now = Date.now(), burn 
 // availability checks selectDispatchModel applies (0.4.13: strict task fit, scoped quota).
 // HARNESS_BUDGET_BRAKE=off or HARNESS_THROTTLE_DEMOTION=off disables it.
 export const DEMOTION_TIERS = Object.freeze({ 'senior-builder': 'builder', 'builder-high': 'builder', builder: 'quick-builder' });
-export function throttleDemotion({ input, routing, agents, quota, requested, now = Date.now(), env = process.env, burn } = {}) {
+export function throttleDemotion({ input, routing, agents, quota, requested, userRequested = false, now = Date.now(), env = process.env, burn } = {}) {
   if (['off'].includes(String(env?.HARNESS_BUDGET_BRAKE ?? '').toLowerCase()) || String(env?.HARNESS_THROTTLE_DEMOTION ?? '').toLowerCase() === 'off') return undefined;
   if (requested || input?.compact || input?.model !== undefined || routing?.modelOverride || input?.routing?.reviewIndependence === 'required'
-    || input?.routing?.priority === 'user' || !routing?.selected) return undefined;
+    || userRequested === true || !routing?.selected) return undefined;
   const role = canonicalHarnessRole(input?.agent ?? input?.subagent_type);
   const tierRole = DEMOTION_TIERS[role];
   if (!tierRole) return undefined;
@@ -199,9 +224,10 @@ export const throttleCode = reason => THROTTLE_CODES[reason] ?? 'QUOTA_PACE_THRO
 export function logThrottleEvent(record, { file = statePath('telemetry', 'quota-throttle.jsonl'), now = Date.now(), io = fs } = {}) {
   try { appendTelemetrySync(file, { at: new Date(now).toISOString(), ...record }, { io }); } catch { /* telemetry is best effort */ }
 }
-export function throttleDenialRecord(throttled, { agent, rootID, taskId, provider } = {}) {
+export function throttleDenialRecord(throttled, { agent, rootID, taskId, provider, unverifiedPriority = false } = {}) {
   return { event: 'denied', reason: throttled.reason, code: throttleCode(throttled.reason), level: Number.isInteger(throttled.level) ? throttled.level : null,
     agent: agent ?? null, rootID: rootID ?? null, taskId: taskId ?? null, provider: provider ?? null,
+    ...(unverifiedPriority ? { unverifiedPriority: true } : {}), ...(throttled.remembered ? { remembered: true } : {}),
     ...(Number.isFinite(throttled.projected) ? { projected: Math.round(throttled.projected * 10) / 10 } : {}),
     ...(Array.isArray(throttled.active) ? { active: throttled.active.length } : {}), ...(Number.isInteger(throttled.maxActive) ? { maxActive: throttled.maxActive } : {}) };
 }

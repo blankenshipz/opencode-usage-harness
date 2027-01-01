@@ -11,7 +11,7 @@ import fs from 'node:fs';
 import { execFile } from 'node:child_process';
 import { promisify } from 'node:util';
 import crypto from 'node:crypto';
-import { createRegistry, runtimeSessions, runtimeIntentSources, runtimeCompletionReceipt, runtimeTerminalReceipt, runtimeFinalText, runtimeDeliveryEvidence, lineage, descendant, overlaps } from './dispatch-registry.mjs';
+import { createRegistry, runtimeSessions, runtimeIntentSources, runtimeUserPriority, runtimeCompletionReceipt, runtimeTerminalReceipt, runtimeFinalText, runtimeDeliveryEvidence, lineage, descendant, overlaps } from './dispatch-registry.mjs';
 import { authorizeExternalWrites } from './external-write-grant.mjs';
 import { reserveWriterLease, finishWriterLease, writerPathsOverlap } from './global-write-lease.mjs';
 import { intentSchema, getIntent, setIntent, inferIntent, resolveIntentBinding, renderIntent, renderIntentReference } from './task-intent.mjs';
@@ -32,7 +32,7 @@ import { createResultDelivery } from './result-delivery.mjs';
 import { FINAL_REPORT_LIMIT, truncateReport } from './report-truncation.mjs';
 import { parkMonitor as defaultParkMonitor, parkedResult } from './park-yield.mjs';
 import { createRouterCompactor } from './router-maintenance.mjs';
-import { dispatchThrottle, budgetBrake, throttleDemotion, throttleCode, throttleDenialRecord, logThrottleEvent } from './quota-throttle.mjs';
+import { dispatchThrottle, budgetBrake, throttleDemotion, throttleCode, throttleDenialRecord, logThrottleEvent, activeRefusal, recordRefusal } from './quota-throttle.mjs';
 import { createStaleReconciler } from './dispatch-reconcile.mjs';
 import { midRunCompactionEnabled, midRunCompactionDecision, settleMidRunCompaction, admitMidRunCompaction, recordAdmitted, recordAdmissionFailure, recordBaseline, buildContinuation, activeContinuation, midRunCompactionStatus, pendingCompactionPreservation, BRIEF_LIMIT } from './mid-run-compaction.mjs';
 
@@ -156,6 +156,7 @@ export async function resolvePublicationScope({ workspace, checkout }) {
     return { checkout:path.relative(realWorkspace,realCheckout) || '.', commonGit:path.relative(realWorkspace,realCommon) || '.' };
   } catch { throw new Error('task-dispatch: publish Git scope is unavailable or outside the workspace'); }
 }
+const USER_PRIORITY_HELP = 'the latest user message does not contain its own line "routing.priority: user". Only the user can add it.';
 const operations = ['inspect', 'verify', 'implement', 'deploy', 'publish', 'coordinate'];
 const routingKeys = new Set(['complexity','risk','taskType','reviewOf','reviewOfChildID','reviewIndependence','priority']);
 const capabilityMismatch = (agent, missing) => Object.assign(
@@ -194,7 +195,7 @@ const schema = { type: 'object', additionalProperties: false, properties: {
   checkpoint: checkpointSchema,
   compact: {type:'boolean'}, resetModel: {type:'boolean'}, continuationEffort:{type:'string',enum:['reassess']},
   workReview: {type:'object',additionalProperties:false,properties:{hypothesis:{type:'string',minLength:1,maxLength:500},evidenceReference:{type:'string',minLength:1,maxLength:500}},required:['hypothesis','evidenceReference']},
-  routing: {type:'object',additionalProperties:false,properties:{complexity:{type:'string',enum:['routine','standard','complex']},risk:{type:'string',enum:['normal','high']},taskType:{type:'string',enum:TASK_TYPES},reviewOf:{type:'string',minLength:3,maxLength:240},reviewOfChildID:{type:'string',minLength:1,maxLength:240},reviewIndependence:{type:'string',enum:['preferred','required']},priority:{type:'string',enum:['user','background'],description:'user: directly requested by the user (exempt from the weekly budget brake)'}},required:['complexity','risk']},
+  routing: {type:'object',additionalProperties:false,properties:{complexity:{type:'string',enum:['routine','standard','complex']},risk:{type:'string',enum:['normal','high']},taskType:{type:'string',enum:TASK_TYPES},reviewOf:{type:'string',minLength:3,maxLength:240},reviewOfChildID:{type:'string',minLength:1,maxLength:240},reviewIndependence:{type:'string',enum:['preferred','required']},priority:{type:'string',enum:['user','background'],description:'user: exempt from the weekly budget brake. Counts only when the latest user message of the root conversation contains its own line "routing.priority: user"; otherwise it is ignored. Never set it on your own judgment.'}},required:['complexity','risk']},
   recovery: { type: 'object', additionalProperties: false, properties: {
     kind: { type: 'string', enum: ['scope_changed','inputs_changed','authorization_changed'] }, scope: { type: 'string', minLength: 1, maxLength: 160 },
     inputs: { type: 'array', minItems: 1, maxItems: 12, items: { type: 'string', minLength: 1, maxLength: 160 } },
@@ -492,7 +493,7 @@ export function taskWorkStatus(state,rootID,taskId) {
   return {...totals,due:totals.steps-(review?.steps??0)>=240 || totals.continuations-(review?.continuations??0)>=12,limits:{steps:240,continuations:12}};
 }
 const gitBranch = directory => new Promise((resolve,reject)=>execFile('git',['-C',directory,'rev-parse','--abbrev-ref','HEAD'],{timeout:3000},(error,stdout)=>error?reject(error):resolve(String(stdout))));
-export async function installTaskDispatch(ctx, { registry = createRegistry(), globalRegistry = createRegistry(statePath('dispatch-global-writers')), loadSessions = runtimeSessions, loadSources = runtimeIntentSources, loadCompletionReceipt = runtimeCompletionReceipt, loadTerminalReceipt = runtimeTerminalReceipt, loadFinalText = runtimeFinalText, loadDeliveryEvidence = runtimeDeliveryEvidence, deliverySchedule, now = Date.now, loadQuota = readRoutingQuota, loadRoutingPolicy = readRoutingPolicy, resolvePublicationScope: discoverPublicationScope = resolvePublicationScope, grantPath, configRoot, parkMonitor = defaultParkMonitor, appendOutcome, selfCheck, loadVerdicts = readReviewVerdicts, logThrottle = logThrottleEvent, logWarning = logDispatchWarning } = {}) {
+export async function installTaskDispatch(ctx, { registry = createRegistry(), globalRegistry = createRegistry(statePath('dispatch-global-writers')), loadSessions = runtimeSessions, loadSources = runtimeIntentSources, loadUserPriority = runtimeUserPriority, loadCompletionReceipt = runtimeCompletionReceipt, loadTerminalReceipt = runtimeTerminalReceipt, loadFinalText = runtimeFinalText, loadDeliveryEvidence = runtimeDeliveryEvidence, deliverySchedule, now = Date.now, loadQuota = readRoutingQuota, loadRoutingPolicy = readRoutingPolicy, resolvePublicationScope: discoverPublicationScope = resolvePublicationScope, grantPath, configRoot, parkMonitor = defaultParkMonitor, appendOutcome, selfCheck, loadVerdicts = readReviewVerdicts, logThrottle = logThrottleEvent, logWarning = logDispatchWarning } = {}) {
   if (!ctx.agent?.list) return;
   if (typeof ctx.tool?.hook==='function') await ctx.tool.hook('execute.before', async event => {
     if (event?.tool!=='bash' && event?.tool!=='shell') return;
@@ -704,7 +705,15 @@ export async function installTaskDispatch(ctx, { registry = createRegistry(), gl
       const intentNotes = [];
       // dec10: routing notes the router should see (tier demotion, identical rerun); never block.
       intentNotes.dispatch = [];
-      let result = await admitAndRun(input, context, intentNotes);
+      let result;
+      try { result = await admitAndRun(input, context, intentNotes); }
+      catch (error) {
+        // 0.4.19: remember the refusal. Its own transaction, so nothing of the refused admission is saved.
+        if (error?.brakeRefusal) {
+          try { await registry(workspace, async (state, save) => { if (recordRefusal(state, error.brakeRefusal.throttled, { ...error.brakeRefusal, now:now() })) await save(); }); } catch { /* the refusal itself stands */ }
+        }
+        throw error;
+      }
       if (intentNotes.dispatch.length) {
         const notes = [...new Set(intentNotes.dispatch)];
         result = { ...result, content: `${typeof result?.content === 'string' && result.content ? `${result.content}\n\n` : ''}${notes.map(note => `Dispatch note: ${note}`).join('\n')}`, metadata: { ...(result?.metadata ?? {}), dispatchNotes: notes } };
@@ -992,18 +1001,25 @@ export async function installTaskDispatch(ctx, { registry = createRegistry(), gl
         if (routedInput.routing?.reviewProvenance) routing.reviewProvenance=routedInput.routing.reviewProvenance;
         if (routedInput.routing?.reviewIndependence) routing.reviewIndependence=routedInput.routing.reviewIndependence;
         // r20 item 4: while quota pace is ahead, cap concurrently active new children per root.
-        const throttled=dispatchThrottle({pace:routing.pace,newChild:!requested,compact:!!input.compact,review:routedInput.routing?.reviewIndependence==='required',rootID,records:state.records.filter(r=>r.key!==key),sessions,callerID:context.sessionID,quota,provider:String(routing.selected??'').split('/')[0]||undefined,agent:input.agent??input.subagent_type,priority:input.routing?.priority});
+        // 0.4.19: routing.priority 'user' is the router's claim; only the user's own message makes it true.
+        const provider=String(routing.selected??'').split('/')[0]||undefined, claimed=input.routing?.priority==='user';
+        let userRequested=false;
+        if (claimed && !requested) { try { userRequested=(await loadUserPriority(rootID))?.userPriority===true; } catch { /* unverified */ } }
+        const unverifiedPriority=claimed && !requested && !userRequested;
+        const throttled=dispatchThrottle({pace:routing.pace,newChild:!requested,compact:!!input.compact,review:routedInput.routing?.reviewIndependence==='required',rootID,records:state.records.filter(r=>r.key!==key),sessions,callerID:context.sessionID,quota,provider,agent:input.agent??input.subagent_type,userRequested,now:now(),refusal:activeRefusal(state,{rootID,provider,now:now()})});
         if (throttled) {
           // dec10 (a3 M1): every refusal is logged; the brake and the pace throttle have distinct codes.
-          try { logThrottle(throttleDenialRecord(throttled,{agent:input.agent??input.subagent_type,rootID,taskId:input.taskId,provider:String(routing.selected??'').split('/')[0]||undefined})); } catch { /* telemetry is optional */ }
-          throw Object.assign(new Error(throttled.message),{code:throttleCode(throttled.reason)});
+          try { logThrottle(throttleDenialRecord(throttled,{agent:input.agent??input.subagent_type,rootID,taskId:input.taskId,provider,unverifiedPriority})); } catch { /* telemetry is optional */ }
+          const braked=throttled.reason==='weekly_budget_brake';
+          const advice=!braked ? '' : unverifiedPriority ? ` routing.priority "user" was ignored: ${USER_PRIORITY_HELP}` : ' Do not reissue this work with routing.priority "user" unless the user asked for it in their own message.';
+          throw Object.assign(new Error(`${throttled.message}${advice}`),{code:throttleCode(throttled.reason),...(braked ? {brakeRefusal:{throttled,rootID,taskId:input.taskId,workKey:input.workKey}} : {})});
         }
         // dec10 (a3 H3): at brake level >= 1, demote a new builder-family child one tier within its provider.
         try {
-          const demotion=throttleDemotion({input:routedInput,routing,agents,quota,requested});
+          const demotion=throttleDemotion({input:routedInput,routing,agents,quota,requested,userRequested,now:now()});
           if (demotion) {
             routing.throttleDemotion=demotion; routing.selected=demotion.to;
-            intentNotes.dispatch?.push(`weekly quota brake level ${demotion.level}: this new ${demotion.role} child runs on ${demotion.to} (the ${demotion.tierRole} tier) instead of ${demotion.from}; pass an explicit model or routing.priority 'user' to keep the configured tier`);
+            intentNotes.dispatch?.push(`weekly quota brake level ${demotion.level}: this new ${demotion.role} child runs on ${demotion.to} (the ${demotion.tierRole} tier) instead of ${demotion.from}; pass an explicit model to keep the configured tier${unverifiedPriority ? `. routing.priority 'user' was ignored: ${USER_PRIORITY_HELP}` : ''}`);
             try { logThrottle({event:'demoted',reason:demotion.reason,level:demotion.level,agent:input.agent??input.subagent_type,rootID,taskId:input.taskId,from:demotion.from,to:demotion.to}); } catch {}
           }
         } catch { /* demotion is advisory: keep the selected model */ }

@@ -27,6 +27,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { managedConfigRoot, stateRoot } from './paths.mjs';
 import { hardDenyCheckV2 } from './hard-deny/index.mjs';
+import { changeTargets } from './hard-deny/inline-targets.mjs';
 import { scanShell, gitPushDanger, isSecretPath, secretWords, secretLiterals, wildcardMatch, parseGitInvocation, isGitWord, cdTarget, literalPath, nonFileWords } from './shell-guard.mjs';
 
 // Must match configure.py SECRET_SHELL_ASK (tests/v2-full-auto.test.mjs checks). These native
@@ -1280,7 +1281,10 @@ function hardExtras2(segment, segments, n, ctx, { head, args, cmd, READ }) {
       }
       if (FILE_CHANGE.test(code)) {
         if (/home\(\)|homedir|expanduser|getenv|environ|argv|os\.walk|\bglob\b|listdir|readdirSync|\$HOME/.test(code)) out.push(['delete', `${base} code deletes or writes a computed path`]);
-        const paths = lits.filter(l => /^(\/|~|\.\.?\/)|\//.test(l) && !/\s/.test(l) && !/^(https?|wss?):/.test(l));
+        // 0.4.19: the targets themselves when the program is simple enough to know them, else every string
+        // that looks like a path. A known target is judged whatever it looks like (`..`).
+        const language = /^(python|pypy)/.test(base) ? 'python' : /^node(js)?$/.test(base) ? 'js' : undefined;
+        const paths = changeTargets(code, language)?.filter(Boolean) ?? lits.filter(l => /^(\/|~|\.\.?\/)|\//.test(l) && !/\s/.test(l) && !/^(https?|wss?):/.test(l));
         if (!lits.length) out.push(['delete', `${base} code deletes or writes a path that is not literal`]);
         for (const p of paths) { const why = deleteTargetDanger(p, ctx); if (why && !/is git metadata/.test(why)) out.push(['delete', `${base} code: ${why}`]); }
       }

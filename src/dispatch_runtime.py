@@ -24,7 +24,8 @@ def _connect(db_path: str | Path | None = None) -> sqlite3.Connection:
     return connection
 
 
-def intent_sources(session_id: str, *, db_path: str | Path | None = None) -> list[str]:
+def _user_messages(session_id: str, db_path: str | Path | None) -> list[tuple[str, str]]:
+    """(id, text) of the session's real user messages; synthetic messages have another type."""
     with _connect(db_path) as connection:
         sources = []
         for ident, raw in connection.execute(
@@ -38,8 +39,37 @@ def intent_sources(session_id: str, *, db_path: str | Path | None = None) -> lis
             body = item.get("text", item.get("payload", {}).get("text", ""))
             if not isinstance(body, str) or not body.strip() or body.startswith("Continue working toward the active session goal."):
                 continue
-            sources.append(str(ident))
+            sources.append((str(ident), body))
         return sources
+
+
+def intent_sources(session_id: str, *, db_path: str | Path | None = None) -> list[str]:
+    return [ident for ident, _ in _user_messages(session_id, db_path)]
+
+
+# 0.4.19: the line a person (or the launcher that submits their prompt) writes to exempt the
+# requested work from the weekly budget brake. Quoted and fenced text is somebody else's.
+_PRIORITY_LINE = re.compile(r"\s*routing\.priority\s*[:=]\s*([\"'`]?)user\1\s*", re.IGNORECASE)
+_FENCE = re.compile(r"\s*(`{3,}|~{3,})")
+
+
+def user_priority(session_id: str, *, db_path: str | Path | None = None) -> dict[str, object]:
+    """Whether the latest user message itself asks for user priority. Never returns its text."""
+    messages = _user_messages(session_id, db_path)
+    if not messages:
+        return {"messageID": None, "userPriority": False}
+    ident, body = messages[-1]
+    fence = None
+    for line in body.splitlines():
+        mark = _FENCE.match(line)
+        if mark:
+            if fence is None:
+                fence = mark.group(1)
+            elif mark.group(1).startswith(fence):
+                fence = None
+        elif fence is None and _PRIORITY_LINE.fullmatch(line):
+            return {"messageID": ident, "userPriority": True}
+    return {"messageID": ident, "userPriority": False}
 
 
 def _context_model(item: dict[str, object]) -> dict[str, str] | None:
@@ -798,6 +828,9 @@ def main(argv: list[str] | None = None) -> int:
     args = list(sys.argv[1:] if argv is None else argv)
     if len(args) == 2 and args[0] == "--intent-sources":
         print(json.dumps(intent_sources(args[1])))
+        return 0
+    if len(args) == 2 and args[0] == "--user-priority":
+        print(json.dumps(user_priority(args[1])))
         return 0
     if len(args) == 4 and args[0] == "--completion-receipt":
         print(json.dumps(completion_receipt(args[1], args[2], args[3])))

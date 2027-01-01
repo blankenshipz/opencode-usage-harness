@@ -14,6 +14,7 @@ import path from 'node:path';
 import { Lit, Prefix, Unknown, Set as SetOf, evaluateShell, globMatches, isExact, isSecretName, joinPath, knownValues, readGitInfo, unfilled } from './shell-values.mjs';
 import { AWKS, COMMAND_CONFIG, COMMAND_VARS, DATA, DISK_TOOLS, ENV_FILE_USERS, EXPANDED_VARS, INTERPRETER, METADATA, NAMES_ONLY, NETWORK, PRINTERS, USED_LONG, USED_SHORT, absorbsInput, afterLead, baseName, certain, credentialPrinter,
   hasOpt, hiddenCommand, isInitProducer, joinWords, operandRoles, optValues, parseArgs, parseFind, peelWrapper, quote, substituteItems, tarForms, textOf } from './command-specs.mjs';
+import { changeTargets } from './inline-targets.mjs';
 import { analyzeAwk, analyzeCode, analyzeJq, analyzeSed, onlyNamed } from './inline-code.mjs';
 import { CRED_DIRS, aboveCredentials, beginLookup, canMatchGit, canMatchSecret, census, contains, expandBraces, gitMetadata, ignoreRules, inCredentialDir, inside, isCodeFile, mayReinclude, neverSecret, prefixRegion, prefixSecret, protectedPath, resolvePhysical, ruleMatches, scratchRootsFor, secret, strictlyInside, targetsSecret } from './regions.mjs';
 
@@ -1710,7 +1711,7 @@ class Classifier {
       [script] = rest;
       if (!script && /^(bun|deno|php|osascript|tclsh|irb|Rscript)$/.test(family) && args.length) return;
     }
-    const run = code => this.code(code, call, { printsResult, rest, envFile, js: /^(node|bun|deno)/.test(family) });
+    const run = code => this.code(code, call, { printsResult, rest, envFile, js: /^(node|bun|deno)/.test(family), language: family === 'python' ? 'python' : family === 'node' ? 'js' : undefined });
     if (codes.length) {
       const text = joinLines(codes);
       if (text !== null) run(text);
@@ -1732,7 +1733,7 @@ class Classifier {
     }
   }
   /** O3: inline interpreter code. */
-  code(code, call, { printsResult = false, rest = [], envFile = false, js = true } = {}) {
+  code(code, call, { printsResult = false, rest = [], envFile = false, js = true, language } = {}) {
     this.tick();
     const found = analyzeCode(code, { printsResult, js });
     if (envFile) this.deny('secret', 'inline code runs with a secret env file loaded', 'S5');
@@ -1758,7 +1759,9 @@ class Classifier {
     }
     if (found.reads && /argv|ARGV/.test(code)) for (const value of rest) this.read(value, call, { sink: true, what: 'inline code' });
     if (found.changes) {
-      const named = found.literals.filter(text => /^(\/|~|\.\.?\/)|\//.test(text) && !/\s/.test(text) && !isUrl(text));
+      // 0.4.19: the targets themselves when the program is simple enough to know them, else every string
+      // that looks like a path. A known target is judged whatever it looks like (`..`).
+      const named = changeTargets(code, language)?.filter(Boolean) ?? found.literals.filter(text => /^(\/|~|\.\.?\/)|\//.test(text) && !/\s/.test(text) && !isUrl(text));
       for (const text of named) this.write(Lit(text.replace(/^~(?=\/|$)/, this.home ?? '~')), call, { mode: 'delete', what: 'inline code change of' });
       if (found.computed || !found.literals.length) this.ask('inline code changes a file whose name it computes', 'O3');
     }
